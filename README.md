@@ -9,51 +9,31 @@
 [![Version](https://img.shields.io/badge/version-1.0.0--beta.1-orange)](https://github.com/dreamlovesu32/chemsema/releases/tag/chemsema-v1.0.0-beta.1)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21443042.svg)](https://doi.org/10.5281/zenodo.21443042)
 
-ChemSema was formerly published as **ChemCore**. The Git history remains intact,
-while current code, packages, documentation, and public paths use the new name.
-See the [project rename and compatibility notes](./docs/migration-to-chemsema.md).
+**ChemSema is an open-source chemical structure editor.** Draw molecules, arrange reaction schemes and revise existing CDXML figures. On Windows, insert an editable object into Word or PowerPoint and double-click it later to reopen the drawing.
 
-ChemSema is an open-source platform for editable chemical documents. It is
-built around the daily work of drawing structures, arranging reaction schemes,
-importing and exporting ChemDraw files, and moving editable chemistry through
-Word and PowerPoint without losing the ability to come back and edit it.
+[Try the browser editor](https://dreamlovesu32.github.io/chemsema/) · [Download the Windows x64 beta](https://github.com/dreamlovesu32/chemsema/releases/tag/chemsema-v1.0.0-beta.1) · [Read the CLI guide](docs/chemsema-cli-guide.md)
 
-The same Rust engine powers the browser editor, Windows desktop app, Office/OLE
-integration service, and headless CLI. That shared core owns document identity,
-chemical editing commands, hit testing, label semantics, CDXML/CDX
-import/export, render primitives, structured diffing, and editable export. The
-goal is not only to display chemistry, but to preserve enough document state
-that humans, scripts, and agents can all operate on the same objects.
-
-For AI agents, ChemSema exposes that document model directly: one selector can
-move through structured inspection, local visual rendering, scoped editing,
-provenance, validation, and editable export without changing identity.
-
-```text
-CDXML / CCJS
-      |
-targets -> object:obj_mol_001
-      |-- detail.json
-      |-- context.json
-      |-- capture.png
-      |-- bundle/
-      |     |-- editable-subset.ccjs
-      |     |-- identity-map.json
-      |     `-- provenance.json
-      |-- transaction
-      |-- diff.json
-      `-- target.cdxml
-```
-
-For researchers, ChemSema is a visual editor for structures, schemes, figures,
-and Office documents. For agents, it is an object-grounded operation layer:
-agents can target a single object, read only the necessary data, inspect the
-matching local pixels, perform a range-limited edit, and prove that unrelated
-parts of the document were not changed.
-
-Windows users can try the current beta with the [ChemSema 1.0.0-beta.1 x64 installer](https://github.com/dreamlovesu32/chemsema/releases/download/chemsema-v1.0.0-beta.1/ChemSema_1.0.0-beta.1_x64-setup.exe). The installer includes the desktop app and the Windows Office/OLE integration service; it is not code-signed yet, so Windows may show a SmartScreen warning during this beta stage. Maintainer: Jiajun ZHANG, [dreamlovesu@hotmail.com](mailto:dreamlovesu@hotmail.com). Feedback, issues, real CDXML files, and contributions are very welcome. The long-term goal is to make ChemSema a free research infrastructure platform that can grow into automation, batch processing, AI-assisted research interfaces, and more carefully designed scientific software.
+**Beta software.** The Windows installer bundles the Office/OLE service and is unsigned. Keep your original files and check labels, bond styles and layout after round-tripping complex figures.
 
 ![ChemSema editor interface](./docs/assets/readme/product-screenshot.png)
+
+## Start with a reaction scheme
+
+- **Draw and arrange.** Open the [sample CDXML](figure1.cdxml), zoom in on bonds meeting atom labels and reposition structures and annotations.
+- **Prepare a paper or slide.** Keep an editable object while collaborators are revising the figure. Compare the published examples below when checking final output.
+- **Automate an edit.** The CLI shares the editor’s Rust engine. A script or AI agent can inspect one object by ID, view the surrounding artwork, edit the object and check the document diff.
+
+## Modules in development
+
+Each module has its own source repository and release cycle. Try these workflows in the linked repositories. Availability in source does not imply inclusion in the desktop installer.
+
+| Module | What you can try | Current limit |
+| --- | --- | --- |
+| [Reaction](https://github.com/dreamlovesu32/chemsema-reaction) | Extract draft reaction records from editable schemes | Verify roles and conditions against the drawing |
+| [Nomenclature](https://github.com/dreamlovesu32/chemsema-nomenclature) | Convert selected English names to molecular graphs and back | Preferred-name selection is partial. Chinese naming is pending |
+| [NMR](https://github.com/dreamlovesu32/chemsema-nmr) | Validate requests, inspect capabilities and read diagnostics | The public rule set cannot predict numerical shifts yet |
+
+ChemSema was previously called ChemCore. See the [migration notes](docs/migration-to-chemsema.md). Maintained by [Jiajun ZHANG](mailto:dreamlovesu@hotmail.com).
 
 ## Object-Grounded Agent CLI
 

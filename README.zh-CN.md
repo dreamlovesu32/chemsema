@@ -9,47 +9,31 @@
 [![Version](https://img.shields.io/badge/version-1.0.0--beta.1-orange)](https://github.com/dreamlovesu32/chemsema/releases/tag/chemsema-v1.0.0-beta.1)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21443042.svg)](https://doi.org/10.5281/zenodo.21443042)
 
-ChemSema 的原公开名称为 **ChemCore**。本次改名保留完整 Git 历史，当前代码、包、
-文档和公开路径统一使用新名称。详见[项目改名与兼容说明](./docs/migration-to-chemsema.zh-CN.md)。
+**ChemSema 是开源化学结构编辑器。** 你可以绘制分子、编排反应式、修改已有的 CDXML 图稿，也可以在 Windows 上将可编辑的化学对象插入 Word 或 PowerPoint，之后双击返回编辑器继续修改。
 
-ChemSema 是一个面向可编辑化学文档的开源平台。它从真实科研绘图工作流出发：
-绘制结构、排布反应式、导入导出 ChemDraw 文件，把可继续编辑的化学内容带入
-Word 和 PowerPoint，并在需要时还能回到原文档继续修改。
+[在线试画](https://dreamlovesu32.github.io/chemsema/) · [下载 Windows x64 测试版](https://github.com/dreamlovesu32/chemsema/releases/tag/chemsema-v1.0.0-beta.1) · [CLI 使用指南](docs/chemsema-cli-guide.zh-CN.md)
 
-浏览器编辑器、Windows 桌面端、Office/OLE 集成服务和 headless CLI 共享同一套
-Rust engine。这套内核负责文档对象身份、化学编辑命令、命中测试、标签语义、
-CDXML/CDX 导入导出、渲染 primitive、结构化 diff 和可编辑导出。ChemSema 关注的
-不只是“把化学画出来”，而是保留足够完整的文档状态，让人、脚本和 agent 都能在
-同一批对象上工作。
-
-对 AI agent 来说，ChemSema 直接暴露这套文档模型：同一个 selector 可以贯穿
-结构化检查、局部视觉观察、受范围约束的编辑、来源追踪、结果验证和可编辑导出，
-中途不丢失对象身份。
-
-```text
-CDXML / CCJS
-      |
-targets -> object:obj_mol_001
-      |-- detail.json
-      |-- context.json
-      |-- capture.png
-      |-- bundle/
-      |     |-- editable-subset.ccjs
-      |     |-- identity-map.json
-      |     `-- provenance.json
-      |-- transaction
-      |-- diff.json
-      `-- target.cdxml
-```
-
-对科研工作者来说，ChemSema 是一个用于结构、反应式、论文图和 Office 文档的
-可视化编辑器。对 agent 来说，ChemSema 是一层 object-grounded operation layer：
-agent 可以定位单个对象，只读取必要数据，查看与它对齐的局部图像，执行范围受限
-的修改，并证明文档其他部分没有被误改。
-
-Windows 用户可以直接下载当前 beta 的 [ChemSema 1.0.0-beta.1 x64 安装包](https://github.com/dreamlovesu32/chemsema/releases/download/chemsema-v1.0.0-beta.1/ChemSema_1.0.0-beta.1_x64-setup.exe)。这个安装包包含桌面端和 Windows Office/OLE 集成服务；目前还没有代码签名，beta 阶段 Windows 可能会弹出 SmartScreen 提醒。作者：Jiajun ZHANG，邮箱：[dreamlovesu@hotmail.com](mailto:dreamlovesu@hotmail.com)，欢迎试用、反馈、提交 issue 或参与贡献。项目希望 ChemSema 能成为一个完全免费的科研基础设施平台；未来还可以继续接入自动化、批量处理、AI 辅助科研接口，以及更多用心打磨的科研软件。ChemSema 只是第一步。
+**当前为测试版。** Windows 安装包包含 Office/OLE 服务，尚未签名。复杂文件往返转换后请核对标签、键型和版面，并保留原稿。
 
 ![ChemSema 编辑器界面](./docs/assets/readme/product-screenshot.png)
+
+## 从一张反应式开始
+
+- **绘图与排版**。打开 [CDXML 示例](figure1.cdxml)，放大查看键线与原子标签的衔接，再调整结构和标注的位置。
+- **论文与汇报**。需要后续修改时使用可编辑对象。交付定稿前，对照下方的论文图示例检查输出效果。
+- **批量处理与 AI 工具**。编辑器和 CLI 共用 Rust 引擎。脚本可以按对象编号读取结构及局部图像，执行修改后再检查文档差异。
+
+## 独立开发中的模块
+
+三个模块分别发布源码，开发进度各异。以下能力请在对应仓库试用，不能据此推定已集成到桌面安装包。
+
+| 模块 | 当前可试用 | 使用限制 |
+| --- | --- | --- |
+| [反应解析](https://github.com/dreamlovesu32/chemsema-reaction/blob/main/README.zh-CN.md) | 从可编辑图稿提取反应记录草稿 | 角色与条件归属需要复核 |
+| [系统命名](https://github.com/dreamlovesu32/chemsema-nomenclature/blob/main/README.zh-CN.md) | 部分英文名称与分子图双向转换 | 首选名称判定仍有缺口，中文命名待开发 |
+| [核磁共振预测](https://github.com/dreamlovesu32/chemsema-nmr/blob/main/README.zh-CN.md) | 校验输入、查询能力、查看诊断 | 公开版本尚无可输出数值位移的规则 |
+
+项目原名 ChemCore，详见[改名与兼容说明](docs/migration-to-chemsema.zh-CN.md)。维护者为 [Jiajun ZHANG](mailto:dreamlovesu@hotmail.com)。
 
 ## Object-Grounded Agent CLI
 
