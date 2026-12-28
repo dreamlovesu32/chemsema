@@ -2,8 +2,8 @@ use super::text_edit::refresh_attached_node_label_geometry_for_all_nodes;
 use super::{EditorCommand, Engine, RenderBoundsScope};
 use crate::{
     adjacent_directions, angle_between, hit_test_bond, hit_test_endpoint, Bond, BondAnchor,
-    ChemSemaDocument, ChemicalProperty, ColoredMolecularArea, LinkRelation, Node, Point, Resource,
-    ResourceData, SceneObject, SelectionState, BOND_HIT_RADIUS,
+    ChemSemaDocument, ChemicalProperty, ColoredMolecularArea, EditableFragment, LinkRelation, Node,
+    Point, Resource, ResourceData, SceneObject, SelectionState, BOND_HIT_RADIUS,
 };
 use chemsema_chemical_graph::{MultiCenterInteractionV2, StereoElementV2};
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,81 @@ impl Engine {
         self.paste_external_document(source)
     }
 
+    pub fn paste_sdf(&mut self, sdf: &str) -> Result<bool, String> {
+        let mut source = Engine::new();
+        source.load_sdf_document(sdf)?;
+        self.place_structure_batch(&mut source);
+        self.paste_external_document(source)
+    }
+
+    // MOL and SDF have no canvas location. Find space for the whole batch
+    // without disturbing relative positions or the normal duplicate offset.
+    fn place_structure_batch(&self, source: &mut Engine) {
+        let Some([left, top, right, bottom]) = source.render_bounds(RenderBoundsScope::Document)
+        else {
+            return;
+        };
+        let gap = CLIPBOARD_PASTE_OFFSET_PT;
+        let start = Point::new(left + gap, top + gap);
+        let origin = self.free_structure_origin(
+            &self.structure_occupied_bounds(), start, right - left, bottom - top,
+        );
+        translate_document_objects(&mut source.state.document, origin.x - start.x, origin.y - start.y);
+    }
+
+    pub(super) fn structure_occupied_bounds(&self) -> Vec<[f64; 4]> {
+        // The editable fragment may reserve a full sheet even when empty.
+        // Only drawn content occupies space, including labels beyond a bond.
+        let render = self.render_list();
+        let mut by_object = BTreeMap::new();
+        for primitive in &render {
+            if super::render_bounds_scope_accepts(RenderBoundsScope::Document, primitive) {
+                by_object.entry(primitive.object_id()).or_insert_with(Vec::new).push(primitive);
+            }
+        }
+        let mut occupied: Vec<_> = by_object
+            .into_values()
+            .filter_map(|items| crate::render_primitives_bounds(items.into_iter()))
+            .collect();
+        occupied.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        occupied
+    }
+
+    pub(super) fn free_structure_origin(
+        &self,
+        occupied: &[[f64; 4]],
+        anchor: Point,
+        width: f64,
+        height: f64,
+    ) -> Point {
+        if occupied.is_empty() {
+            return anchor;
+        }
+        let gap = CLIPBOARD_PASTE_OFFSET_PT;
+        let start = anchor.x;
+        let limit = (self.state.document.document.page.width - gap).max(start + width);
+        let mut y = anchor.y;
+        // Each wrap clears at least one more occupied rectangle vertically.
+        loop {
+            let mut x = start;
+            let mut next_y = f64::INFINITY;
+            for &[x1, y1, x2, y2] in occupied {
+                if x1 >= x + width + gap {
+                    break;
+                }
+                if y + height + gap <= y1 || y >= y2 + gap || x >= x2 + gap {
+                    continue;
+                }
+                next_y = next_y.min(y2 + gap);
+                x = x2 + gap;
+            }
+            if x + width <= limit || !next_y.is_finite() || next_y <= y {
+                return Point::new(x, y);
+            }
+            y = next_y;
+        }
+    }
+
     pub fn paste_cdx(&mut self, cdx: &[u8]) -> Result<bool, String> {
         let mut source = Engine::new();
         source.load_cdx_document(cdx)?;
@@ -148,7 +223,11 @@ impl Engine {
             self.endpoint_hit_radius(),
         )
         .filter(|endpoint| endpoint.distance <= self.endpoint_focus_radius());
-        let source_node_anchor = optional_primary_template_node_anchor(&source.state.document)?;
+        let source_node_anchor = if target_endpoint.is_some() {
+            optional_primary_template_node_anchor(&source.state.document)?
+        } else {
+            None
+        };
         let target = if let (Some(endpoint), Some(source_anchor)) =
             (target_endpoint, source_node_anchor)
         {
@@ -164,11 +243,41 @@ impl Engine {
             if let Some(source_bond) =
                 optional_primary_template_bond_anchor(&source.state.document)?
             {
-                let target_bond = document_template_bond_anchor(&self.state.document, &hit.bond_id)
-                    .ok_or_else(|| {
-                        format!("template target bond '{}' was not found", hit.bond_id)
-                    })?;
+                let mut target_bond =
+                    document_template_bond_anchor(&self.state.document, &hit.bond_id).ok_or_else(
+                        || format!("template target bond '{}' was not found", hit.bond_id),
+                    )?;
+                // Match the shared edge in the direction that puts the two ring
+                // interiors on opposite sides. Rotate, never reflect, the template.
+                if source_bond.ring_side.is_some() && source_bond.ring_side == target_bond.ring_side
+                {
+                    std::mem::swap(&mut target_bond.begin, &mut target_bond.end);
+                    std::mem::swap(&mut target_bond.begin_id, &mut target_bond.end_id);
+                }
                 align_template_bond_to_bond(&mut source, &source_bond, &target_bond)?;
+                if source_bond.ring_side.is_some() && target_bond.ring_side.is_some() {
+                    let source_entries = source.state.document.editable_fragments();
+                    if let [entry] = source_entries.as_slice() {
+                        if let Some(existing) = self
+                            .state
+                            .document
+                            .editable_fragments()
+                            .into_iter()
+                            .find(|e| e.object.id == target_bond.object_id)
+                        {
+                            let shared =
+                                ring_template_matches(entry, &existing, &source_bond, &target_bond);
+                            if shared.len() == entry.fragment.nodes.len()
+                                && entry.fragment.bonds.iter().all(|b| {
+                                    matching_template_edge(existing.fragment, &shared, b).is_some()
+                                })
+                            {
+                                return Ok(false);
+                            }
+                            target_bond.reuse = shared.into_values().collect();
+                        }
+                    }
+                }
                 DocumentTemplateTarget::Bond(target_bond)
             } else {
                 center_template_document_at(&mut source.state.document, target_point)?;
@@ -223,7 +332,12 @@ impl Engine {
             .document
             .editable_fragments()
             .into_iter()
-            .filter(|entry| entry.object.id != target.object_id)
+            .filter(|entry| {
+                self.state
+                    .selection
+                    .molecule_objects
+                    .contains(&entry.object.id)
+            })
             .filter_map(|entry| {
                 let distance = entry
                     .fragment
@@ -285,7 +399,12 @@ impl Engine {
             .document
             .editable_fragments()
             .into_iter()
-            .filter(|entry| entry.object.id != target.object_id)
+            .filter(|entry| {
+                self.state
+                    .selection
+                    .molecule_objects
+                    .contains(&entry.object.id)
+            })
             .filter_map(|entry| {
                 entry
                     .fragment
@@ -324,21 +443,54 @@ impl Engine {
         if distance > crate::EPSILON.max(0.04) {
             return false;
         }
-        let pasted_bond_id = pasted_bond.id.clone();
-        let pasted_begin_id = pasted_bond.begin.clone();
-        let pasted_end_id = pasted_bond.end.clone();
+        let mut nodes = BTreeMap::from([
+            (pasted_bond.begin.clone(), target.begin_id.clone()),
+            (pasted_bond.end.clone(), target.end_id.clone()),
+        ]);
+        let mut bonds = vec![(pasted_bond.id.clone(), target.bond_id.clone())];
+        if target.reuse.len() > 2 {
+            let entries = self.state.document.editable_fragments();
+            if let (Some(existing), Some(pasted)) = (
+                entries.iter().find(|e| e.object.id == target.object_id),
+                entries.iter().find(|e| e.object.id == pasted_object_id),
+            ) {
+                for node in &existing.fragment.nodes {
+                    if !target.reuse.contains(&node.id)
+                        || node.id == target.begin_id
+                        || node.id == target.end_id
+                    {
+                        continue;
+                    }
+                    let point = existing.world_point_for_node(node);
+                    if let Some(n) = pasted
+                        .fragment
+                        .nodes
+                        .iter()
+                        .find(|n| pasted.world_point_for_node(n).distance(point) <= 0.1)
+                    {
+                        nodes.insert(n.id.clone(), node.id.clone());
+                    }
+                }
+                for b in &pasted_fragment.bonds {
+                    if b.id != pasted_bond.id {
+                        if let Some(id) = matching_template_edge(existing.fragment, &nodes, b) {
+                            bonds.push((b.id.clone(), id));
+                        }
+                    }
+                }
+            }
+        }
+        let removed_nodes = nodes.keys().cloned().collect();
+        let removed_bonds = bonds.iter().map(|(id, _)| id.clone()).collect();
         self.finish_pasted_template_fragment_merge(
             &pasted_object_id,
             pasted_translate,
             pasted_fragment,
             &target.object_id,
-            &[
-                (pasted_begin_id.clone(), target.begin_id.clone()),
-                (pasted_end_id.clone(), target.end_id.clone()),
-            ],
-            &[(pasted_bond_id.clone(), target.bond_id.clone())],
-            &BTreeSet::from([pasted_begin_id, pasted_end_id]),
-            &BTreeSet::from([pasted_bond_id]),
+            &nodes.into_iter().collect::<Vec<_>>(),
+            &bonds,
+            &removed_nodes,
+            &removed_bonds,
         )
     }
 
@@ -370,7 +522,7 @@ impl Engine {
                 }
             }
         }
-        remap_fragment_semantics_for_template_fusion(
+        crate::document::remap_fragment_semantics(
             &mut fragment,
             node_replacements,
             bond_replacements,
@@ -468,17 +620,30 @@ impl Engine {
         Ok(self.paste_clipboard())
     }
 
+    pub fn duplicate_selection(&mut self) -> bool {
+        let Some(content) = self.clipboard_content_from_selection() else {
+            return false;
+        };
+        self.with_command(EditorCommand::DuplicateSelection, |engine| {
+            engine.insert_selection_content(content)
+        })
+    }
+
     fn paste_clipboard_untracked(&mut self) -> bool {
         let Some(content) = self.clipboard.clone() else {
             return false;
         };
+        self.insert_selection_content(content)
+    }
+
+    fn insert_selection_content(&mut self, content: ClipboardContent) -> bool {
         if content.nodes.is_empty() && content.scene_objects.is_empty() {
             return false;
         }
-        if !content.nodes.is_empty() && self.state.document.editable_fragment().is_none() {
-            return false;
-        }
         self.push_undo_snapshot();
+        if !content.nodes.is_empty() {
+            self.state.document.ensure_molecule_for_insert();
+        }
         let mut id_map = BTreeMap::new();
         let mut pasted_node_ids = Vec::new();
         let mut pasted_bond_ids = Vec::new();
@@ -535,7 +700,7 @@ impl Engine {
 
         if !nodes_to_insert.is_empty() {
             let stroke_width = self.options.bond_stroke_world_pt().value();
-            let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+            let Some(mut entry) = self.state.document.insertion_fragment_mut() else {
                 self.undo_stack.pop();
                 return false;
             };
@@ -595,6 +760,9 @@ impl Engine {
                 entity_id_map.insert(step.id.clone(), self.next_id("reaction_step"));
             }
         }
+        // Whole tables already carry their remapped cell memberships.
+        let assign_cells = !content.scene_objects.iter().any(|o| o.payload.table.is_some())
+            && self.state.document.objects.iter().any(|o| o.payload.table.is_some());
         for source in &content.scene_objects {
             let mut object = super::select::drag::translated_scene_object(
                 source,
@@ -611,6 +779,16 @@ impl Engine {
                 pasted_molecule_ids.push(object.id.clone());
             } else {
                 pasted_scene_ids.push(object.id.clone());
+            }
+            if assign_cells {
+                if let Some([left, top, right, bottom]) =
+                    super::select::object_selection_bounds_for_render(&self.state.document, &object)
+                {
+                    self.attach_new_object_to_cell(
+                        Point::new((left + right) / 2., (top + bottom) / 2.),
+                        object.id.clone(),
+                    );
+                }
             }
             self.state.document.objects.push(object);
         }
@@ -690,8 +868,28 @@ impl Engine {
                 relation.data["chemicalPropertyId"] = serde_json::json!(property_id);
             }
         }
+        // Whole copied molecules were assigned new graph IDs above. Include
+        // those IDs in the selection so hit testing, drag and delete operate
+        // on the pasted atoms and bonds, just as they do after Select All.
+        let mut pasted_label_ids = Vec::new();
+        if !pasted_molecule_ids.is_empty() {
+            let selected: BTreeSet<_> = pasted_molecule_ids.iter().map(String::as_str).collect();
+            for entry in self.state.document.editable_fragments() {
+                if !selected.contains(entry.object.id.as_str()) {
+                    continue;
+                }
+                for node in &entry.fragment.nodes {
+                    pasted_node_ids.push(node.id.clone());
+                    if node.label.is_some() {
+                        pasted_label_ids.push(node.id.clone());
+                    }
+                }
+                pasted_bond_ids.extend(entry.fragment.bonds.iter().map(|b| b.id.clone()));
+            }
+        }
         self.state.selection = SelectionState {
             arrow_objects: pasted_scene_ids,
+            label_nodes: pasted_label_ids,
             molecule_objects: pasted_molecule_ids,
             nodes: pasted_node_ids,
             bonds: pasted_bond_ids,
@@ -706,6 +904,25 @@ impl Engine {
             return None;
         }
         let entry = self.state.document.editable_fragment();
+        let partial_molecules = self.selected_molecule_clipboard_objects();
+        // A fragment copied out of a table must have its own graph, even
+        // when its source happens to be the primary editable molecule.
+        let cell_fragment = !partial_molecules.is_empty()
+            && self.state.document.scene_objects().into_iter()
+                .filter_map(|object| object.payload.table.as_ref())
+                .flat_map(|table| &table.cells)
+                .flat_map(|cell| &cell.content_object_ids)
+                .any(|id| partial_molecules.contains_key(id));
+        if cell_fragment || partial_molecules.keys().any(|id| {
+            entry
+                .as_ref()
+                .is_none_or(|primary| primary.object.id != *id)
+        }) {
+            return self
+                .document_from_selection_with_molecules(partial_molecules)
+                .map(clipboard_content_from_document);
+        }
+
         let mut node_ids: BTreeSet<String> = self.state.selection.nodes.iter().cloned().collect();
         node_ids.extend(self.state.selection.label_nodes.iter().cloned());
 
@@ -922,6 +1139,13 @@ impl Engine {
     }
 
     fn document_from_selection(&self) -> Option<ChemSemaDocument> {
+        self.document_from_selection_with_molecules(self.selected_molecule_clipboard_objects())
+    }
+
+    fn document_from_selection_with_molecules(
+        &self,
+        partial_molecules: BTreeMap<String, (SceneObject, String, Resource)>,
+    ) -> Option<ChemSemaDocument> {
         if self.state.selection.is_empty() {
             return None;
         }
@@ -934,10 +1158,10 @@ impl Engine {
             return Some(document);
         }
 
-        let selected_molecule = self.selected_molecule_clipboard_object();
         let mut selected_object_ids: BTreeSet<String> =
             self.state.selection.text_objects.iter().cloned().collect();
         selected_object_ids.extend(self.state.selection.arrow_objects.iter().cloned());
+        selected_object_ids.extend(self.state.selection.molecule_objects.iter().cloned());
         for object_id in &self.state.selection.arrow_objects {
             let Some(table) = self
                 .state
@@ -957,14 +1181,12 @@ impl Engine {
 
         let mut objects = Vec::new();
         for object in &self.state.document.objects {
-            if selected_molecule
-                .as_ref()
-                .is_some_and(|(molecule, _, _)| molecule.id == object.id)
-            {
-                objects.push(selected_molecule.as_ref().unwrap().0.clone());
-                continue;
-            }
-            clone_selected_scene_objects(object, &selected_object_ids, &mut objects);
+            clone_selected_scene_objects(
+                object,
+                &selected_object_ids,
+                &partial_molecules,
+                &mut objects,
+            );
         }
         if objects.is_empty() {
             return None;
@@ -973,8 +1195,10 @@ impl Engine {
         let mut document = self.state.document.clone();
         document.document.id = "doc_clipboard_selection".to_string();
         document.document.title = "ChemSema Clipboard Selection".to_string();
+        // Whole-file passthrough may reintroduce unselected source objects during CDXML export.
+        document.interchange = Default::default();
         document.objects = objects;
-        if let Some((_, resource_ref, resource)) = selected_molecule {
+        for (_, resource_ref, resource) in partial_molecules.into_values() {
             document.resources.insert(resource_ref, resource);
         }
         let mut retained = document
@@ -1016,6 +1240,14 @@ impl Engine {
             retained.extend(fragment.nodes.iter().map(|node| node.id.clone()));
             retained.extend(fragment.bonds.iter().map(|bond| bond.id.clone()));
         }
+        let used_resources = document
+            .scene_objects()
+            .into_iter()
+            .filter_map(|object| object.payload.resource_ref.clone())
+            .collect::<BTreeSet<_>>();
+        document
+            .resources
+            .retain(|id, _| used_resources.contains(id));
         document.links.retain(|relation| {
             relation
                 .endpoints
@@ -1041,20 +1273,81 @@ impl Engine {
         Some(document)
     }
 
-    fn selected_molecule_clipboard_object(&self) -> Option<(SceneObject, String, Resource)> {
-        let entry = self.state.document.editable_fragment()?;
-        let resource_ref = entry.object.payload.resource_ref.clone()?;
-
-        let mut node_ids: BTreeSet<String> = self.state.selection.nodes.iter().cloned().collect();
-        node_ids.extend(self.state.selection.label_nodes.iter().cloned());
-
-        let selected_bonds: BTreeSet<&str> = self
+    fn selected_molecule_clipboard_objects(
+        &self,
+    ) -> BTreeMap<String, (SceneObject, String, Resource)> {
+        let mut selected_nodes = self
+            .state
+            .selection
+            .nodes
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        selected_nodes.extend(self.state.selection.label_nodes.iter().cloned());
+        let mut selected_bonds = self
             .state
             .selection
             .bonds
             .iter()
-            .map(String::as_str)
-            .collect();
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let whole_molecules = self
+            .state
+            .selection
+            .molecule_objects
+            .iter()
+            .collect::<BTreeSet<_>>();
+        let fragments = self.state.document.editable_fragments();
+
+        // A whole-object selection identifies its fragment even in legacy files with repeated local IDs.
+        for entry in fragments
+            .iter()
+            .filter(|entry| whole_molecules.contains(&entry.object.id))
+        {
+            for node in &entry.fragment.nodes {
+                selected_nodes.remove(&node.id);
+            }
+            for bond in &entry.fragment.bonds {
+                selected_bonds.remove(&bond.id);
+            }
+        }
+
+        fragments
+            .into_iter()
+            .filter(|entry| !whole_molecules.contains(&entry.object.id))
+            .filter_map(|entry| {
+                let id = entry.object.id.clone();
+                self.selected_molecule_clipboard_object(
+                    entry,
+                    &mut selected_nodes,
+                    &mut selected_bonds,
+                )
+                .map(|molecule| (id, molecule))
+            })
+            .collect()
+    }
+
+    fn selected_molecule_clipboard_object(
+        &self,
+        entry: EditableFragment<'_>,
+        selected_nodes: &mut BTreeSet<String>,
+        selected_bonds: &mut BTreeSet<String>,
+    ) -> Option<(SceneObject, String, Resource)> {
+        let resource_ref = entry.object.payload.resource_ref.clone()?;
+        let mut node_ids = entry
+            .fragment
+            .nodes
+            .iter()
+            .filter(|node| selected_nodes.remove(&node.id))
+            .map(|node| node.id.clone())
+            .collect::<BTreeSet<_>>();
+        let selected_bonds = entry
+            .fragment
+            .bonds
+            .iter()
+            .filter(|bond| selected_bonds.remove(&bond.id))
+            .map(|bond| bond.id.as_str())
+            .collect::<BTreeSet<_>>();
         for bond in &entry.fragment.bonds {
             if selected_bonds.contains(bond.id.as_str()) {
                 node_ids.insert(bond.begin.clone());
@@ -1108,7 +1401,7 @@ impl Engine {
         object.payload.bbox = Some(fragment.bbox);
 
         let mut resource = self.state.document.resources.get(&resource_ref)?.clone();
-        resource.data = ResourceData::Fragment(fragment);
+        resource.data = ResourceData::fragment(fragment);
         Some((object, resource_ref, resource))
     }
 
@@ -1227,6 +1520,8 @@ enum DocumentTemplateTarget {
 
 #[derive(Clone)]
 struct DocumentTemplateBondAnchor {
+    reuse: BTreeSet<String>,
+    ring_side: Option<crate::DoubleBondPlacement>,
     object_id: String,
     bond_id: String,
     begin_id: String,
@@ -1241,11 +1536,24 @@ struct TemplateNodeAnchor {
 }
 
 struct TemplateBondAnchor {
+    ring_side: Option<crate::DoubleBondPlacement>,
     bond_id: String,
     begin_id: String,
     end_id: String,
     begin: Point,
     end: Point,
+}
+
+// Fusion removes the source atom in favour of the existing canvas atom.
+// Never consume an element, charge, isotope or explicit label as a bare vertex.
+fn reusable_template_carbon(node: &Node) -> bool {
+    node.atomic_number == 6
+        && node.charge == 0
+        && node.label.is_none()
+        && node.atom_properties.is_default()
+        && node.external_connection.is_none()
+        && !node.is_placeholder
+        && node.nmr_assignments.is_empty()
 }
 
 fn optional_primary_template_node_anchor(
@@ -1257,11 +1565,24 @@ fn optional_primary_template_node_anchor(
     let node = entry
         .fragment
         .nodes
-        .first()
-        .ok_or_else(|| "template molecular fragment has no attachment node".to_string())?;
+        .iter()
+        .find(|node| reusable_template_carbon(node))
+        .ok_or_else(|| {
+            "No unlabelled carbon is available for attachment. Place the template on empty canvas instead.".to_string()
+        })?;
+    let directions = adjacent_directions(&entry, &node.id);
+    let direction = match directions.as_slice() {
+        [_, _] => {
+            // Aim the occupied sector at the target's open sector. Aligning only
+            // the first bond can superimpose the other arm on an existing ring.
+            let open = crate::largest_angular_gap(&directions);
+            Some(crate::normalize_angle(open.center + 180.0))
+        }
+        _ => directions.first().copied(),
+    };
     Ok(Some(TemplateNodeAnchor {
         node_id: node.id.clone(),
-        direction: adjacent_directions(&entry, &node.id).into_iter().next(),
+        direction,
     }))
 }
 
@@ -1271,9 +1592,18 @@ fn optional_primary_template_bond_anchor(
     let Some(entry) = document.editable_fragments().into_iter().next() else {
         return Ok(None);
     };
-    let Some(bond) = entry.fragment.bonds.first() else {
+    if entry.fragment.bonds.is_empty() {
         return Ok(None);
-    };
+    }
+    let carbons: BTreeSet<_> = entry.fragment.nodes.iter()
+        .filter(|node| reusable_template_carbon(node))
+        .map(|node| node.id.as_str())
+        .collect();
+    let bond = entry.fragment.bonds.iter()
+        .find(|b| carbons.contains(b.begin.as_str()) && carbons.contains(b.end.as_str()))
+        .ok_or_else(|| {
+            "No unlabelled carbon pair is available for fusion. Place the template on empty canvas instead.".to_string()
+        })?;
     let begin = entry
         .fragment
         .nodes
@@ -1289,6 +1619,12 @@ fn optional_primary_template_bond_anchor(
         .map(|node| entry.world_point_for_node(node))
         .ok_or_else(|| "template fusion bond end node was not found".to_string())?;
     Ok(Some(TemplateBondAnchor {
+        ring_side: super::bond_styles::ring_side_for_segment(
+            entry.fragment,
+            &bond.begin,
+            &bond.end,
+            Some(&bond.id),
+        ),
         bond_id: bond.id.clone(),
         begin_id: bond.begin.clone(),
         end_id: bond.end.clone(),
@@ -1320,6 +1656,13 @@ fn document_template_bond_anchor(
             .find(|node| node.id == bond.end)
             .map(|node| entry.world_point_for_node(node))?;
         Some(DocumentTemplateBondAnchor {
+            reuse: BTreeSet::new(),
+            ring_side: super::bond_styles::ring_side_for_segment(
+                entry.fragment,
+                &bond.begin,
+                &bond.end,
+                Some(&bond.id),
+            ),
             object_id: entry.object.id.clone(),
             bond_id: bond.id.clone(),
             begin_id: bond.begin.clone(),
@@ -1357,6 +1700,68 @@ fn align_template_node_to_endpoint(
         target.point.y - next_anchor.y - CLIPBOARD_PASTE_OFFSET_PT,
     );
     Ok(())
+}
+
+fn matching_template_edge(
+    existing: &crate::MoleculeFragment,
+    nodes: &BTreeMap<String, String>,
+    bond: &Bond,
+) -> Option<String> {
+    let a = nodes.get(&bond.begin)?;
+    let b = nodes.get(&bond.end)?;
+    existing
+        .bonds
+        .iter()
+        .find(|edge| (&edge.begin == a && &edge.end == b) || (&edge.begin == b && &edge.end == a))
+        .map(|edge| edge.id.clone())
+}
+
+// Grow the shared edge through coincident neighbours only. Never collapse a
+// nearby disconnected atom or discard a labelled template substituent.
+fn ring_template_matches(
+    source: &EditableFragment<'_>,
+    existing: &EditableFragment<'_>,
+    anchor: &TemplateBondAnchor,
+    target: &DocumentTemplateBondAnchor,
+) -> BTreeMap<String, String> {
+    let mut matched = BTreeMap::from([
+        (anchor.begin_id.clone(), target.begin_id.clone()),
+        (anchor.end_id.clone(), target.end_id.clone()),
+    ]);
+    loop {
+        let previous = matched.len();
+        for edge in &source.fragment.bonds {
+            let (known, next) = match (matched.get(&edge.begin), matched.get(&edge.end)) {
+                (Some(id), None) => (id, &edge.end),
+                (None, Some(id)) => (id, &edge.begin),
+                _ => continue,
+            };
+            let Some(node) = source.fragment.nodes.iter().find(|n| &n.id == next) else {
+                continue;
+            };
+            if !reusable_template_carbon(node) {
+                continue;
+            }
+            let p = source.world_point_for_node(node);
+            let dest = Point::new(
+                p.x + CLIPBOARD_PASTE_OFFSET_PT,
+                p.y + CLIPBOARD_PASTE_OFFSET_PT,
+            );
+            if let Some(other) = existing.fragment.nodes.iter().find(|other| {
+                existing.world_point_for_node(other).distance(dest) <= 0.08
+                    && !matched.values().any(|id| id == &other.id)
+                    && existing.fragment.bonds.iter().any(|b| {
+                        (&b.begin == known && b.end == other.id)
+                            || (&b.end == known && b.begin == other.id)
+                    })
+            }) {
+                matched.insert(next.clone(), other.id.clone());
+            }
+        }
+        if matched.len() == previous {
+            return matched;
+        }
+    }
 }
 
 fn align_template_bond_to_bond(
@@ -1462,7 +1867,7 @@ fn molecular_template_attachment_direction(
     }
 }
 
-fn translate_document_objects(document: &mut ChemSemaDocument, delta_x: f64, delta_y: f64) {
+pub(crate) fn translate_document_objects(document: &mut ChemSemaDocument, delta_x: f64, delta_y: f64) {
     document.objects = document
         .objects
         .iter()
@@ -1774,7 +2179,7 @@ fn remap_clipboard_resource(
     resource: &mut Resource,
     entity_ids: &mut BTreeMap<String, String>,
 ) {
-    let ResourceData::Fragment(fragment) = &mut resource.data else {
+    let Some(fragment) = resource.data.as_fragment_mut() else {
         return;
     };
     let mut node_ids = BTreeMap::new();
@@ -1827,6 +2232,7 @@ fn remap_clipboard_resource(
 fn clone_selected_scene_objects(
     object: &SceneObject,
     selected_ids: &BTreeSet<String>,
+    partial_molecules: &BTreeMap<String, (SceneObject, String, Resource)>,
     out: &mut Vec<SceneObject>,
 ) {
     if selected_ids.contains(&object.id) {
@@ -1834,9 +2240,14 @@ fn clone_selected_scene_objects(
         return;
     }
 
+    if let Some((molecule, _, _)) = partial_molecules.get(&object.id) {
+        out.push(molecule.clone());
+        return;
+    }
+
     let mut children = Vec::new();
     for child in &object.children {
-        clone_selected_scene_objects(child, selected_ids, &mut children);
+        clone_selected_scene_objects(child, selected_ids, partial_molecules, &mut children);
     }
     if !children.is_empty() {
         let mut clone = object.clone();
@@ -1960,93 +2371,6 @@ fn remap_clipboard_semantics(
         })
         .collect();
     (remapped_stereo, remapped_interactions)
-}
-
-fn remap_fragment_semantics_for_template_fusion(
-    fragment: &mut crate::MoleculeFragment,
-    node_replacements: &[(String, String)],
-    bond_replacements: &[(String, String)],
-) {
-    use chemsema_chemical_graph::{StereoCarrierV2, StereoReferenceV2};
-
-    let node_map = node_replacements
-        .iter()
-        .cloned()
-        .collect::<BTreeMap<_, _>>();
-    let bond_map = bond_replacements
-        .iter()
-        .cloned()
-        .collect::<BTreeMap<_, _>>();
-    let replace_node = |id: &mut String| {
-        if let Some(next) = node_map.get(id) {
-            *id = next.clone();
-        }
-    };
-    let replace_bond = |id: &mut String| {
-        if let Some(next) = bond_map.get(id) {
-            *id = next.clone();
-        }
-    };
-    let replace_carrier = |carrier: &mut StereoCarrierV2| match carrier {
-        StereoCarrierV2::Atom(atom)
-        | StereoCarrierV2::LonePair(atom)
-        | StereoCarrierV2::DuplicateAtom(atom) => replace_node(atom),
-        StereoCarrierV2::Bond(bond) => replace_bond(bond),
-        StereoCarrierV2::AtomSet(atoms) | StereoCarrierV2::Plane(atoms) => {
-            atoms.iter_mut().for_each(&replace_node)
-        }
-        StereoCarrierV2::Axis(atoms) => atoms.iter_mut().for_each(&replace_node),
-        StereoCarrierV2::Torsion(atoms) => atoms.iter_mut().for_each(&replace_node),
-        StereoCarrierV2::ConjugatedDoubleBondPair(bonds) => {
-            bonds.iter_mut().for_each(&replace_bond)
-        }
-    };
-
-    for element in &mut fragment.stereo {
-        match element {
-            StereoElementV2::Tetrahedral {
-                center, references, ..
-            } => {
-                replace_node(center);
-                for reference in references {
-                    if let StereoReferenceV2::Atom(atom) = reference {
-                        replace_node(atom);
-                    }
-                }
-            }
-            StereoElementV2::DoubleBond {
-                bond,
-                left_reference,
-                right_reference,
-                ..
-            } => {
-                replace_bond(bond);
-                replace_node(left_reference);
-                replace_node(right_reference);
-            }
-            StereoElementV2::EnhancedGroup { .. } => {}
-            StereoElementV2::Extended { carriers, .. }
-            | StereoElementV2::Conformation { carriers, .. }
-            | StereoElementV2::Unspecified { carriers, .. } => {
-                carriers.iter_mut().for_each(&replace_carrier);
-            }
-        }
-    }
-    for interaction in &mut fragment.interactions {
-        for atom in interaction
-            .centers
-            .iter_mut()
-            .flat_map(|center| center.atoms.iter_mut())
-        {
-            replace_node(atom);
-        }
-    }
-    for area in &mut fragment.colored_areas {
-        for bond in &mut area.basis_bonds {
-            replace_bond(bond);
-        }
-        area.basis_bonds.dedup();
-    }
 }
 
 fn remap_document_references_for_template_fusion(

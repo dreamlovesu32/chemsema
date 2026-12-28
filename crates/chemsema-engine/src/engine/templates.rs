@@ -236,7 +236,7 @@ impl Engine {
             },
             |engine| {
                 engine.push_undo_snapshot();
-                if !engine.insert_ring_plan(plan, false) {
+                if !engine.insert_ring_plan(plan, false, drag.start) {
                     engine.undo_stack.pop();
                     return false;
                 }
@@ -258,7 +258,8 @@ impl Engine {
         }
         let plan = self.template_ring_plan(drag, drag.current)?;
         let mut document = self.state.document.clone();
-        insert_ring_plan_into_document(&mut document, plan, true, &mut 0, self)?;
+        let object_id = ring_destination(&mut document, &plan, drag.start, self)?;
+        insert_ring_plan_into_document(&object_id, &mut document, plan, true, &mut 0, self)?;
         Some(document)
     }
 
@@ -272,7 +273,9 @@ impl Engine {
         document.format = self.state.document.format.clone();
         document.document = self.state.document.document.clone();
         document.styles = self.state.document.styles.clone();
-        insert_ring_plan_into_document(&mut document, plan, true, &mut 0, self)?;
+        document.ensure_molecule_for_insert();
+        let object_id = document.insertion_fragment()?.object.id.clone();
+        insert_ring_plan_into_document(&object_id, &mut document, plan, true, &mut 0, self)?;
         Some(document)
     }
 
@@ -579,7 +582,7 @@ impl Engine {
         };
         let changed = self.with_command(command, |engine| {
             engine.push_undo_snapshot();
-            if !engine.insert_ring_plan(plan, false) {
+            if !engine.insert_ring_plan(plan, false, Point::new(x, y)) {
                 engine.undo_stack.pop();
                 return false;
             }
@@ -652,7 +655,7 @@ impl Engine {
         &self,
         bond_id: &str,
     ) -> Option<(String, String, Point, Point)> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.insertion_fragments().find(|e| e.fragment.bonds.iter().any(|b| b.id == bond_id))?;
         let bond = entry
             .fragment
             .bonds
@@ -679,7 +682,7 @@ impl Engine {
     fn template_bond_order_from_id(&self, bond_id: &str) -> Option<u8> {
         self.state
             .document
-            .editable_fragment()?
+            .insertion_fragments().find(|e| e.fragment.bonds.iter().any(|b| b.id == bond_id))?
             .fragment
             .bonds
             .iter()
@@ -689,27 +692,28 @@ impl Engine {
 
     fn template_alternating_six_cycle_for_single_bond(&self, bond_id: &str) -> Option<Vec<String>> {
         alternating_six_cycle_for_single_bond(
-            self.state.document.editable_fragment()?.fragment,
+            self.state.document.insertion_fragments().find(|e| e.fragment.bonds.iter().any(|b| b.id == bond_id))?.fragment,
             bond_id,
         )
     }
 
-    fn insert_ring_plan(&mut self, plan: RingPlan, preview: bool) -> bool {
+    fn insert_ring_plan(&mut self, plan: RingPlan, preview: bool, start: Point) -> bool {
         let mut ignored = 0;
         let mut document = self.state.document.clone();
+        let Some(object_id) = ring_destination(&mut document, &plan, start, self) else { return false; };
         let changed =
-            insert_ring_plan_into_document(&mut document, plan, preview, &mut ignored, self)
+            insert_ring_plan_into_document(&object_id, &mut document, plan, preview, &mut ignored, self)
                 .unwrap_or(false);
         if changed {
             self.state.document = document;
             self.next_id = self.infer_next_id();
-            if let Some(bond_id) = self
+            let last_bond = self
                 .state
                 .document
-                .editable_fragment()
+                .insertion_fragments().find(|e| e.object.id == object_id)
                 .and_then(|entry| entry.fragment.bonds.last())
-                .map(|bond| bond.id.clone())
-            {
+                .map(|bond| bond.id.clone());
+            if let Some(bond_id) = last_bond {
                 self.note_pending_select_target(PendingSelectTarget::MoleculeBond(bond_id));
             }
         }
@@ -749,7 +753,7 @@ impl Engine {
     }
 
     fn bond_node_ids(&self, bond_id: &str) -> Option<(String, String)> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.insertion_fragments().find(|e| e.fragment.bonds.iter().any(|b| b.id == bond_id))?;
         let bond = entry
             .fragment
             .bonds
@@ -814,7 +818,7 @@ impl Engine {
         end: Point,
         side: f64,
     ) -> usize {
-        let Some(entry) = self.state.document.editable_fragment() else {
+        let Some(entry) = self.state.document.insertion_fragments().find(|e| e.fragment.bonds.iter().any(|b| b.id == bond_id)) else {
             return 0;
         };
         let Some((begin_id, end_id)) = self.bond_node_ids(bond_id) else {
@@ -856,7 +860,7 @@ impl Engine {
     }
 
     fn reusable_node_id_at(&self, point: Point) -> Option<String> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.insertion_fragment()?;
         for node in &entry.fragment.nodes {
             let node_point = entry.world_point_for_node(node);
             if node_point.distance(point) <= RING_REUSE_RADIUS {
@@ -1041,7 +1045,7 @@ fn endpoint_click_ring_axis_angle(document: &ChemSemaDocument, anchor: &BondAnch
     let Some(node_id) = anchor.node_id.as_deref() else {
         return crate::default_angle_for_anchor(document, anchor);
     };
-    let Some(entry) = document.editable_fragment() else {
+    let Some(entry) = document.insertion_fragments().find(|e| e.fragment.nodes.iter().any(|n| n.id == node_id)) else {
         return crate::default_angle_for_anchor(document, anchor);
     };
     let directions = adjacent_directions(&entry, node_id);
@@ -1526,14 +1530,33 @@ fn relayout_alternating_cycle_with_shared_double(
     changed
 }
 
+fn ring_destination(
+    document: &mut ChemSemaDocument,
+    plan: &RingPlan,
+    start: Point,
+    engine: &Engine,
+) -> Option<String> {
+    let mut anchors = plan.attach_edges.iter().map(|(id, _)| id)
+        .chain(plan.vertices.iter().filter_map(|v| v.node_id.as_ref()));
+    if let Some(first) = anchors.next() {
+        let entry = document.insertion_fragments()
+            .find(|e| e.fragment.nodes.iter().any(|n| &n.id == first))?;
+        // Never create bonds referring to nodes in another resource.
+        return anchors.all(|id| entry.fragment.nodes.iter().any(|n| &n.id == id))
+            .then(|| entry.object.id.clone());
+    }
+    Some(Engine::free_molecule_in_document(document, engine.editable_cell_hit(start)))
+}
+
 fn insert_ring_plan_into_document(
+    object_id: &str,
     document: &mut ChemSemaDocument,
     plan: RingPlan,
     preview: bool,
     preview_counter: &mut usize,
     engine: &Engine,
 ) -> Option<bool> {
-    let stroke_width = template_stroke_width(document, &plan, engine);
+    let stroke_width = template_stroke_width(object_id, document, &plan, engine);
     let line_styles = engine.pending_line_styles();
     let line_weights = engine.pending_line_weights();
     let mut node_ids = Vec::new();
@@ -1541,7 +1564,7 @@ fn insert_ring_plan_into_document(
     let mut changed = false;
 
     {
-        let entry = document.editable_fragment()?;
+        let entry = document.insertion_fragments().find(|e| e.object.id == object_id)?;
         let object_translate = entry.object.transform.translate;
         for (index, vertex) in plan.vertices.iter().enumerate() {
             if let Some(node_id) = &vertex.node_id {
@@ -1568,7 +1591,7 @@ fn insert_ring_plan_into_document(
         }
     }
 
-    let mut entry = document.editable_fragment_mut()?;
+    let mut entry = document.editable_fragment_mut_for_object(object_id)?;
     let object_translate = entry.object.transform.translate;
     entry.fragment.nodes.extend(nodes_to_insert);
 
@@ -1616,9 +1639,9 @@ fn insert_ring_plan_into_document(
     Some(changed)
 }
 
-fn template_stroke_width(document: &ChemSemaDocument, plan: &RingPlan, engine: &Engine) -> f64 {
+fn template_stroke_width(object_id: &str, document: &ChemSemaDocument, plan: &RingPlan, engine: &Engine) -> f64 {
     let default_stroke_width = engine.options.bond_stroke_world_pt().value();
-    let Some(entry) = document.editable_fragment() else {
+    let Some(entry) = document.insertion_fragments().find(|e| e.object.id == object_id) else {
         return default_stroke_width;
     };
     let style_width = entry

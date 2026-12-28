@@ -23,6 +23,7 @@ pub struct GelElectrophoresisData {
     pub line_width: f64,
     #[serde(default = "default_bold_width")]
     pub bold_width: f64,
+    /// CDXML axis layout value retained for interchange.
     #[serde(default = "default_axis_width")]
     pub axis_width: f64,
     #[serde(default = "default_margin_width")]
@@ -110,6 +111,34 @@ pub struct GelBand {
 }
 
 impl GelElectrophoresisData {
+    pub(crate) fn uses_mass_scale(&self) -> bool {
+        (1..=3).contains(&self.unit_id) && self.start_range > 0.0 && self.end_range > 0.0
+    }
+
+    pub(crate) fn lane_center(&self, width: f64, index: usize) -> f64 {
+        const NATIVE_OUTER_MARGIN: f64 = 20.0;
+        let count = self.lanes.len() as f64;
+        if self.uses_mass_scale() && width > 2.0 * NATIVE_OUTER_MARGIN {
+            NATIVE_OUTER_MARGIN + (index as f64 + 0.5) * (width - 2.0 * NATIVE_OUTER_MARGIN) / count
+        } else {
+            width * (index as f64 + 1.0) / (count + 1.0)
+        }
+    }
+
+    pub(crate) fn band_size(&self, band: &GelBand, width: f64, height: f64) -> (f64, f64) {
+        if self.uses_mass_scale() {
+            (
+                (band.width + 1.0).min(width),
+                (band.height + 1.0).min(height),
+            )
+        } else {
+            (
+                band.width.min(width / (self.lanes.len() as f64 + 1.0)),
+                band.height.min(height),
+            )
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if ![
             self.start_range,
@@ -153,6 +182,135 @@ impl GelElectrophoresisData {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GelAxisLayout {
+    unit: i32,
+    scale_start: f64,
+    scale_end: f64,
+    logarithmic: bool,
+    top: f64,
+    bottom: f64,
+}
+
+impl GelAxisLayout {
+    pub(crate) fn new(gel: &GelElectrophoresisData, top: f64, height: f64) -> Option<Self> {
+        let unit = gel.unit_id;
+        if !(0..=3).contains(&unit) || (gel.end_range - gel.start_range).abs() <= crate::EPSILON {
+            return None;
+        }
+        let logarithmic = gel.uses_mass_scale();
+        let (scale_start, scale_end, top, bottom) = if logarithmic {
+            let margin_scale = (height / 35.0).min(1.0);
+            (
+                gel.start_range.log10(),
+                gel.end_range.log10(),
+                top + 7.5 * margin_scale,
+                top + height - 10.0 * margin_scale,
+            )
+        } else {
+            (gel.start_range, gel.end_range, top, top + height)
+        };
+        if !scale_start.is_finite() || !scale_end.is_finite() || scale_start == scale_end {
+            return None;
+        }
+        Some(Self {
+            unit,
+            scale_start,
+            scale_end,
+            logarithmic,
+            top,
+            bottom,
+        })
+    }
+
+    pub(crate) fn band_fraction(self, value: f64) -> f64 {
+        let scaled = if self.logarithmic {
+            value.max(f64::MIN_POSITIVE).log10()
+        } else {
+            value
+        };
+        ((scaled - self.scale_start) / (self.scale_end - self.scale_start)).clamp(0.0, 1.0)
+    }
+
+    fn scale_at(self, fraction_from_top: f64) -> f64 {
+        let fraction = self.axis_fraction(fraction_from_top);
+        self.scale_start * (1.0 - fraction) + self.scale_end * fraction
+    }
+
+    fn axis_fraction(self, fraction_from_top: f64) -> f64 {
+        if self.unit == 3 && !self.logarithmic {
+            fraction_from_top
+        } else {
+            1.0 - fraction_from_top
+        }
+    }
+
+    pub(crate) fn y_at_fraction(self, fraction_from_top: f64) -> f64 {
+        self.top + (self.bottom - self.top) * fraction_from_top
+    }
+
+    pub(crate) fn band_y(self, value: f64) -> f64 {
+        let fraction = self.band_fraction(value);
+        self.y_at_fraction(self.axis_fraction(fraction))
+    }
+
+    pub(crate) fn value_at_band_fraction(self, fraction: f64) -> f64 {
+        let scale = self.scale_start * (1.0 - fraction) + self.scale_end * fraction;
+        if self.logarithmic {
+            10.0_f64.powf(scale)
+        } else {
+            scale
+        }
+    }
+
+    pub(crate) fn value_at_y(self, y: f64) -> f64 {
+        let fraction = ((y - self.top) / (self.bottom - self.top)).clamp(0.0, 1.0);
+        self.value_at_band_fraction(self.axis_fraction(fraction))
+    }
+
+    pub(crate) fn axis_title(self) -> Option<&'static str> {
+        if !self.logarithmic {
+            return None;
+        }
+        match self.unit {
+            1 => Some("log(Mass/kDa)"),
+            2 => Some("Mass(kDa)"),
+            3 => Some("Distance"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tick_label(self, fraction_from_top: f64) -> String {
+        let scale = self.scale_at(fraction_from_top);
+        match self.unit {
+            1 => format!("{scale:.2}"),
+            2 => {
+                let value = 10.0_f64.powf(scale);
+                if value >= 10.0 {
+                    format!("{value:.0}")
+                } else {
+                    crate::round2(value).to_string()
+                }
+            }
+            3 => format!("{fraction_from_top:.2}"),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn band_label(self, value: f64) -> String {
+        let text = crate::round2(value).to_string();
+        if !self.logarithmic || value <= 0.0 {
+            return text;
+        }
+        match self.unit {
+            1 => format!("{:.2}", value.log10()),
+            2 => format!("{text} kDa"),
+            3 => format!("{:.2}", 1.0 - self.band_fraction(value)),
+            _ => text,
+        }
     }
 }
 

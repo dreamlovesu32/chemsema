@@ -153,6 +153,10 @@ impl Engine {
         crate::document_to_sdf(&self.state.document)
     }
 
+    pub fn document_mol(&self) -> Result<String, String> {
+        crate::document_to_mol(&self.state.document)
+    }
+
     pub fn document_svg(&self) -> String {
         crate::document_to_svg(&self.state.document)
     }
@@ -165,7 +169,13 @@ impl Engine {
         if scope == RenderBoundsScope::Selection {
             return self.selection_bounds();
         }
-        let primitives = self.render_list();
+        Self::render_bounds_for_primitives(&self.render_list(), scope)
+    }
+
+    pub(crate) fn render_bounds_for_primitives(
+        primitives: &[RenderPrimitive],
+        scope: RenderBoundsScope,
+    ) -> Option<[f64; 4]> {
         render_primitives_bounds(
             primitives
                 .iter()
@@ -174,16 +184,8 @@ impl Engine {
     }
 
     pub fn load_document_json(&mut self, json: &str) -> Result<(), String> {
-        let legacy_spatial_symbol_links = serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|value| {
-                value
-                    .pointer("/format/version")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .is_some_and(|version| version == "0.1");
-        let mut document = crate::parse_document_json(json)?;
+        let (mut document, legacy_spatial_symbol_links) =
+            crate::document::parse_document_json_with_origin(json)?;
         refresh_repeating_units(&mut document);
         let options = editor_options_from_document(&document);
         let document_style_preset = document_style_preset_from_document(&document).to_string();

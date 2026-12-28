@@ -427,7 +427,7 @@ pub(super) fn clipboard_document_for_fragment_target(
             .get(&resource_ref)
             .ok_or_else(|| format!("Missing molecule resource '{resource_ref}'."))?
             .clone();
-        resource.data = ResourceData::Fragment(fragment);
+        resource.data = ResourceData::fragment(fragment);
 
         let mut out = document.clone();
         out.objects = vec![object];

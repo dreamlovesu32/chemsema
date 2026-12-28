@@ -99,6 +99,7 @@ impl Engine {
                 entry.object.transform.translate,
                 next_options.bond_stroke_world_pt().value(),
                 Some(glyph_clip_profile),
+                false,
             );
             entry.update_bounds();
         }
@@ -415,6 +416,7 @@ impl Engine {
                 entry.object.transform.translate,
                 next_options.bond_stroke_world_pt().value(),
                 Some(glyph_clip_profile),
+                false,
             );
             entry.update_bounds();
         }

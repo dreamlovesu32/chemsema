@@ -245,7 +245,7 @@ pub fn hit_test_arrow_center(
     radius: f64,
 ) -> Option<HoverArrow> {
     let mut best: Option<(f64, HoverArrow)> = None;
-    for object in document.scene_objects() {
+    for object in document.visible_scene_objects() {
         if object.object_type != "line" || !object.visible {
             continue;
         }
@@ -289,6 +289,42 @@ pub fn hit_test_arrow_center(
         ));
     }
     best.map(|(_, hit)| hit)
+}
+
+pub(crate) fn hit_test_rendered_line(
+    document: &ChemSemaDocument,
+    point: Point,
+) -> Option<&SceneObject> {
+    use crate::RenderPrimitive;
+
+    let edge_tolerance = crate::px_to_pt(2.0);
+    document
+        .visible_scene_objects()
+        .into_iter()
+        .filter(|object| object.object_type == "line" && object.visible)
+        .filter(|object| {
+            let mut primitives = Vec::new();
+            crate::render::render_line_object(&mut primitives, document, object);
+            primitives.iter().any(|primitive| match primitive {
+                RenderPrimitive::Line {
+                    from,
+                    to,
+                    stroke_width,
+                    ..
+                } => {
+                    point_to_segment_distance(point, *from, *to)
+                        <= *stroke_width * 0.5 + edge_tolerance
+                }
+                RenderPrimitive::Polygon { points, fill, .. } if !points.is_empty() => {
+                    (fill != "none" && crate::point_in_polygon(point, points))
+                        || point_to_polyline_distance(point, points) <= edge_tolerance
+                        || point_to_segment_distance(point, points[0], points[points.len() - 1])
+                            <= edge_tolerance
+                }
+                _ => false,
+            })
+        })
+        .max_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)))
 }
 
 pub fn select_at(document: &ChemSemaDocument, point: Point) -> SelectionState {

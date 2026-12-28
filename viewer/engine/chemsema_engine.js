@@ -1,5 +1,74 @@
 /* @ts-self-types="./chemsema_engine.d.ts" */
 
+export class TextDraftHistory {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        TextDraftHistoryFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_textdrafthistory_free(ptr, 0);
+    }
+    /**
+     * @returns {boolean}
+     */
+    can_redo() {
+        const ret = wasm.textdrafthistory_can_redo(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    can_undo() {
+        const ret = wasm.textdrafthistory_can_undo(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    constructor() {
+        const ret = wasm.textdrafthistory_new();
+        this.__wbg_ptr = ret;
+        TextDraftHistoryFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {string} before
+     * @param {string} after
+     */
+    record(before, after) {
+        const ptr0 = passStringToWasm0(before, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(after, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        wasm.textdrafthistory_record(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+    }
+    /**
+     * @returns {string | undefined}
+     */
+    redo() {
+        const ret = wasm.textdrafthistory_redo(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * @returns {string | undefined}
+     */
+    undo() {
+        const ret = wasm.textdrafthistory_undo(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+}
+if (Symbol.dispose) TextDraftHistory.prototype[Symbol.dispose] = TextDraftHistory.prototype.free;
+
 export class WasmEngine {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -871,6 +940,27 @@ export class WasmEngine {
     /**
      * @returns {string}
      */
+    documentMol() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_documentMol(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
     documentPatchJson() {
         let deferred2_0;
         let deferred2_1;
@@ -1468,6 +1558,19 @@ export class WasmEngine {
         return ret[0] !== 0;
     }
     /**
+     * @param {string} sdf
+     * @returns {boolean}
+     */
+    pasteSdf(sdf) {
+        const ptr0 = passStringToWasm0(sdf, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_pasteSdf(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
      * @param {number} digits
      * @returns {boolean}
      */
@@ -1616,6 +1719,27 @@ export class WasmEngine {
         let deferred2_1;
         try {
             const ret = wasm.wasmengine_renderListJson(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @returns {string}
+     */
+    renderListWithDocumentBoundsJson() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmengine_renderListWithDocumentBoundsJson(this.__wbg_ptr);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -2079,6 +2203,20 @@ export class WasmEngine {
     }
     /**
      * @param {string} kind
+     * @param {string} draft
+     * @param {number} lane_index
+     * @returns {number | undefined}
+     */
+    suggestChromatographyValue(kind, draft, lane_index) {
+        const ptr0 = passStringToWasm0(kind, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(draft, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmengine_suggestChromatographyValue(this.__wbg_ptr, ptr0, len0, ptr1, len1, lane_index);
+        return ret[0] === 0 ? undefined : ret[1];
+    }
+    /**
+     * @param {string} kind
      * @returns {string}
      */
     symbolToolIconSvg(kind) {
@@ -2413,6 +2551,9 @@ function __wbg_get_imports() {
     };
 }
 
+const TextDraftHistoryFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_textdrafthistory_free(ptr, 1));
 const WasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmengine_free(ptr, 1));

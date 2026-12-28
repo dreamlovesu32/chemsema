@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize};
 pub struct DocumentPatch {
     pub revision: u64,
     pub before_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_layout: Option<crate::DocumentLayout>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upsert_entities: Vec<SceneEntityPatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_entity_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_resource_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy_roots: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -100,6 +104,60 @@ impl Engine {
             }
         }
 
+        // Removed atoms and bonds are no longer discoverable in the current
+        // fragment. Look up their previous owner so that undoing a disconnected
+        // component also replaces the surviving molecule in the journal.
+        let mut deleted_resource_ids = Vec::new();
+        if !result.deleted.nodes.is_empty()
+            || !result.deleted.bonds.is_empty()
+            || !result.deleted.objects.is_empty()
+        {
+            let undo = matches!(result.command, Some(EditorCommand::Undo));
+            let previous = if undo {
+                self.redo_stack.last()
+            } else {
+                self.undo_stack.last()
+            };
+            if let Some(HistorySnapshot::Document { before, after }) =
+                previous.map(|entry| &entry.snapshot)
+            {
+                let source = if undo {
+                    after.as_deref()
+                } else {
+                    Some(before.as_ref())
+                };
+                if let Some(source) = source {
+                    // Only remove resources absent from the actual new snapshot.
+                    // A deleted scene object may have shared its resource.
+                    deleted_resource_ids = source
+                        .resources
+                        .keys()
+                        .filter(|id| !self.state.document.resources.contains_key(*id))
+                        .cloned()
+                        .collect();
+                    for entry in source.editable_fragments() {
+                        if scene_ids.contains(&entry.object.id) {
+                            continue;
+                        }
+                        if entry
+                            .fragment
+                            .nodes
+                            .iter()
+                            .any(|node| component_ids.contains(node.id.as_str()))
+                            || entry
+                                .fragment
+                                .bonds
+                                .iter()
+                                .any(|bond| component_ids.contains(bond.id.as_str()))
+                        {
+                            scene_ids.insert(entry.object.id.clone());
+                            scope_ids.insert(entry.object.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut upsert_entities = Vec::new();
         let mut upsert_resources = BTreeMap::new();
         for id in &scene_ids {
@@ -182,6 +240,9 @@ impl Engine {
         Some(DocumentPatch {
             revision: result.revision,
             before_revision: result.before_revision,
+            document_layout: result
+                .document_layout_changed
+                .then(|| self.state.document.document.layout.clone()),
             upsert_entities,
             deleted_entity_ids: result
                 .deleted
@@ -198,6 +259,7 @@ impl Engine {
                     .map(|object| object.id.clone())
                     .collect()
             }),
+            deleted_resource_ids,
             upsert_resources,
             relation_scope_entity_ids,
             relations,
@@ -290,6 +352,34 @@ mod tests {
             .get("children")
             .is_none());
         assert!(patch["upsertResources"].get("mol_editor").is_some());
+    }
+
+    #[test]
+    fn undo_disconnected_bond_refreshes_surviving_molecule_resource() {
+        let mut engine = Engine::new();
+        // The third bond lies inside the existing bounds, so removing it
+        // changes only the resource, not the scene object geometry.
+        for x in [80, 320, 200] {
+            let command = serde_json::json!({
+                "type": "add-bond",
+                "begin": {"x": x, "y": 80},
+                "end": {"x": x + 48, "y": 80},
+                "order": 1, "variant": "single"
+            });
+            engine.execute_command_json(&command.to_string()).unwrap();
+        }
+        let check = |engine: &Engine, expected: usize| {
+            let patch: JsonValue =
+                serde_json::from_str(&engine.document_patch_json().unwrap()).unwrap();
+            let data = &patch["upsertResources"]["mol_editor"]["data"];
+            assert_eq!(data["bonds"].as_array().map(Vec::len), Some(expected));
+            assert_eq!(data["nodes"].as_array().map(Vec::len), Some(2 * expected));
+        };
+        check(&engine, 3);
+        assert!(engine.undo());
+        check(&engine, 2);
+        assert!(engine.redo());
+        check(&engine, 3);
     }
 
     #[test]

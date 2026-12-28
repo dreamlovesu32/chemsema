@@ -60,6 +60,9 @@ pub struct PlasmidRegion {
 #[serde(rename_all = "camelCase")]
 pub struct PlasmidMarker {
     pub id: String,
+    /// Region containing this marker, independent of its base-pair position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_id: Option<String>,
     pub position: u64,
     pub label: String,
     #[serde(default = "default_marker_offset")]
@@ -136,7 +139,16 @@ impl PlasmidMapData {
                 ));
             }
         }
+        let region_ids = ids.clone();
         for marker in &self.markers {
+            if let Some(owner) = marker.region_id.as_deref() {
+                if !region_ids.contains(owner) {
+                    return Err(format!(
+                        "plasmid marker '{}' references unknown region '{owner}'",
+                        marker.id
+                    ));
+                }
+            }
             if marker.id.is_empty() || !ids.insert(marker.id.as_str()) {
                 return Err("plasmid marker ids must be non-empty and unique".to_string());
             }

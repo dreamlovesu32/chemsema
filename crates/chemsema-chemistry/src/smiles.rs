@@ -5,8 +5,8 @@
 //! BSD-3-Clause. Reimplemented and modified in Rust for ChemSema.
 
 use crate::{
-    canonical::canonical_ranks, sanitize, Atom, Bond, BondDirection, BondKind, ChemistryErrorKind,
-    ChiralLigand, Chirality, Molecule,
+    canonical::ranks_with_stereo, sanitize, Atom, Bond, BondDirection, BondKind,
+    ChemistryErrorKind, ChiralLigand, Chirality, Molecule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -693,8 +693,10 @@ pub fn write_smiles(molecule: &Molecule) -> Result<String, SmilesError> {
 
 pub fn write_canonical_smiles(molecule: &Molecule) -> Result<String, SmilesError> {
     let sanitization = sanitize(molecule).map_err(chemistry_to_smiles_error)?;
-    let ranks = canonical_ranks(molecule).map_err(chemistry_to_smiles_error)?;
-    let directions = canonical_double_bond_directions(molecule, &sanitization, &ranks)?;
+    let ranks = ranks_with_stereo(molecule, &sanitization.double_bond_stereo)
+        .map_err(chemistry_to_smiles_error)?;
+    let directions =
+        canonical_double_bond_directions(molecule, &sanitization.double_bond_stereo, &ranks)?;
     Writer::new_ranked(molecule, ranks, directions).write()
 }
 
@@ -959,44 +961,187 @@ fn atom_token(atom: &Atom, chirality: Option<Chirality>) -> String {
     output
 }
 
+/// Combine geometric stereo from an imported drawing with explicit SMILES
+/// stereo. Shared single bonds are assigned once across the entire molecule.
+pub fn apply_double_bond_stereo(
+    molecule: &mut Molecule,
+    imported: &[crate::DoubleBondStereo],
+) -> Result<(), SmilesError> {
+    if imported.is_empty() {
+        return Ok(());
+    }
+    let invalid = || {
+        SmilesError::new(
+            SmilesErrorKind::InvalidBond,
+            "invalid alkene stereo reference",
+            0,
+        )
+    };
+    if molecule
+        .bonds
+        .iter()
+        .any(|bond| bond.begin >= molecule.atoms.len() || bond.end >= molecule.atoms.len())
+    {
+        return Err(invalid());
+    }
+    let mut descriptors =
+        crate::sanitize::analyze_double_bond_stereo(molecule).map_err(chemistry_to_smiles_error)?;
+    let mut assigned = descriptors
+        .iter()
+        .map(|d| d.bond_index)
+        .collect::<BTreeSet<_>>();
+    for d in imported {
+        let double = molecule.bonds.get(d.bond_index).ok_or_else(invalid)?;
+        if double.kind != BondKind::Double || d.begin_reference_bond == d.end_reference_bond {
+            return Err(invalid());
+        }
+        for (index, center) in [
+            (d.begin_reference_bond, double.begin),
+            (d.end_reference_bond, double.end),
+        ] {
+            let reference = molecule.bonds.get(index).ok_or_else(invalid)?;
+            if reference.kind != BondKind::Single
+                || (reference.begin != center && reference.end != center)
+            {
+                return Err(invalid());
+            }
+        }
+        if assigned.insert(d.bond_index) {
+            descriptors.push(d.clone());
+        }
+    }
+    let order: Vec<_> = (0..molecule.atoms.len()).collect();
+    let directions = canonical_double_bond_directions(molecule, &descriptors, &order)?;
+    let mut candidate = molecule.clone();
+    for (bond, direction) in candidate.bonds.iter_mut().zip(directions) {
+        bond.direction = direction;
+    }
+    let actual = crate::sanitize::analyze_double_bond_stereo(&candidate)
+        .map_err(chemistry_to_smiles_error)?;
+    if actual.len() != descriptors.len() || actual.iter().any(|d| !assigned.contains(&d.bond_index))
+    {
+        return Err(SmilesError::new(
+            SmilesErrorKind::Unsupported,
+            "direction markers would change unspecified alkene stereo",
+            0,
+        ));
+    }
+    *molecule = candidate;
+    Ok(())
+}
+
 fn canonical_double_bond_directions(
     molecule: &Molecule,
-    sanitization: &crate::Sanitization,
+    descriptors: &[crate::DoubleBondStereo],
     ranks: &[usize],
 ) -> Result<Vec<Option<BondDirection>>, SmilesError> {
     let mut result = vec![None; molecule.bonds.len()];
-    for stereo in &sanitization.double_bond_stereo {
+    if descriptors.is_empty() {
+        return Ok(result);
+    }
+    let mut stereo_center = vec![false; molecule.atoms.len()];
+    let mut specified = vec![false; molecule.bonds.len()];
+    for stereo in descriptors {
+        specified[stereo.bond_index] = true;
         let double = &molecule.bonds[stereo.bond_index];
-        let begin_bond =
-            canonical_substituent_bond(molecule, double.begin, stereo.bond_index, ranks)
+        stereo_center[double.begin] = true;
+        stereo_center[double.end] = true;
+    }
+    // Prefer a different substituent over putting a slash next to an
+    // unspecified double bond. Two such slashes could invent a configuration.
+    let mut unspecified = vec![false; molecule.atoms.len()];
+    for (i, bond) in molecule.bonds.iter().enumerate() {
+        if bond.kind == BondKind::Double && !specified[i] {
+            unspecified[bond.begin] = true;
+            unspecified[bond.end] = true;
+        }
+    }
+
+    // A slash belongs to a single bond and can constrain two adjacent
+    // alkenes. Solve their relative directions before writing any tokens.
+    let mut constraints = vec![Vec::new(); molecule.bonds.len()];
+    let mut marked = BTreeSet::new();
+    let mut relate = |left: usize, right: usize, flip: bool| {
+        constraints[left].push((right, flip));
+        constraints[right].push((left, flip));
+    };
+    for stereo in descriptors {
+        let double = &molecule.bonds[stereo.bond_index];
+        let choose = |center| {
+            canonical_substituent_bond(molecule, center, stereo.bond_index, ranks, &unspecified)
                 .ok_or_else(|| {
                     SmilesError::new(
                         SmilesErrorKind::Unsupported,
-                        "double-bond stereo has no explicit begin substituent",
+                        "double-bond stereo has no explicit substituent",
                         0,
                     )
-                })?;
-        let end_bond = canonical_substituent_bond(molecule, double.end, stereo.bond_index, ranks)
-            .ok_or_else(|| {
-            SmilesError::new(
-                SmilesErrorKind::Unsupported,
-                "double-bond stereo has no explicit end substituent",
-                0,
-            )
-        })?;
-        set_direction(
-            &mut result,
-            molecule,
-            begin_bond,
-            double.begin,
-            BondDirection::Up,
-        )?;
-        let end_direction = if stereo.configuration == crate::DoubleBondConfiguration::Z {
-            BondDirection::Up
-        } else {
-            BondDirection::Down
+                })
         };
-        set_direction(&mut result, molecule, end_bond, double.end, end_direction)?;
+        let left = choose(double.begin)?;
+        let right = choose(double.end)?;
+        // Changing the reference at one end reverses the relative direction.
+        // The stored directions must also account for bond traversal.
+        let flip = (stereo.configuration != crate::DoubleBondConfiguration::Z)
+            ^ (left != stereo.begin_reference_bond)
+            ^ (right != stereo.end_reference_bond)
+            ^ (molecule.bonds[left].begin != double.begin)
+            ^ (molecule.bonds[right].begin != double.end);
+        relate(left, right, flip);
+        marked.insert(left);
+        marked.insert(right);
+    }
+
+    // Both ligands at one end can be marked by neighboring alkenes.
+    // They must point in opposite directions when viewed from that end.
+    let mut first_at = vec![None::<usize>; molecule.atoms.len()];
+    for &edge in &marked {
+        let bond = &molecule.bonds[edge];
+        for center in [bond.begin, bond.end] {
+            if !stereo_center[center] {
+                continue;
+            }
+            if let Some(previous) = first_at[center] {
+                let flip = (molecule.bonds[previous].begin == center) == (bond.begin == center);
+                relate(previous, edge, flip);
+            } else {
+                first_at[center] = Some(edge);
+            }
+        }
+    }
+
+    let mut ordered: Vec<_> = marked.into_iter().collect();
+    ordered.sort_unstable_by_key(|&edge| {
+        let bond = &molecule.bonds[edge];
+        let (a, b) = (ranks[bond.begin], ranks[bond.end]);
+        (a.min(b), a.max(b))
+    });
+    for edge in ordered {
+        if result[edge].is_some() {
+            continue;
+        }
+        let bond = &molecule.bonds[edge];
+        let mut stack = vec![(edge, ranks[bond.begin] < ranks[bond.end])];
+        while let Some((index, up)) = stack.pop() {
+            let direction = if up {
+                BondDirection::Up
+            } else {
+                BondDirection::Down
+            };
+            if let Some(known) = result[index] {
+                if known != direction {
+                    return Err(SmilesError::new(
+                        SmilesErrorKind::Unsupported,
+                        "inconsistent conjugated double-bond directions",
+                        0,
+                    ));
+                }
+                continue;
+            }
+            result[index] = Some(direction);
+            for &(other, flip) in &constraints[index] {
+                stack.push((other, up ^ flip));
+            }
+        }
     }
     Ok(result)
 }
@@ -1006,6 +1151,7 @@ fn canonical_substituent_bond(
     center: usize,
     excluded: usize,
     ranks: &[usize],
+    unspecified: &[bool],
 ) -> Option<usize> {
     molecule
         .bonds
@@ -1022,36 +1168,10 @@ fn canonical_substituent_bond(
             } else {
                 return None;
             };
-            Some((ranks[neighbor], index))
+            Some((unspecified[neighbor], ranks[neighbor], index))
         })
         .min()
-        .map(|(_, index)| index)
-}
-
-fn set_direction(
-    directions: &mut [Option<BondDirection>],
-    molecule: &Molecule,
-    bond_index: usize,
-    from: usize,
-    direction: BondDirection,
-) -> Result<(), SmilesError> {
-    let stored = if molecule.bonds[bond_index].begin == from {
-        direction
-    } else {
-        match direction {
-            BondDirection::Up => BondDirection::Down,
-            BondDirection::Down => BondDirection::Up,
-        }
-    };
-    if directions[bond_index].is_some_and(|current| current != stored) {
-        return Err(SmilesError::new(
-            SmilesErrorKind::Unsupported,
-            "conjugated double-bond stereo requires a conflicting slash direction",
-            0,
-        ));
-    }
-    directions[bond_index] = Some(stored);
-    Ok(())
+        .map(|(_, _, index)| index)
 }
 
 fn push_ring_number(output: &mut String, number: u32) {
@@ -1153,6 +1273,70 @@ mod tests {
             .map(|value| write_canonical_smiles(&parse_smiles(value).unwrap()).unwrap())
             .collect::<BTreeSet<_>>();
         assert_eq!(equivalent.len(), 1, "{equivalent:?}");
+    }
+
+    #[test]
+    fn conjugated_stereo_is_consistent_across_shared_bonds() {
+        let canonical =
+            |smiles: &str| write_canonical_smiles(&parse_smiles(smiles).unwrap()).unwrap();
+        assert_eq!(canonical("CC=CC/C=C/C"), canonical("C/C=C/CC=CC"));
+        assert_ne!(canonical("CC=CC/C=C/C"), canonical(r"C/C=C\CC=CC"));
+        let mut isomers = BTreeSet::new();
+        for s in [
+            "F/C=C/C=C/Cl",
+            r"F/C=C/C=C\Cl",
+            r"F/C=C\C=C/Cl",
+            r"F/C=C\C=C\Cl",
+        ] {
+            let value = canonical(s);
+            assert_eq!(value, canonical(&value));
+            isomers.insert(value);
+        }
+        assert_eq!(isomers.len(), 4);
+        assert_eq!(canonical("F/C=C/C=C/Cl"), canonical(r"Cl\C=C\C=C\F"));
+        for s in ["F/C=C(/Cl)C=CC(/Br)=C/I", "C/C=C/C=C/C=C/F"] {
+            let count = |smiles: &str| {
+                sanitize(&parse_smiles(smiles).unwrap())
+                    .unwrap()
+                    .double_bond_stereo
+                    .len()
+            };
+            assert_eq!(count(s), count(&canonical(s)));
+        }
+    }
+
+    #[test]
+    fn canonical_alkene_tracks_reference_substituent_changes() {
+        let canonical =
+            |smiles: &str| write_canonical_smiles(&parse_smiles(smiles).unwrap()).unwrap();
+        let first = canonical("F/C(Cl)=C(I)/Br");
+        let second = canonical(r"F/C(Cl)=C(I)\Br");
+        assert_ne!(first, second);
+        for (expected, variants) in [
+            (
+                &first,
+                [
+                    "F/C(Cl)=C(/Br)I",
+                    r"F/C(Cl)=C(\I)Br",
+                    "Cl/C(F)=C(/I)Br",
+                    r"Cl/C(F)=C(\Br)I",
+                ],
+            ),
+            (
+                &second,
+                [
+                    r"F/C(Cl)=C(\Br)I",
+                    "F/C(Cl)=C(/I)Br",
+                    r"Cl/C(F)=C(\I)Br",
+                    "Cl/C(F)=C(/Br)I",
+                ],
+            ),
+        ] {
+            for variant in variants {
+                assert_eq!(&canonical(variant), expected, "{variant}");
+            }
+            assert_eq!(&canonical(expected), expected);
+        }
     }
 
     #[test]

@@ -109,45 +109,53 @@ impl Engine {
             _ => return false,
         };
 
-        self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
+        let owners: Vec<_> = self.state.document.unlocked_editable_fragments()
+            .filter(|entry| entry.fragment.bonds.iter().any(|bond| selected.contains(&bond.id)))
+            .map(|entry| entry.object.id.clone())
+            .collect();
+        if owners.is_empty() {
             return false;
-        };
+        }
+        self.push_undo_snapshot();
         let mut changed = false;
-        for bond in &mut entry.fragment.bonds {
-            if !selected.contains(&bond.id) {
+        for owner in owners {
+            let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
                 continue;
-            }
-            changed |= match &update {
-                BondPropertyUpdate::QueryOrders(next) => {
-                    replace_if_different(&mut bond.properties.query_orders, next.clone())
-                }
-                BondPropertyUpdate::Topology(next) => {
-                    replace_if_different(&mut bond.properties.topology, *next)
-                }
-                BondPropertyUpdate::ReactionParticipation(next) => {
-                    replace_if_different(&mut bond.properties.reaction_participation, *next)
-                }
-                BondPropertyUpdate::AbsoluteStereo(next) => {
-                    replace_if_different(&mut bond.properties.absolute_stereo, *next)
-                }
-                BondPropertyUpdate::ShowQuery(next) => {
-                    replace_if_different(&mut bond.properties.show_query, *next)
-                }
-                BondPropertyUpdate::ShowReaction(next) => {
-                    replace_if_different(&mut bond.properties.show_reaction, *next)
-                }
-                BondPropertyUpdate::ShowStereo(next) => {
-                    replace_if_different(&mut bond.properties.show_stereo, *next)
-                }
             };
+            for bond in &mut entry.fragment.bonds {
+                if !selected.contains(&bond.id) {
+                    continue;
+                }
+                changed |= match &update {
+                    BondPropertyUpdate::QueryOrders(next) => {
+                        replace_if_different(&mut bond.properties.query_orders, next.clone())
+                    }
+                    BondPropertyUpdate::Topology(next) => {
+                        replace_if_different(&mut bond.properties.topology, *next)
+                    }
+                    BondPropertyUpdate::ReactionParticipation(next) => {
+                        replace_if_different(&mut bond.properties.reaction_participation, *next)
+                    }
+                    BondPropertyUpdate::AbsoluteStereo(next) => {
+                        replace_if_different(&mut bond.properties.absolute_stereo, *next)
+                    }
+                    BondPropertyUpdate::ShowQuery(next) => {
+                        replace_if_different(&mut bond.properties.show_query, *next)
+                    }
+                    BondPropertyUpdate::ShowReaction(next) => {
+                        replace_if_different(&mut bond.properties.show_reaction, *next)
+                    }
+                    BondPropertyUpdate::ShowStereo(next) => {
+                        replace_if_different(&mut bond.properties.show_stereo, *next)
+                    }
+                };
+            }
+            entry.update_bounds();
         }
         if !changed {
             self.undo_stack.pop();
             return false;
         }
-        entry.update_bounds();
         self.state.overlay.hover_bond_center = None;
         self.pointer_bond_target = None;
         true

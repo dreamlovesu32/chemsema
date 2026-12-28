@@ -110,7 +110,28 @@ impl Engine {
                 return false;
             }
         }
+        if [anchor.object_id.as_deref(), end.object_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|id| !self.state.document.insertion_fragments().any(|e| e.object.id == id))
+            || (self.state.document.insertion_fragment().is_none()
+                && (anchor.node_id.is_some()
+                    || end.node_id.is_some()
+                    || target_anchor.object_id.is_some()))
+        {
+            return false;
+        }
         self.push_undo_snapshot();
+        let free_anchor;
+        let target_anchor = if target_anchor.node_id.is_none() && target_anchor.object_id.is_none() {
+            free_anchor = BondAnchor {
+                object_id: Some(self.free_molecule_target(anchor.point)),
+                ..anchor.clone()
+            };
+            &free_anchor
+        } else {
+            target_anchor
+        };
         self.state.selection = SelectionState::default();
         let begin_id = match &anchor.node_id {
             Some(node_id) => node_id.clone(),
@@ -201,6 +222,11 @@ impl Engine {
     }
 
     pub(super) fn preview_document(&self) -> Option<ChemSemaDocument> {
+        if let Some(preview) = self.chromatography_preview_object() {
+            let mut document = self.state.document.clone();
+            *document.find_scene_object_mut(&preview.id)? = preview.clone();
+            return Some(document);
+        }
         if let Some(preview_document) = self.selection_move_preview_document() {
             return Some(preview_document);
         }
@@ -348,7 +374,7 @@ impl Engine {
                 return Some(entry);
             }
         }
-        self.state.document.editable_fragment()
+        self.state.document.insertion_fragment()
     }
 
     pub(super) fn editable_fragment_object_id_for_anchor(
@@ -369,7 +395,7 @@ impl Engine {
                 .document
                 .editable_fragment_mut_for_object(&object_id)
         } else {
-            self.state.document.editable_fragment_mut()
+            self.state.document.insertion_fragment_mut()
         }
     }
 
@@ -389,7 +415,7 @@ impl Engine {
         begin_id: &str,
         end_id: &str,
     ) -> bool {
-        let Some(entry) = document.editable_fragment() else {
+        let Some(entry) = document.insertion_fragment() else {
             return false;
         };
         self.bond_exists_in_fragment(entry.fragment, begin_id, end_id)
@@ -425,13 +451,15 @@ impl Engine {
         else {
             return false;
         };
+        let stroke_width = self.options.bond_stroke_world_pt().value();
         self.push_undo_snapshot();
+        let target = self.free_molecule_target(point);
         let node_id = self.next_id("n");
         let entry = self
             .state
             .document
-            .editable_fragment_mut()
-            .expect("blank document always has an editable fragment");
+            .editable_fragment_mut_for_object(&target)
+            .expect("free molecule target must be editable");
         let local = entry.local_point(point);
         let num_hydrogens = standalone_element_hydrogen_count(atomic_number);
         let label_text = implicit_hydrogen_label_text_for_count(element, num_hydrogens);
@@ -460,12 +488,18 @@ impl Engine {
         };
         mark_shortcut_implicit_hydrogen_label(&mut node, &label_text);
         entry.fragment.nodes.push(node);
+        refresh_attached_node_label_geometry_for_node(
+            entry.fragment,
+            entry.object.transform.translate,
+            &node_id,
+            stroke_width,
+        );
         self.state.selection = SelectionState::default();
         true
     }
 
     pub(super) fn preferred_double_bond_side(&self, bond_id: &str) -> Option<DoubleBondPlacement> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.editable_fragment_for_bond(bond_id)?;
         let bond = entry
             .fragment
             .bonds
@@ -480,7 +514,7 @@ impl Engine {
     }
 
     pub(super) fn should_default_center_double_bond(&self, bond_id: &str) -> bool {
-        let Some(entry) = self.state.document.editable_fragment() else {
+        let Some(entry) = self.state.document.editable_fragment_for_bond(bond_id) else {
             return false;
         };
         let Some(bond) = entry
@@ -501,7 +535,7 @@ impl Engine {
 
     pub(super) fn pending_bond_order(&self) -> u8 {
         match self.state.tool.bond_variant {
-            BondVariant::Double | BondVariant::DashedDouble => 2,
+            BondVariant::Double | BondVariant::DashedDouble | BondVariant::CrossedDouble => 2,
             BondVariant::Triple => 3,
             _ => 1,
         }
@@ -514,7 +548,7 @@ impl Engine {
         order: u8,
     ) -> Option<DoubleBond> {
         match self.state.tool.bond_variant {
-            BondVariant::Double | BondVariant::DashedDouble if order >= 2 => {
+            BondVariant::Double | BondVariant::DashedDouble | BondVariant::CrossedDouble if order >= 2 => {
                 let placement = if self.should_default_center_for_new_bond(begin_id, end_id) {
                     DoubleBondPlacement::Center
                 } else {
@@ -544,7 +578,7 @@ impl Engine {
         order: u8,
     ) -> Option<DoubleBond> {
         match self.state.tool.bond_variant {
-            BondVariant::Double | BondVariant::DashedDouble if order >= 2 => {
+            BondVariant::Double | BondVariant::DashedDouble | BondVariant::CrossedDouble if order >= 2 => {
                 let entry = self.editable_fragment_for_anchor(anchor)?;
                 let placement = if should_default_center_double_bond_for_segment(
                     entry.fragment,
@@ -598,7 +632,7 @@ impl Engine {
                     ..BondLineStyles::default()
                 };
             }
-            BondVariant::Wavy => {
+            BondVariant::Wavy | BondVariant::CrossedDouble => {
                 return BondLineStyles {
                     main: BondLinePattern::Wavy,
                     ..BondLineStyles::default()
@@ -651,4 +685,203 @@ impl Engine {
         }
         BondLineWeights::default()
     }
+}
+
+#[test]
+fn periodic_placement_preserves_hydride_order_before_reopening() {
+    for (symbol, expected) in [
+        ("O", "H2O"),
+        ("F", "HF"),
+        ("S", "H2S"),
+        ("Cl", "HCl"),
+        ("Se", "H2Se"),
+        ("Br", "HBr"),
+        ("Te", "H2Te"),
+        ("I", "HI"),
+        ("Po", "H2Po"),
+        ("At", "HAt"),
+        ("N", "NH3"),
+        ("C", "CH4"),
+        ("P", "PH3"),
+    ] {
+        let mut engine = Engine::new();
+        let (_, atomic_number) = element_symbol_info(symbol).unwrap();
+        engine
+            .execute_command(EditorCommand::AddElement {
+                symbol: symbol.to_string(),
+                atomic_number,
+                center: CommandAnchor::from(Point::new(80.0, 65.0)),
+            })
+            .unwrap();
+        let entry = engine.state.document.editable_fragment().unwrap();
+        let node = &entry.fragment.nodes[0];
+        assert_eq!(node.element, symbol);
+        assert_eq!(node.label.as_ref().unwrap().text, expected, "{symbol}");
+    }
+}
+
+#[test]
+fn periodic_insert_shares_unchanged_clips_and_detaches_on_write() {
+    let mut engine = Engine::new();
+    let add = |engine: &mut Engine, x| {
+        engine
+            .execute_command(EditorCommand::AddElement {
+                symbol: "O".into(),
+                atomic_number: 8,
+                center: CommandAnchor::from(Point::new(x, 65.0)),
+            })
+            .unwrap();
+    };
+    add(&mut engine, 80.0);
+    let before = engine.state.document.clone();
+    add(&mut engine, 120.0);
+    let prior = before.editable_fragment().unwrap();
+    let original = prior.fragment.nodes[0].label.as_ref().unwrap();
+    let current = engine.state.document.editable_fragment_mut().unwrap();
+    let live = current.fragment.nodes[0].label.as_mut().unwrap();
+    assert!(!original.glyph_clip_polygons.is_empty());
+    assert!(std::sync::Arc::ptr_eq(
+        &live.glyph_clip_polygons,
+        &original.glyph_clip_polygons,
+    ));
+    let x = original.glyph_clip_polygons[0][0][0];
+    std::sync::Arc::make_mut(&mut live.glyph_clip_polygons)[0][0][0] += 1.0;
+    assert_eq!(original.glyph_clip_polygons[0][0][0], x);
+    assert_eq!(live.glyph_clip_polygons[0][0][0], x + 1.0);
+}
+
+#[test]
+fn periodic_placement_of_hydrogen_does_not_add_a_second_hydrogen() {
+    let mut engine = Engine::new();
+    engine
+        .execute_command(EditorCommand::AddElement {
+            symbol: "H".into(),
+            atomic_number: 1,
+            center: CommandAnchor::from(Point::new(80.0, 65.0)),
+        })
+        .unwrap();
+    let entry = engine.state.document.editable_fragment().unwrap();
+    let node = &entry.fragment.nodes[0];
+    assert_eq!(node.atomic_number, 1);
+    assert_eq!(node.num_hydrogens, 0);
+    let label = node.label.as_ref().unwrap();
+    assert_eq!(label.text, "H");
+    assert_eq!(label.source_text.as_deref(), Some("H"));
+    assert_ne!(
+        node.meta
+            .pointer("/labelRecognition/status")
+            .and_then(|v| v.as_str()),
+        Some("invalid")
+    );
+
+    let doc = &engine.state.document;
+    let cdx = crate::document_to_cdx(doc).unwrap();
+    for xml in [
+        crate::document_to_cdxml(doc),
+        crate::cdx_to_cdxml(&cdx).unwrap(),
+    ] {
+        let atom = xml.split_once("<n ").unwrap().1.split_once('>').unwrap().0;
+        assert!(atom.contains(r#"Element="1""#), "{atom}");
+        assert!(atom.contains(r#"NumHydrogens="0""#), "{atom}");
+    }
+}
+
+#[test]
+fn cdxml_page_space_keeps_negative_canvas_atoms_on_paper() {
+    let mut engine = Engine::new();
+    for (symbol, atomic_number, x, y) in [("O", 8, -293.25, -124.5), ("H", 1, -85.5, -10.5)] {
+        engine
+            .execute_command(EditorCommand::AddElement {
+                symbol: symbol.into(),
+                atomic_number,
+                center: CommandAnchor::from(Point::new(x, y)),
+            })
+            .unwrap();
+    }
+    let before = engine.document_json().unwrap();
+    let layout = engine.resolved_document_layout();
+    for xml in [
+        engine.document_cdxml(),
+        crate::cdx_to_cdxml(&engine.document_cdx().unwrap()).unwrap(),
+    ] {
+        let mut reopened = Engine::new();
+        reopened.load_cdxml_document(&xml).unwrap();
+        let page = reopened.resolved_document_layout();
+        assert_eq!(page.origin, [0.0, 0.0]);
+        assert_eq!(page.width_pages, layout.width_pages);
+        assert_eq!(page.height_pages, layout.height_pages);
+        for (z, x, y) in [(8, -293.25, -124.5), (1, -85.5, -10.5)] {
+            let mut found = 0;
+            for object in &reopened.state.document.objects {
+                let Some(resource) = object.payload.resource_ref.as_ref() else {
+                    continue;
+                };
+                let frag = reopened.state.document.resources[resource].data.as_fragment().unwrap();
+                for node in frag.nodes.iter().filter(|n| n.atomic_number == z) {
+                    found += 1;
+                    for (axis, pos) in [x, y].into_iter().enumerate() {
+                        let actual = node.position[axis] + object.transform.translate[axis];
+                        assert!(actual > 0.0);
+                        assert!((actual - (pos - layout.origin[axis])).abs() < 0.02);
+                    }
+                }
+            }
+            assert_eq!(found, 1);
+        }
+    }
+    assert_eq!(before, engine.document_json().unwrap());
+}
+
+#[test]
+fn cdxml_page_space_preserves_mixed_arrow_and_atom_across_two_exports() {
+    let mut engine = Engine::new();
+    engine
+        .execute_command(EditorCommand::AddElement {
+            symbol: "O".into(),
+            atomic_number: 8,
+            center: CommandAnchor::from(Point::new(20.0, 30.0)),
+        })
+        .unwrap();
+    let line: crate::SceneObject = serde_json::from_value(serde_json::json!({
+        "id": "test_arrow", "type": "line", "visible": true, "zIndex": 10,
+        "transform": {"translate": [0.0, 0.0], "rotate": 0.0, "scale": [1.0, 1.0]},
+        "payload": {
+            "points": [[-95.0, -40.0], [5.0, -40.0]], "head": "end", "tail": "none",
+            "arrowHead": {"kind": "solid", "head": "full", "tail": "none"}
+        }
+    }))
+    .unwrap();
+    engine.state.document.objects.push(line);
+    let origin = engine.resolved_document_layout().origin;
+    let before = engine.document_json().unwrap();
+    for binary in [false, true] {
+        let mut reopened = Engine::new();
+        for round in 0..2 {
+            let source = if round == 0 { &engine } else { &reopened };
+            let xml = if binary {
+                crate::cdx_to_cdxml(&source.document_cdx().unwrap()).unwrap()
+            } else {
+                source.document_cdxml()
+            };
+            reopened.load_cdxml_document(&xml).unwrap();
+            let doc = &reopened.state.document;
+            let fragment = doc.editable_fragment().unwrap();
+            let atom = fragment.world_point_for_node(&fragment.fragment.nodes[0]);
+            assert!((atom.x - (20.0 - origin[0])).abs() < 0.02);
+            assert!((atom.y - (30.0 - origin[1])).abs() < 0.02);
+            let line = doc
+                .scene_objects()
+                .into_iter()
+                .find(|object| object.kind() == crate::SceneObjectKind::Line)
+                .unwrap();
+            let points = crate::line_object_points(line);
+            assert_eq!(points.len(), 2);
+            for (p, dx) in points.iter().zip([115.0, 15.0]) {
+                assert!(p.x > 0.0 && p.y > 0.0);
+                assert!((atom.x - p.x - dx).abs() < 0.02);
+                assert!((atom.y - p.y - 70.0).abs() < 0.02);
+            }
+        }
+    }
+    assert_eq!(engine.document_json().unwrap(), before);
 }

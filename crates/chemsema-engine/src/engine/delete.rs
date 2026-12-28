@@ -93,37 +93,62 @@ impl Engine {
         for node_id in &selection.label_nodes {
             changed |= self.remove_endpoint_label(node_id);
         }
-        if selection.nodes.is_empty() && selection.bonds.is_empty() {
-            if changed {
-                changed |= self.cascade_annotations_removed_since(&native_entities_before);
-                self.state.selection = crate::SelectionState::default();
-                self.clear_interaction();
+        let fragment_changed = if selection.nodes.is_empty() && selection.bonds.is_empty() {
+            false
+        } else {
+            let nodes: BTreeSet<_> = selection.nodes.into_iter().collect();
+            let bonds: BTreeSet<_> = selection.bonds.into_iter().collect();
+            let mut seen_nodes = BTreeSet::new();
+            let mut seen_bonds = BTreeSet::new();
+            let mut owners = Vec::new();
+            let mut ambiguous = false;
+            for entry in self.state.document.editable_fragments() {
+                let mut targeted = false;
+                for node in &entry.fragment.nodes {
+                    if nodes.contains(&node.id) {
+                        ambiguous |= !seen_nodes.insert(&node.id);
+                        targeted = true;
+                    }
+                }
+                for bond in &entry.fragment.bonds {
+                    if bonds.contains(&bond.id) {
+                        ambiguous |= !seen_bonds.insert(&bond.id);
+                        targeted = true;
+                    }
+                }
+                if targeted && !self.state.document.scene_object_is_effectively_locked(&entry.object.id) {
+                    owners.push(entry.object.id.clone());
+                }
             }
-            return changed;
-        }
-        self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
-            return changed;
+            if ambiguous || owners.is_empty() {
+                false
+            } else {
+                self.push_undo_snapshot();
+                for owner in owners {
+                    let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
+                        continue;
+                    };
+                    delete_fragment_selection(entry.fragment, nodes.clone(), bonds.clone());
+                    refresh_attached_node_label_geometry_for_all_nodes(
+                        entry.fragment,
+                        entry.object.transform.translate,
+                        self.options.bond_stroke_world_pt().value(),
+                    );
+                    entry.update_bounds();
+                }
+                true
+            }
         };
 
-        delete_fragment_selection(
-            entry.fragment,
-            selection.nodes.into_iter().collect(),
-            selection.bonds.into_iter().collect(),
-        );
-        refresh_attached_node_label_geometry_for_all_nodes(
-            entry.fragment,
-            entry.object.transform.translate,
-            self.options.bond_stroke_world_pt().value(),
-        );
-        entry.update_bounds();
-        let _ = entry;
-        self.cascade_annotations_removed_since(&native_entities_before);
-        self.refresh_symbol_chemistry();
-        self.state.selection = crate::SelectionState::default();
-        self.clear_interaction();
-        true
+        if changed || fragment_changed {
+            self.cascade_annotations_removed_since(&native_entities_before);
+            if fragment_changed {
+                self.refresh_symbol_chemistry();
+            }
+            self.state.selection = crate::SelectionState::default();
+            self.clear_interaction();
+        }
+        changed || fragment_changed
     }
 
     fn cascade_annotations_removed_since(&mut self, entities_before: &BTreeSet<String>) -> bool {
@@ -279,9 +304,22 @@ impl Engine {
         }
     }
 
+    // Older SDF snapshots can contain repeated local IDs. Never guess the owner.
+    fn delete_owner(&self, matches: impl Fn(&crate::MoleculeFragment) -> bool) -> Option<String> {
+        let document = &self.state.document;
+        let mut owners = document.editable_fragments().into_iter()
+            .filter(|entry| matches(entry.fragment));
+        let owner = owners.next()?.object.id.clone();
+        (owners.next().is_none() && !document.scene_object_is_effectively_locked(&owner))
+            .then_some(owner)
+    }
+
     fn remove_endpoint_label(&mut self, node_id: &str) -> bool {
+        let Some(owner) = self.delete_owner(|f| f.nodes.iter().any(|v| v.id == node_id)) else {
+            return false;
+        };
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
             self.undo_stack.pop();
             return false;
         };
@@ -353,8 +391,11 @@ impl Engine {
     }
 
     fn remove_endpoint_connected_bonds(&mut self, node_id: &str) -> bool {
+        let Some(owner) = self.delete_owner(|f| f.nodes.iter().any(|v| v.id == node_id)) else {
+            return false;
+        };
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
             self.undo_stack.pop();
             return false;
         };
@@ -386,8 +427,11 @@ impl Engine {
     }
 
     fn remove_endpoint_and_connected_bonds_for_delete_key(&mut self, node_id: &str) -> bool {
+        let Some(owner) = self.delete_owner(|f| f.nodes.iter().any(|v| v.id == node_id)) else {
+            return false;
+        };
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
             self.undo_stack.pop();
             return false;
         };
@@ -415,8 +459,11 @@ impl Engine {
     }
 
     fn remove_bond(&mut self, bond_id: &str) -> bool {
+        let Some(owner) = self.delete_owner(|f| f.bonds.iter().any(|v| v.id == bond_id)) else {
+            return false;
+        };
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
             self.undo_stack.pop();
             return false;
         };
@@ -442,10 +489,15 @@ impl Engine {
     }
 
     fn reduce_or_delete_bond_in_delete_mode(&mut self, bond_id: &str) -> bool {
+        let Some(owner) = self.delete_owner(|f| f.bonds.iter().any(|v| v.id == bond_id)) else {
+            return false;
+        };
         let (order, placement) = self
             .state
             .document
-            .editable_fragment()
+            .editable_fragments()
+            .into_iter()
+            .find(|entry| entry.object.id == owner)
             .and_then(|entry| entry.fragment.bonds.iter().find(|bond| bond.id == bond_id))
             .map(|bond| {
                 (
@@ -465,7 +517,7 @@ impl Engine {
             .or_else(|| self.preferred_double_bond_side(bond_id))
             .unwrap_or(crate::DoubleBondPlacement::Right);
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
             self.undo_stack.pop();
             return false;
         };
@@ -504,21 +556,22 @@ fn selection_without_effectively_locked_targets(
     document: &crate::ChemSemaDocument,
     selection: &crate::SelectionState,
 ) -> crate::SelectionState {
+    let protected = document.protected_selection_ids(selection);
     let mut editable = selection.clone();
     editable
         .text_objects
-        .retain(|object_id| !document.scene_object_is_effectively_locked(object_id));
+        .retain(|object_id| !protected.contains(object_id));
     editable
         .arrow_objects
-        .retain(|object_id| !document.scene_object_is_effectively_locked(object_id));
+        .retain(|object_id| !protected.contains(object_id));
     editable
         .molecule_objects
-        .retain(|object_id| !document.scene_object_is_effectively_locked(object_id));
+        .retain(|object_id| !protected.contains(object_id));
 
     let mut locked_nodes = BTreeSet::new();
     let mut locked_bonds = BTreeSet::new();
     for entry in document.editable_fragments() {
-        if !document.scene_object_is_effectively_locked(&entry.object.id) {
+        if !protected.contains(&entry.object.id) {
             continue;
         }
         locked_nodes.extend(entry.fragment.nodes.iter().map(|node| node.id.as_str()));

@@ -3,13 +3,16 @@ use super::*;
 impl Engine {
     pub fn tlc_spot_hit_test(&self, point: Point) -> Option<TlcSpotHit> {
         let mut best: Option<(f64, TlcSpotHit)> = None;
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_unlocked_scene_objects() {
             if let Some(geometry) = tlc_plate_geometry(object) {
                 for (lane_index, lane_x) in geometry.lane_centers.iter().enumerate() {
-                    let Some(spots) = geometry.spots.get(lane_index) else {
+                    let Some(Some(spots)) = geometry.spots.get(lane_index) else {
                         continue;
                     };
                     for (spot_index, rf) in spots.iter().enumerate() {
+                        let Some(rf) = rf else {
+                            continue;
+                        };
                         let local_center = Point::new(
                             *lane_x,
                             geometry.origin_y - (geometry.origin_y - geometry.solvent_y) * *rf,
@@ -41,6 +44,9 @@ impl Engine {
             }
             if let Some(geometry) = gel_plate_geometry(object) {
                 for (lane_index, bands) in geometry.bands.iter().enumerate() {
+                    let Some(bands) = bands else {
+                        continue;
+                    };
                     let Some(&lane_x) = geometry.lane_centers.get(lane_index) else {
                         continue;
                     };
@@ -48,7 +54,7 @@ impl Engine {
                         if !band.visible {
                             continue;
                         }
-                        let local_center = Point::new(lane_x, gel_band_y(&geometry, band.value));
+                        let local_center = Point::new(lane_x, geometry.axis.band_y(band.value));
                         let center = crate::rotate_point_around(
                             local_center,
                             geometry.center,
@@ -81,86 +87,74 @@ impl Engine {
     pub fn begin_tlc_spot_drag(&mut self, point: Point) -> Option<TlcSpotHit> {
         let hit = self.tlc_spot_hit_test(point)?;
         self.tlc_spot_drag = Some(TlcSpotDragState {
-            initial_rf: hit.rf,
             hit: hit.clone(),
-            changed: false,
-            undo_pushed: false,
+            preview: None,
         });
         Some(hit)
     }
 
     pub fn update_tlc_spot_drag(&mut self, point: Point) -> Option<TlcSpotHit> {
-        let command = self.tlc_spot_drag_command()?;
-        let mut next = None;
-        self.with_transient_command(command, |engine| {
-            next = engine.update_tlc_spot_drag_untracked(point);
-            next.is_some()
-        });
-        next
-    }
-
-    pub(super) fn update_tlc_spot_drag_untracked(&mut self, point: Point) -> Option<TlcSpotHit> {
-        let drag = self.tlc_spot_drag.clone()?;
-        let next_rf = self.tlc_spot_rf_at_point(&drag.hit.object_id, drag.hit.lane_index, point)?;
-        let changed = (drag.hit.rf - next_rf).abs() > 0.0001;
-        if changed && !drag.undo_pushed {
-            self.push_undo_snapshot();
-        }
-        let next = self.update_tlc_spot_to_point(
-            &drag.hit.object_id,
+        let drag = self.tlc_spot_drag.as_ref()?;
+        let mut preview = self
+            .state
+            .document
+            .find_scene_object(&drag.hit.object_id)?
+            .clone();
+        let hit = Self::update_tlc_spot_to_point(
+            &mut preview,
             drag.hit.lane_index,
             drag.hit.spot_index,
             point,
         )?;
-        if let Some(active_drag) = &mut self.tlc_spot_drag {
-            active_drag.changed |= changed;
-            active_drag.undo_pushed |= changed;
-            active_drag.hit = next.clone();
-        }
-        Some(next)
+        self.tlc_spot_drag.as_mut()?.preview = Some(preview);
+        Some(hit)
     }
 
     pub fn finish_tlc_spot_drag(&mut self, point: Point) -> Option<TlcSpotHit> {
-        let had_drag = self.tlc_spot_drag.is_some();
-        let next = if had_drag {
-            self.update_tlc_spot_drag(point)
-        } else {
-            None
-        };
-        let changed = self.tlc_spot_drag.as_ref().is_some_and(|drag| drag.changed);
-        let undo_pushed = self
-            .tlc_spot_drag
-            .as_ref()
-            .is_some_and(|drag| drag.undo_pushed);
-        self.tlc_spot_drag = None;
-        if had_drag && undo_pushed && !changed {
-            self.undo_stack.pop();
+        let hit = self.update_tlc_spot_drag(point);
+        let drag = self.tlc_spot_drag.take()?;
+        let hit = hit?;
+        if hit.rf == drag.hit.rf {
+            self.last_command_result = Some(self.unchanged_command_result());
+            return Some(drag.hit);
         }
-        next
+        let preview = drag.preview?;
+        let command = EditorCommand::MoveChromatographyMark {
+            object_id: hit.object_id.clone(),
+            lane_index: hit.lane_index,
+            spot_index: hit.spot_index,
+            before_value: drag.hit.rf,
+        };
+        let changed = self.with_command(command, |engine| {
+            engine.push_undo_snapshot();
+            let Some(object) = engine.state.document.find_scene_object_mut(&hit.object_id) else {
+                return false;
+            };
+            *object = preview;
+            true
+        });
+        changed.then_some(hit)
     }
 
-    pub(super) fn tlc_spot_drag_command(&self) -> Option<EditorCommand> {
-        let drag = self.tlc_spot_drag.as_ref()?;
-        Some(EditorCommand::MoveChromatographyMark {
-            object_id: drag.hit.object_id.clone(),
-            lane_index: drag.hit.lane_index,
-            spot_index: drag.hit.spot_index,
-            before_value: drag.initial_rf,
-        })
+    pub(super) fn chromatography_preview_object(&self) -> Option<&SceneObject> {
+        self.tlc_spot_drag.as_ref()?.preview.as_ref()
     }
 
     pub fn tlc_lane_guide_hit_test(&self, point: Point) -> Option<TlcSpotHit> {
         if self.tlc_spot_hit_test(point).is_some() {
             return None;
         }
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_unlocked_scene_objects() {
             if let Some(geometry) = tlc_plate_geometry(object) {
                 for (lane_index, spots) in geometry.spots.iter().enumerate() {
+                    let Some(spots) = spots else {
+                        continue;
+                    };
                     let guide_points = tlc_lane_guide_points(&geometry, lane_index);
                     if !point_in_polygon(point, &guide_points) {
                         continue;
                     }
-                    let rf = spots.first().copied().unwrap_or(0.15);
+                    let rf = spots.iter().flatten().copied().next().unwrap_or(0.15);
                     let lane_x = *geometry.lane_centers.get(lane_index)?;
                     let local_center = Point::new(
                         lane_x,
@@ -183,6 +177,9 @@ impl Engine {
             }
             if let Some(geometry) = gel_plate_geometry(object) {
                 for (lane_index, bands) in geometry.bands.iter().enumerate() {
+                    let Some(bands) = bands else {
+                        continue;
+                    };
                     let guide_points = gel_lane_guide_points(&geometry, lane_index);
                     if !point_in_polygon(point, &guide_points) {
                         continue;
@@ -191,10 +188,12 @@ impl Engine {
                         .iter()
                         .find(|band| band.visible)
                         .map(|band| band.value)
-                        .unwrap_or((geometry.start_range + geometry.end_range) * 0.5);
+                        .unwrap_or_else(|| {
+                            geometry.axis.value_at_y(geometry.axis.y_at_fraction(0.5))
+                        });
                     let local_center = Point::new(
                         *geometry.lane_centers.get(lane_index)?,
-                        gel_band_y(&geometry, value),
+                        geometry.axis.band_y(value),
                     );
                     return Some(TlcSpotHit {
                         object_id: object.id.clone(),
@@ -215,26 +214,16 @@ impl Engine {
         None
     }
 
-    pub(super) fn update_tlc_spot_to_point(
-        &mut self,
-        object_id: &str,
+    fn update_tlc_spot_to_point(
+        object: &mut SceneObject,
         lane_index: usize,
         spot_index: usize,
         point: Point,
     ) -> Option<TlcSpotHit> {
-        let object = self.state.document.find_scene_object_mut(object_id)?;
         if object.payload.gel_electrophoresis.is_some() {
             let geometry = gel_plate_geometry(object)?;
             let local_point = crate::rotate_point_around(point, geometry.center, -geometry.rotate);
-            let fraction = ((local_point.y - geometry.top) / geometry.height).clamp(0.0, 1.0);
-            let value = match geometry.axis_direction {
-                GelAxisDirection::HigherAtTop => {
-                    geometry.start_range + geometry.range * (1.0 - fraction)
-                }
-                GelAxisDirection::HigherAtBottom => {
-                    geometry.start_range + geometry.range * fraction
-                }
-            };
+            let value = geometry.axis.value_at_y(local_point.y);
             let lane_x = *geometry.lane_centers.get(lane_index)?;
             object
                 .payload
@@ -245,9 +234,9 @@ impl Engine {
                 .bands
                 .get_mut(spot_index)?
                 .value = round2(value);
-            let local_center = Point::new(lane_x, gel_band_y(&geometry, value));
+            let local_center = Point::new(lane_x, geometry.axis.band_y(value));
             return Some(TlcSpotHit {
-                object_id: object_id.to_string(),
+                object_id: object.id.clone(),
                 lane_index,
                 spot_index,
                 rf: round2(value),
@@ -275,7 +264,7 @@ impl Engine {
             geometry.origin_y - (geometry.origin_y - geometry.solvent_y) * rf,
         );
         Some(TlcSpotHit {
-            object_id: object_id.to_string(),
+            object_id: object.id.clone(),
             lane_index,
             spot_index,
             rf: round2(rf),
@@ -283,40 +272,6 @@ impl Engine {
             center: crate::rotate_point_around(local_center, geometry.center, geometry.rotate),
             guide_points: tlc_lane_guide_points(&geometry, lane_index),
         })
-    }
-
-    pub(super) fn tlc_spot_rf_at_point(
-        &self,
-        object_id: &str,
-        lane_index: usize,
-        point: Point,
-    ) -> Option<f64> {
-        let object = self.state.document.find_scene_object(object_id)?;
-        if let Some(geometry) = gel_plate_geometry(object) {
-            let local_point = crate::rotate_point_around(point, geometry.center, -geometry.rotate);
-            geometry.lane_centers.get(lane_index)?;
-            let fraction = ((local_point.y - geometry.top) / geometry.height).clamp(0.0, 1.0);
-            let value = match geometry.axis_direction {
-                GelAxisDirection::HigherAtTop => {
-                    geometry.start_range + geometry.range * (1.0 - fraction)
-                }
-                GelAxisDirection::HigherAtBottom => {
-                    geometry.start_range + geometry.range * fraction
-                }
-            };
-            return Some(round2(value));
-        }
-        let geometry = tlc_plate_geometry(object)?;
-        let local_point = crate::rotate_point_around(point, geometry.center, -geometry.rotate);
-        let denominator = (geometry.origin_y - geometry.solvent_y).abs();
-        if denominator <= crate::EPSILON {
-            return None;
-        }
-        geometry.lane_centers.get(lane_index)?;
-        Some(round2(
-            ((geometry.origin_y - local_point.y) / (geometry.origin_y - geometry.solvent_y))
-                .clamp(0.0, 1.0),
-        ))
     }
 }
 
@@ -336,12 +291,9 @@ struct GelPlateGeometry {
     right: f64,
     top: f64,
     height: f64,
-    start_range: f64,
-    end_range: f64,
-    range: f64,
-    axis_direction: GelAxisDirection,
+    axis: crate::gel_electrophoresis::GelAxisLayout,
     lane_centers: Vec<f64>,
-    bands: Vec<Vec<GelBandGeometry>>,
+    bands: Vec<Option<Vec<GelBandGeometry>>>,
 }
 
 fn gel_plate_geometry(object: &SceneObject) -> Option<GelPlateGeometry> {
@@ -352,29 +304,28 @@ fn gel_plate_geometry(object: &SceneObject) -> Option<GelPlateGeometry> {
     }
     let left = object.transform.translate[0] + x;
     let top = object.transform.translate[1] + y;
-    let range = gel.end_range - gel.start_range;
-    if range.abs() <= crate::EPSILON {
-        return None;
-    }
+    let axis = crate::gel_electrophoresis::GelAxisLayout::new(gel, top, height)?;
     let lane_centers = (0..gel.lanes.len())
-        .map(|index| left + width * (index as f64 + 1.0) / (gel.lanes.len() as f64 + 1.0))
+        .map(|index| left + gel.lane_center(width, index))
         .collect();
     let bands = gel
         .lanes
         .iter()
         .map(|lane| {
-            if !lane.visible {
-                return Vec::new();
-            }
-            lane.bands
-                .iter()
-                .map(|band| GelBandGeometry {
-                    value: band.value,
-                    width: band.width,
-                    height: band.height,
-                    visible: band.visible,
-                })
-                .collect()
+            lane.visible.then(|| {
+                lane.bands
+                    .iter()
+                    .map(|band| {
+                        let (band_width, band_height) = gel.band_size(band, width, height);
+                        GelBandGeometry {
+                            value: band.value,
+                            width: band_width,
+                            height: band_height,
+                            visible: band.visible,
+                        }
+                    })
+                    .collect()
+            })
         })
         .collect();
     Some(GelPlateGeometry {
@@ -384,31 +335,10 @@ fn gel_plate_geometry(object: &SceneObject) -> Option<GelPlateGeometry> {
         right: left + width,
         top,
         height,
-        start_range: gel.start_range,
-        end_range: gel.end_range,
-        range,
-        axis_direction: match gel.unit_id {
-            0..=2 => GelAxisDirection::HigherAtTop,
-            3 => GelAxisDirection::HigherAtBottom,
-            _ => return None,
-        },
+        axis,
         lane_centers,
         bands,
     })
-}
-
-fn gel_band_y(geometry: &GelPlateGeometry, value: f64) -> f64 {
-    let fraction = ((value - geometry.start_range) / geometry.range).clamp(0.0, 1.0);
-    match geometry.axis_direction {
-        GelAxisDirection::HigherAtTop => geometry.top + geometry.height * (1.0 - fraction),
-        GelAxisDirection::HigherAtBottom => geometry.top + geometry.height * fraction,
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum GelAxisDirection {
-    HigherAtTop,
-    HigherAtBottom,
 }
 
 fn gel_lane_guide_points(geometry: &GelPlateGeometry, lane_index: usize) -> Vec<Point> {

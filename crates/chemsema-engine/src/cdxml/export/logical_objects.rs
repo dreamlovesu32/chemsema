@@ -507,6 +507,135 @@ fn write_attached_metadata(
     }
 }
 
+// A represent child identifies the affected field but cannot say whether
+// deleting the sign should also undo its contribution to that field.
+pub(super) fn symbol_effects<'a>(
+    doc: &ChemSemaDocument,
+    ids: &'a BTreeMap<String, String>,
+) -> Vec<(&'a str, String)> {
+    doc.resources
+        .values()
+        .filter_map(|r| r.data.as_fragment())
+        .flat_map(|f| &f.nodes)
+        .filter_map(|n| {
+            // Lone pairs have their own link and never contribute to charge
+            // or radical count. Require one unambiguous remaining effect.
+            let mut effects = n.meta.get("attachedElectronSymbols")?.as_array()?.iter()
+                .filter(|s| s.get("kind").and_then(Value::as_str) != Some("lone-pair"));
+            let effect = effects.next()?;
+            if effects.next().is_some() {
+                return None;
+            }
+            let kind = effect.get("kind")?.as_str()?;
+            let chemistry = crate::electron_symbol_chemistry(kind)?;
+            if chemistry.charge_delta == 0 && chemistry.radical_delta == 0
+                || n.meta.get("symbolBaseCharge")?.as_i64()? != 0
+                || n.meta.get("symbolBaseRadicalCount")?.as_i64()? != 0
+                || n.charge != chemistry.charge_delta
+                || n.meta.get("numHydrogensOverride").is_some()
+            {
+                return None;
+            }
+            let auto = n.label.as_ref().is_some_and(|l| {
+                l.meta
+                    .pointer("/implicitHydrogenLabel/userEdited")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            });
+            if n.label.is_some() && !auto {
+                return None;
+            }
+            let graphic = ids.get(effect.get("symbolObjectId")?.as_str()?)?;
+            let atom = ids.get(&n.id)?;
+            Some((
+                graphic.as_str(),
+                format!(
+                    "{atom}:{kind}:{}:{}:{}",
+                    n.atomic_number,
+                    n.num_hydrogens,
+                    u8::from(auto)
+                ),
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn write_symbol_effects(
+    root: &mut crate::cdxml::xml::XmlNode,
+    effects: Vec<(&str, String)>,
+) {
+    let mut ids = LogicalXmlIds::new(root);
+    for (id, value) in effects {
+        let Some(owner) = find_xml_node_mut_by_name_and_id(root, "graphic", id) else {
+            continue;
+        };
+        if !owner.children.iter().any(|c| c.is("represent")) {
+            continue;
+        }
+        owner.children.push(crate::cdxml::xml::XmlNode {
+            name: "objecttag".into(),
+            attrs: BTreeMap::from([
+                ("id".into(), ids.claim("")),
+                ("Name".into(), super::super::SYMBOL_EFFECT_TAG.into()),
+                ("TagType".into(), "String".into()),
+                ("Value".into(), value),
+                ("Visible".into(), "no".into()),
+                ("Persistent".into(), "yes".into()),
+            ]),
+            text: String::new(),
+            children: Vec::new(),
+        });
+    }
+}
+
+// A lone pair changes neither charge nor radical multiplicity. Two hidden
+// ObjectTags keep the endpoints associated even if another writer renumbers IDs.
+pub(super) fn write_lone_pair_links(
+    root: &mut crate::cdxml::xml::XmlNode,
+    doc: &ChemSemaDocument,
+    links: &[(&String, &String)],
+) {
+    let mut ids = LogicalXmlIds::new(root);
+    let mut keys: BTreeSet<_> = doc
+        .logical_objects
+        .object_tags
+        .iter()
+        .filter(|t| t.name == super::super::LONE_PAIR_TAG)
+        .filter_map(|t| t.value.clone())
+        .collect();
+    let mut serial = 0;
+    for &(symbol, atom) in links {
+        if !xml_node_contains_name_and_id(root, "graphic", symbol)
+            || !xml_node_contains_name_and_id(root, "n", atom)
+        {
+            continue;
+        }
+        let key = loop {
+            serial += 1;
+            let key = format!("lp-{serial}");
+            if keys.insert(key.clone()) {
+                break key;
+            }
+        };
+        for (name, id) in [("graphic", symbol), ("n", atom)] {
+            let owner = find_xml_node_mut_by_name_and_id(root, name, id).expect("verified owner");
+            owner.children.push(crate::cdxml::xml::XmlNode {
+                name: "objecttag".into(),
+                attrs: BTreeMap::from([
+                    ("id".into(), ids.claim("")),
+                    ("Name".into(), super::super::LONE_PAIR_TAG.into()),
+                    ("TagType".into(), "String".into()),
+                    ("Value".into(), key.clone()),
+                    ("Visible".into(), "no".into()),
+                    ("Persistent".into(), "yes".into()),
+                ]),
+                text: String::new(),
+                children: Vec::new(),
+            });
+        }
+    }
+}
+
 fn attach_logical_node(
     root: &mut crate::cdxml::xml::XmlNode,
     document: &ChemSemaDocument,
@@ -538,6 +667,17 @@ fn attach_logical_node(
     } else {
         page_mut(root)
     };
+    // An imported symbol can carry the same reference in its editable
+    // attachment and the logical object table. Keep distinct targets and
+    // attributes, but emit each association only once for this owner.
+    if node.name == "represent"
+        && parent.direct_children("represent").any(|existing| {
+            existing.attr("object") == node.attr("object")
+                && existing.attr("attribute") == node.attr("attribute")
+        })
+    {
+        return;
+    }
     parent.children.push(node);
 }
 

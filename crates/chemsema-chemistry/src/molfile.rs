@@ -8,19 +8,51 @@ type HydrogenStereoAssignments = BTreeMap<usize, u8>;
 type TetrahedralStereoAssignments = (BondStereoAssignments, HydrogenStereoAssignments);
 
 pub fn write_molfile_v2000(molecule: &Molecule) -> Result<String, String> {
+    write_molfile(molecule, None)
+}
+
+/// Keep measured E/Z geometry and explicit crossed bonds when passing an
+/// edited drawing to InChI. A SMILES slash pair cannot encode every such drawing.
+pub fn write_drawn_molfile_v2000(
+    molecule: &Molecule,
+    points: &[Point2],
+    crossed: &BTreeSet<usize>,
+) -> Result<String, String> {
+    if points.len() != molecule.atoms.len()
+        || points.iter().any(|p| {
+            !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 9999.0 || p.y.abs() > 9999.0
+        })
+        || crossed
+            .iter()
+            .any(|&i| !matches!(molecule.bonds.get(i), Some(b) if b.kind == BondKind::Double))
+    {
+        return Err("invalid drawing geometry for InChI".into());
+    }
+    write_molfile(molecule, Some((points, crossed)))
+}
+
+fn write_molfile(
+    molecule: &Molecule,
+    drawing: Option<(&[Point2], &BTreeSet<usize>)>,
+) -> Result<String, String> {
     if molecule.atoms.is_empty() {
         return Err("molecule has no atoms".to_string());
     }
     let sanitization = sanitize(molecule).map_err(|error| error.to_string())?;
-    let mut points = layout_2d(
-        molecule,
-        LayoutOptions {
-            bond_length: 1.5,
-            component_gap: 3.0,
-            relaxation_steps: 120,
-        },
-    );
-    project_double_bond_stereo(molecule, &sanitization, &mut points)?;
+    let points = if let Some((points, _)) = drawing {
+        points.to_vec()
+    } else {
+        let points = layout_2d(
+            molecule,
+            LayoutOptions {
+                bond_length: 1.5,
+                component_gap: 3.0,
+                relaxation_steps: 120,
+            },
+        );
+        verify_double_bond_stereo(molecule, &sanitization, &points)?;
+        points
+    };
     let explicit_hydrogen_count = molecule
         .atoms
         .iter()
@@ -86,7 +118,8 @@ pub fn write_molfile_v2000(molecule: &Molecule) -> Result<String, String> {
             };
             (*center, other, *code)
         } else {
-            (bond.begin, bond.end, 0)
+            let unknown = drawing.is_some_and(|(_, indices)| indices.contains(&bond_index));
+            (bond.begin, bond.end, if unknown { 3 } else { 0 })
         };
         output.push_str(&format!(
             "{:>3}{:>3}{:>3}{:>3}  0  0  0\n",
@@ -261,104 +294,37 @@ fn dot3(left: [f64; 3], right: [f64; 3]) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
-fn project_double_bond_stereo(
+// Layout already orients the complete branch of each double bond. Moving
+// its nearest neighbors a second time can invert the next bond in a diene.
+fn verify_double_bond_stereo(
     molecule: &Molecule,
     sanitization: &crate::Sanitization,
-    points: &mut [Point2],
+    points: &[Point2],
 ) -> Result<(), String> {
     for stereo in &sanitization.double_bond_stereo {
         let double = &molecule.bonds[stereo.bond_index];
         let begin = points[double.begin];
         let end = points[double.end];
-        let dx = end.x - begin.x;
-        let dy = end.y - begin.y;
-        let length = dx.hypot(dy);
-        if length <= f64::EPSILON {
-            return Err("cannot project E/Z stereo from a zero-length double bond".to_string());
-        }
-        let axis = Point2 {
-            x: dx / length,
-            y: dy / length,
-        };
-        let normal = Point2 {
-            x: -axis.y,
-            y: axis.x,
-        };
-        let end_same_side = stereo.configuration == crate::DoubleBondConfiguration::Z;
-        project_endpoint_substituents(
-            molecule,
-            points,
-            double.begin,
-            double.end,
-            stereo.begin_reference_bond,
-            begin,
-            Point2 {
-                x: -axis.x,
-                y: -axis.y,
-            },
-            normal,
-        );
-        project_endpoint_substituents(
-            molecule,
-            points,
-            double.end,
-            double.begin,
-            stereo.end_reference_bond,
-            end,
-            axis,
-            if end_same_side {
-                normal
+        let side = |index: usize, center: usize| {
+            let edge = &molecule.bonds[index];
+            let point = points[if edge.begin == center {
+                edge.end
             } else {
-                Point2 {
-                    x: -normal.x,
-                    y: -normal.y,
-                }
-            },
-        );
+                edge.begin
+            }];
+            (end.x - begin.x) * (point.y - begin.y) - (end.y - begin.y) * (point.x - begin.x)
+        };
+        let first = side(stereo.begin_reference_bond, double.begin);
+        let second = side(stereo.end_reference_bond, double.end);
+        if first.abs() < 1e-6
+            || second.abs() < 1e-6
+            || ((first * second > 0.0)
+                != (stereo.configuration == crate::DoubleBondConfiguration::Z))
+        {
+            return Err("cannot preserve double bond geometry in the generated molfile".into());
+        }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project_endpoint_substituents(
-    molecule: &Molecule,
-    points: &mut [Point2],
-    center: usize,
-    opposite_double_atom: usize,
-    reference_bond: usize,
-    origin: Point2,
-    outward: Point2,
-    reference_side: Point2,
-) {
-    let neighbors = molecule
-        .bonds
-        .iter()
-        .enumerate()
-        .filter_map(|(bond_index, bond)| {
-            let neighbor = if bond.begin == center {
-                Some(bond.end)
-            } else if bond.end == center {
-                Some(bond.begin)
-            } else {
-                None
-            }?;
-            (neighbor != opposite_double_atom).then_some((bond_index, neighbor))
-        })
-        .collect::<Vec<_>>();
-    for (bond_index, neighbor) in neighbors {
-        let side = if bond_index == reference_bond {
-            reference_side
-        } else {
-            Point2 {
-                x: -reference_side.x,
-                y: -reference_side.y,
-            }
-        };
-        points[neighbor] = Point2 {
-            x: origin.x + outward.x * 1.05 + side.x * 0.8,
-            y: origin.y + outward.y * 1.05 + side.y * 0.8,
-        };
-    }
 }
 
 fn atom_line(point: Point2, symbol: &str) -> String {

@@ -240,57 +240,69 @@ pub(super) fn apply_arrange_items_to_document(engine: &mut Engine, items: &[Sele
         }
     }
 
-    let stroke_width = engine.options.bond_stroke_world_pt().value();
-    let Some(mut entry) = engine.state.document.editable_fragment_mut() else {
-        return;
-    };
-    let object_translate = entry.object.transform.translate;
+    let mut by_fragment = BTreeMap::<&str, Vec<&SelectionArrangeItem>>::new();
     for item in items {
-        for node_id in &item.node_ids {
-            let Some(node) = entry
-                .fragment
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == *node_id)
-            else {
-                continue;
-            };
-            let original_world = Point::new(
-                object_translate[0] + node.position[0],
-                object_translate[1] + node.position[1],
-            );
-            let scale_x = if item.original_bounds.width() <= crate::EPSILON {
-                0.0
-            } else {
-                (original_world.x - item.original_bounds.min_x) / item.original_bounds.width()
-            };
-            let scale_y = if item.original_bounds.height() <= crate::EPSILON {
-                0.0
-            } else {
-                (original_world.y - item.original_bounds.min_y) / item.original_bounds.height()
-            };
-            let mut next_world = Point::new(
-                item.bounds.min_x + item.bounds.width() * scale_x,
-                item.bounds.min_y + item.bounds.height() * scale_y,
-            );
-            if let Some(pivot_x) = item.mirror_x {
-                next_world.x = 2.0 * pivot_x - original_world.x;
-            }
-            if let Some(pivot_y) = item.mirror_y {
-                next_world.y = 2.0 * pivot_y - original_world.y;
-            }
-            node.position = [
-                round2(next_world.x - object_translate[0]),
-                round2(next_world.y - object_translate[1]),
-            ];
+        if let Some(object_id) = item.fragment_object_id.as_deref() {
+            by_fragment.entry(object_id).or_default().push(item);
         }
     }
-    refresh_attached_node_label_geometry_for_all_nodes(
-        entry.fragment,
-        object_translate,
-        stroke_width,
-    );
-    entry.update_bounds();
-    let _ = entry;
+
+    let stroke_width = engine.options.bond_stroke_world_pt().value();
+    for (object_id, fragment_items) in by_fragment {
+        let Some(mut entry) = engine
+            .state
+            .document
+            .editable_fragment_mut_for_object(object_id)
+        else {
+            continue;
+        };
+        let object_translate = entry.object.transform.translate;
+        for item in fragment_items {
+            for node_id in &item.node_ids {
+                let Some(node) = entry
+                    .fragment
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == *node_id)
+                else {
+                    continue;
+                };
+                let original_world = Point::new(
+                    object_translate[0] + node.position[0],
+                    object_translate[1] + node.position[1],
+                );
+                let scale_x = if item.original_bounds.width() <= crate::EPSILON {
+                    0.0
+                } else {
+                    (original_world.x - item.original_bounds.min_x) / item.original_bounds.width()
+                };
+                let scale_y = if item.original_bounds.height() <= crate::EPSILON {
+                    0.0
+                } else {
+                    (original_world.y - item.original_bounds.min_y) / item.original_bounds.height()
+                };
+                let mut next_world = Point::new(
+                    item.bounds.min_x + item.bounds.width() * scale_x,
+                    item.bounds.min_y + item.bounds.height() * scale_y,
+                );
+                if let Some(pivot_x) = item.mirror_x {
+                    next_world.x = 2.0 * pivot_x - original_world.x;
+                }
+                if let Some(pivot_y) = item.mirror_y {
+                    next_world.y = 2.0 * pivot_y - original_world.y;
+                }
+                node.position = [
+                    round2(next_world.x - object_translate[0]),
+                    round2(next_world.y - object_translate[1]),
+                ];
+            }
+        }
+        refresh_attached_node_label_geometry_for_all_nodes(
+            entry.fragment,
+            object_translate,
+            stroke_width,
+        );
+        entry.update_bounds();
+    }
     engine.refresh_symbol_chemistry();
 }

@@ -322,3 +322,73 @@ impl StoichiometryGridData {
         Ok(())
     }
 }
+
+pub(crate) fn normalized_property(property: &str) -> &'static str {
+    match property
+        .to_ascii_lowercase()
+        .replace([' ', '_', '-'], "")
+        .as_str()
+    {
+        "formula" => "formula",
+        "molecularweight" | "formulaweight" | "molwt" => "molecularweight",
+        "mass" => "mass",
+        "amount" | "moles" => "amount",
+        "equivalent" | "equivalents" | "equiv" => "equivalents",
+        "concentration" => "concentration",
+        "volume" => "volume",
+        "density" => "density",
+        "yield" | "percentyield" => "yield",
+        _ => "custom",
+    }
+}
+
+pub(crate) fn stoichiometry_units(property: &str) -> &'static [&'static str] {
+    match normalized_property(property) {
+        "molecularweight" => &["g/mol"],
+        "mass" => &["g", "mg", "µg"],
+        "amount" => &["mol", "mmol", "µmol"],
+        "equivalents" => &["eq"],
+        "concentration" => &["M", "mM"],
+        "volume" => &["L", "mL", "µL"],
+        "density" => &["g/mL"],
+        "yield" => &["%"],
+        _ => &[""],
+    }
+}
+
+pub(crate) fn unit_allowed_for_property(property: &str, unit: &str) -> bool {
+    let canonical = match unit {
+        "μg" | "ug" => "µg",
+        "μmol" | "umol" => "µmol",
+        "μL" | "uL" => "µL",
+        _ => unit,
+    };
+    stoichiometry_units(property).contains(&canonical)
+}
+
+impl StoichiometryValue {
+    pub(crate) fn cdxml_grid_value(&self, property: &str) -> String {
+        if let Some(unit) = self.unit.as_deref().filter(|u| !u.is_empty()) {
+            if unit_allowed_for_property(property, unit)
+                && self.canonical.parse::<f64>().is_ok_and(f64::is_finite)
+            {
+                return format!("{} {unit}", self.canonical);
+            }
+        }
+        if self.display.is_empty() {
+            self.canonical.clone()
+        } else {
+            self.display.clone()
+        }
+    }
+}
+
+pub(crate) fn grid_number_display(value: f64) -> String {
+    let text = format!("{value:.4}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if value != 0.0 && matches!(trimmed, "0" | "-0") {
+        value.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}

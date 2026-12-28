@@ -1,26 +1,180 @@
 use super::*;
 
-pub(super) fn remove_regenerated_scene_objects(
+pub(super) fn align_unnumbered_group_ids(
     source: &mut crate::InterchangeObject,
     document: &crate::ChemSemaDocument,
+    entity_ids: &BTreeMap<String, String>,
 ) {
+    let groups: BTreeMap<_, _> = document
+        .scene_objects()
+        .into_iter()
+        .filter(|object| {
+            object.object_type == "group"
+                && object
+                    .meta
+                    .pointer("/import/cdxml/groupId")
+                    .and_then(Value::as_str)
+                    == Some("0")
+        })
+        .filter_map(|object| {
+            entity_ids
+                .get(&object.id)
+                .map(|id| (object.id.as_str(), id.as_str()))
+        })
+        .collect();
+    if !groups.is_empty() {
+        align_unnumbered_group_children(source, &groups, &mut 1, false);
+    }
+}
+
+fn align_unnumbered_group_children(
+    source: &mut crate::InterchangeObject,
+    generated_ids: &BTreeMap<&str, &str>,
+    group_number: &mut usize,
+    within_group: bool,
+) {
+    for child in &mut source.children {
+        if child.name == "group" {
+            // Match the original traversal used by collect_cdxml_groups and
+            // cdxml_group_object. Zero is not a unique source ID, and unrelated
+            // groups may have been reordered or deleted in the native document.
+            let scene_id = format!("obj_group_{:03}", *group_number);
+            *group_number += 1;
+            if child.id.as_deref() == Some("0") {
+                if let Some(id) = generated_ids.get(scene_id.as_str()) {
+                    child.id = Some((*id).to_string());
+                }
+            }
+            align_unnumbered_group_children(child, generated_ids, group_number, true);
+        } else if !within_group {
+            align_unnumbered_group_children(child, generated_ids, group_number, false);
+        }
+    }
+}
+
+#[derive(Default)]
+struct FragmentSources<'a> {
+    nodes: BTreeSet<&'a str>,
+    bonds: BTreeMap<&'a str, bool>,
+}
+
+fn retain_graph_sources(
+    source: &mut crate::InterchangeObject,
+    graphs: &BTreeMap<&str, FragmentSources<'_>>,
+) {
+    if let Some(graph) = source
+        .id
+        .as_deref()
+        .filter(|_| source.name == "fragment")
+        .and_then(|id| graphs.get(id))
+    {
+        // Filter before matching renumbered IDs. Otherwise an erased atom's
+        // isotope or an erased bond's wedge can attach to a newly drawn one.
+        let mut bond_index = 0;
+        source.children.retain_mut(|child| match child.name.as_str() {
+            "n" => child.id.as_deref().is_none_or(|id| graph.nodes.contains(id)),
+            "b" => {
+                bond_index += 1;
+                let generated;
+                let id = match child.id.as_deref().filter(|id| !id.trim().is_empty()) {
+                    Some(id) => id,
+                    None => {
+                        generated = format!("cdxml_bond_{bond_index:03}");
+                        &generated
+                    }
+                };
+                let Some(&edited) = graph.bonds.get(id) else {
+                    return false;
+                };
+                if edited {
+                    child.properties.remove("Display");
+                    child.properties.remove("Display2");
+                }
+                true
+            }
+            _ => true,
+        });
+    }
+    for child in &mut source.children {
+        retain_graph_sources(child, graphs);
+    }
+}
+
+pub(crate) fn retain_live_fragment_sources(
+    source: &mut crate::InterchangeObject,
+    document: &crate::ChemSemaDocument,
+) -> BTreeSet<String> {
     let mut regenerated = std::collections::BTreeSet::new();
+    let mut empty_fragments = BTreeSet::new();
+    let mut live_fragments = BTreeSet::new();
+    let mut graphs = BTreeMap::<&str, FragmentSources>::new();
     let regenerated_fragments = document
         .objects
         .iter()
         .flat_map(scene_objects_recursive)
         .filter(|object| object.object_type == "molecule")
         .filter_map(|object| {
-            object
+            let id = object
                 .meta
                 .pointer("/import/cdxml/fragmentId")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string)
+                .and_then(serde_json::Value::as_str)?;
+            let fragment = object
+                .payload
+                .resource_ref
+                .as_ref()
+                .and_then(|key| document.resources.get(key))
+                .and_then(|resource| resource.data.as_fragment());
+            if let Some(fragment) = fragment {
+                let graph = graphs.entry(id).or_default();
+                graph.nodes.extend(fragment.nodes.iter().map(|n| n.id.as_str()));
+                for bond in &fragment.bonds {
+                    let source_id = bond
+                        .meta
+                        .pointer("/import/cdxml/sourceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&bond.id);
+                    let edited = bond.meta.pointer("/import/cdxml/styleEdited")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    graph.bonds.insert(source_id, edited);
+                }
+            }
+            if fragment.is_some_and(|f| f.nodes.is_empty() && f.bonds.is_empty()) {
+                empty_fragments.insert(id);
+            } else {
+                live_fragments.insert(id);
+            }
+            Some(id.to_owned())
         })
         .collect::<std::collections::BTreeSet<_>>();
+    retain_graph_sources(source, &graphs);
+    // Deleting the last bond can leave an empty editable resource. It emits
+    // no XML, so the generic merge would otherwise restore the source graph.
+    // Split components may still share the same source fragment.
+    for id in empty_fragments.difference(&live_fragments) {
+        regenerated.insert(("fragment", (*id).to_owned()));
+    }
+    if !regenerated.is_empty() {
+        remove_regenerated_scene_objects_recursive(
+            source,
+            &regenerated,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+    }
+    regenerated_fragments
+}
+
+pub(super) fn remove_regenerated_scene_objects(
+    source: &mut crate::InterchangeObject,
+    document: &crate::ChemSemaDocument,
+) {
+    let mut regenerated = BTreeSet::new();
+    let regenerated_fragments = retain_live_fragment_sources(source, document);
     let mut regenerated_idless_curves = std::collections::BTreeSet::new();
     let mut regenerated_idless_graphics = std::collections::BTreeSet::new();
-    for object in &document.objects {
+    for object in document.scene_objects() {
         collect_regenerated_scene_object_ids(
             object,
             &mut regenerated,
@@ -125,8 +279,96 @@ fn collect_regenerated_scene_object_ids(
             idless_graphics.insert(fingerprint.to_string());
         }
     }
-    for child in &object.children {
-        collect_regenerated_scene_object_ids(child, out, idless_curves, idless_graphics);
+}
+
+#[derive(Default)]
+struct SceneSources {
+    ids: BTreeSet<(&'static str, String)>,
+    idless_curves: BTreeSet<String>,
+    idless_graphics: BTreeSet<String>,
+}
+
+pub(crate) fn discard_deleted_scene_sources(
+    document: &mut crate::ChemSemaDocument,
+    deleted: &BTreeSet<&str>,
+) {
+    if deleted.is_empty() || document.interchange.is_empty() {
+        return;
+    }
+    let mut removed_sources = SceneSources::default();
+    let mut live_sources = SceneSources::default();
+    collect_deletion_sources(
+        &document.objects,
+        deleted,
+        false,
+        &mut removed_sources,
+        &mut live_sources,
+    );
+    if removed_sources.ids.is_empty()
+        && removed_sources.idless_curves.is_empty()
+        && removed_sources.idless_graphics.is_empty()
+    {
+        return;
+    }
+    // CDX imports retain both the XML projection and the raw binary
+    // objects. Leaving either copy behind resurrects a deleted graphic.
+    let ids = &removed_sources.ids - &live_sources.ids;
+    let curves = &removed_sources.idless_curves - &live_sources.idless_curves;
+    let graphics = &removed_sources.idless_graphics - &live_sources.idless_graphics;
+    for format in ["cdxml", "cdx"] {
+        if let Some(source) = document.interchange.get_mut(format) {
+            remove_regenerated_scene_objects_recursive(
+                &mut source.root,
+                &ids,
+                &BTreeSet::new(),
+                &curves,
+                &graphics,
+            );
+        }
+    }
+}
+
+fn collect_deletion_sources(
+    objects: &[crate::SceneObject],
+    deleted: &BTreeSet<&str>,
+    ancestor_deleted: bool,
+    removed_sources: &mut SceneSources,
+    live_sources: &mut SceneSources,
+) {
+    for object in objects {
+        let removed = ancestor_deleted || deleted.contains(object.id.as_str());
+        let records = if removed {
+            &mut *removed_sources
+        } else {
+            &mut *live_sources
+        };
+        collect_regenerated_scene_object_ids(
+            object,
+            &mut records.ids,
+            &mut records.idless_curves,
+            &mut records.idless_graphics,
+        );
+        for (key, tag) in [
+            ("fragmentId", "fragment"),
+            ("tableId", "table"),
+            ("spectrumId", "spectrum"),
+            ("tlcPlateId", "tlcplate"),
+            ("gelPlateId", "gepplate"),
+            ("plasmidMapId", "plasmidmap"),
+        ] {
+            if let Some(id) = object.meta.get(key).and_then(Value::as_str) {
+                records.ids.insert((tag, id.to_string()));
+            }
+        }
+        // Keep the original group slots. Their order reconciles repeated or
+        // absent source IDs for the groups still present in the scene.
+        collect_deletion_sources(
+            &object.children,
+            deleted,
+            removed,
+            removed_sources,
+            live_sources,
+        );
     }
 }
 
@@ -191,19 +433,150 @@ fn idless_graphic_fingerprint(source: &crate::InterchangeObject) -> Option<Strin
     ))
 }
 
-pub(super) fn merge_interchange_tree(
+pub(super) fn merge_scene_interchange_tree(
+    generated: &mut crate::cdxml::xml::XmlNode,
+    source: &mut crate::InterchangeObject,
+) {
+    let mut fragment_parents = BTreeMap::new();
+    let mut generated_groups = BTreeSet::new();
+    collect_generated_scene_owners(generated, &mut fragment_parents, &mut generated_groups);
+    let mut moved_fragments = BTreeMap::new();
+    take_moved_fragment_sources(
+        source,
+        &fragment_parents,
+        &generated_groups,
+        &mut moved_fragments,
+    );
+    merge_interchange_tree(generated, source);
+    merge_moved_fragment_sources(generated, &mut moved_fragments);
+}
+
+type FragmentParents<'a> = BTreeMap<&'a str, (&'a str, Option<&'a str>)>;
+
+fn collect_generated_scene_owners<'a>(
+    parent: &'a crate::cdxml::xml::XmlNode,
+    fragment_parents: &mut FragmentParents<'a>,
+    generated_groups: &mut BTreeSet<&'a str>,
+) {
+    if parent.name == "group" {
+        generated_groups.extend(parent.attr("id"));
+    }
+    for child in &parent.children {
+        if matches!(parent.name.as_str(), "page" | "group") && child.name == "fragment" {
+            if let Some(id) = child.attr("id") {
+                fragment_parents.insert(id, (parent.name.as_str(), parent.attr("id")));
+            }
+        }
+        collect_generated_scene_owners(child, fragment_parents, generated_groups);
+    }
+}
+
+fn take_moved_fragment_sources(
+    parent: &mut crate::InterchangeObject,
+    generated_parents: &FragmentParents<'_>,
+    generated_groups: &BTreeSet<&str>,
+    moved: &mut BTreeMap<String, crate::InterchangeObject>,
+) {
+    let current_owner = (parent.name.as_str(), parent.id.as_deref());
+    parent.children.retain_mut(|child| {
+        if matches!(current_owner.0, "page" | "group") && child.name == "fragment" {
+            if let Some(id) = child.id.as_ref() {
+                if generated_parents
+                    .get(id.as_str())
+                    .is_some_and(|owner| *owner != current_owner)
+                {
+                    moved.entry(id.clone()).or_insert_with(|| child.clone());
+                    return false;
+                }
+            }
+        }
+        let had_children = !child.children.is_empty();
+        take_moved_fragment_sources(child, generated_parents, generated_groups, moved);
+        let dissolved_group = child.name == "group"
+            && had_children
+            && child.children.is_empty()
+            && child.text.trim().is_empty()
+            && child
+                .id
+                .as_deref()
+                .is_some_and(|id| !generated_groups.contains(id));
+        !dissolved_group
+    });
+}
+
+fn merge_moved_fragment_sources(
+    parent: &mut crate::cdxml::xml::XmlNode,
+    moved: &mut BTreeMap<String, crate::InterchangeObject>,
+) {
+    // The regenerated tree owns the current hierarchy. Merge original
+    // fragment metadata at that new location after removing its old copy.
+    for child in &mut parent.children {
+        if matches!(parent.name.as_str(), "page" | "group") && child.name == "fragment" {
+            if let Some(source) = child.attr("id").and_then(|id| moved.remove(id)) {
+                merge_interchange_tree(child, &source);
+            }
+        }
+        merge_moved_fragment_sources(child, moved);
+    }
+}
+
+// A fully hidden set of atoms and bonds is the serialized form of a
+// hidden molecule. Drop those source flags before merging so a later
+// Show command can persist. Preserve partial visibility from other editors.
+pub(super) fn remove_inherited_part_visibility(source: &mut crate::InterchangeObject) {
+    if source.name == "fragment" {
+        let is_part = |item: &crate::InterchangeObject| matches!(item.name.as_str(), "n" | "b");
+        let all_hidden = source.children.iter().any(|child| child.name == "n")
+            && source.children.iter().filter(|child| is_part(child)).all(|child| {
+                child.properties.values().any(|property| {
+                    property.name == "Visible"
+                        && (property.value == "0"
+                            || property.value.eq_ignore_ascii_case("no")
+                            || property.value.eq_ignore_ascii_case("false"))
+                })
+            });
+        if all_hidden {
+            for child in source.children.iter_mut().filter(|child| is_part(child)) {
+                child.properties.retain(|_, property| property.name != "Visible");
+            }
+        }
+        return;
+    }
+    for child in &mut source.children {
+        remove_inherited_part_visibility(child);
+    }
+}
+
+fn merge_interchange_tree(
     generated: &mut crate::cdxml::xml::XmlNode,
     source: &crate::InterchangeObject,
 ) {
     for property in source.properties.values() {
-        if (source.name == "chemicalproperty"
-            && matches!(
-                property.name.as_str(),
-                "ChemicalPropertyType"
-                    | "ChemicalPropertyDisplayID"
-                    | "ChemicalPropertyIsActive"
-                    | "BasisObjects"
-            ))
+        // The writer omits a neutral charge. A saved source attribute
+        // must not reintroduce a charge removed by an editor command.
+        if (property.name == "Visible"
+            && matches!(source.name.as_str(), "fragment" | "group" | "graphic" | "curve" | "arrow" | "t"
+                        | "table" | "spectrum" | "embeddedobject" | "stoichiometrygrid"
+                        | "geometry" | "constraint"))
+            || (source.name == "tlcspot" && matches!(property.name.as_str(), "ShowRf" | "Visible"))
+            || (source.name == "n" && property.name == "Charge")
+            // The bond writer owns these supported values. After an edit a
+            // solid line and unspecified BS are represented by omission.
+            // Restoring the source values would silently undo the edit.
+            || (source.name == "b"
+                && generated.name == "b"
+                && matches!(
+                    (property.name.as_str(), property.value.as_str()),
+                    ("Display", "Wavy") | ("BS", "N" | "E" | "Z")
+                ))
+            || (source.name == "chemicalproperty"
+                && matches!(
+                    property.name.as_str(),
+                    "ChemicalPropertyType"
+                        | "ChemicalPropertyDisplayID"
+                        | "ChemicalPropertyIsActive"
+                        | "BasisObjects"
+                ))
             || (source.name == "geometry"
                 && matches!(
                     property.name.as_str(),
@@ -280,6 +653,31 @@ pub(super) fn merge_interchange_tree(
     let mut remaining = std::mem::take(&mut generated.children);
     let mut ordered = Vec::with_capacity(remaining.len().max(source.children.len()));
     for source_child in &source.children {
+        // A table owns its cell pages. An imported cell retains its page ID
+        // when a row moves. Never merge a deleted page into a new empty cell.
+        if generated.name == "table" && source_child.name == "page" && source_child.id.is_some() {
+            if let Some(cell) = remaining.iter_mut().find(|c| interchange_xml_exact_match(source_child, c)) {
+                merge_interchange_tree(cell, source_child);
+            }
+            continue;
+        }
+        // Keep the edited order, and attach extension fields only to the lane
+        // or mark that owned them before the edit.
+        if matches!(
+            (generated.name.as_str(), source_child.name.as_str()),
+            ("tlcplate", "tlclane")
+                | ("tlclane", "tlcspot")
+                | ("gepplate", "geplane")
+                | ("geplane", "gepband")
+        ) {
+            if let Some(child) = remaining
+                .iter_mut()
+                .find(|c| interchange_xml_exact_match(source_child, c))
+            {
+                merge_interchange_tree(child, source_child);
+            }
+            continue;
+        }
         let exact = remaining
             .iter()
             .position(|child| interchange_xml_exact_match(source_child, child));
@@ -341,11 +739,40 @@ pub(super) fn merge_interchange_tree(
             let mut child = remaining.remove(index);
             merge_interchange_tree(&mut child, source_child);
             ordered.push(child);
+        } else if generated.name == "fragment"
+            && matches!(source_child.name.as_str(), "n" | "b")
+        {
+            // The edited graph owns membership. Retain extensions on matched
+            // atoms and bonds, but never reinsert a deleted graph member.
+            continue;
         } else if !is_regenerated_table(&source_child.name) {
             ordered.push(xml_from_interchange(source_child));
         }
     }
     ordered.append(&mut remaining);
+    // In ChemDraw unit 1 an omitted curve means zero. Retain that spelling
+    // only for the original band. Unit 0 instead defaults to curve 128.
+    if generated.name == "gepplate" && generated.attr("UnitID") == Some("1") {
+        for lane in ordered.iter_mut().filter(|child| child.is("geplane")) {
+            let Some(peer) = source
+                .children
+                .iter()
+                .find(|c| interchange_xml_exact_match(c, lane))
+            else {
+                continue;
+            };
+            for band in lane.children.iter_mut().filter(|child| child.is("gepband")) {
+                if band.attr("CurveType") == Some("0")
+                    && peer.children.iter().any(|c| {
+                        interchange_xml_exact_match(c, band)
+                            && !c.properties.values().any(|p| p.name == "CurveType")
+                    })
+                {
+                    band.attrs.remove("CurveType");
+                }
+            }
+        }
+    }
     generated.children = ordered;
 }
 
@@ -632,7 +1059,11 @@ pub(super) fn write_xml_node(node: &crate::cdxml::xml::XmlNode, out: &mut String
         return;
     }
     out.push('>');
-    if !node.text.is_empty() {
+    // Molecular XML stores authored text in child t/s elements. Formatting
+    // indentation around a collapsed fragment must not grow on each save.
+    let is_molecular_indent =
+        matches!(node.name.as_str(), "fragment" | "n") && node.text.trim().is_empty();
+    if !node.text.is_empty() && !is_molecular_indent {
         out.push_str(&xml_escape_text(&node.text));
     }
     if !node.children.is_empty() {

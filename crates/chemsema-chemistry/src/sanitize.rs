@@ -234,7 +234,7 @@ fn analyze_tetrahedral_centers(
     Ok(result)
 }
 
-fn analyze_double_bond_stereo(
+pub(crate) fn analyze_double_bond_stereo(
     molecule: &Molecule,
 ) -> Result<Vec<DoubleBondStereo>, ChemistryError> {
     for (bond_index, bond) in molecule.bonds.iter().enumerate() {
@@ -424,11 +424,26 @@ fn kekulize_aromatic(molecule: &Molecule) -> Result<BTreeSet<usize>, ChemistryEr
         }
     }
 
+    // Count the sigma bonds and any existing pi bonds before choosing a
+    // Kekule form. A carbonyl carbon or N-substituted pyrrole nitrogen
+    // already has its full valence without an additional ring double bond.
+    let mut occupied = vec![0u16; molecule.atoms.len()];
+    for bond in &molecule.bonds {
+        let order = match bond.kind {
+            BondKind::Single | BondKind::Aromatic => 1,
+            BondKind::Double => 2,
+            BondKind::Triple => 3,
+            BondKind::Quadruple => 4,
+            BondKind::Dative => 0,
+        };
+        occupied[bond.begin] += order;
+        occupied[bond.end] += order;
+    }
     let required = molecule
         .atoms
         .iter()
         .enumerate()
-        .filter_map(|(index, atom)| aromatic_atom_needs_double_bond(atom).then_some(index))
+        .filter_map(|(index, atom)| aromatic_atom_needs_double_bond(atom, occupied[index]).then_some(index))
         .collect::<BTreeSet<_>>();
     let mut matched = BTreeSet::new();
     let mut chosen = BTreeSet::new();
@@ -482,11 +497,14 @@ fn aromatic_path_exists_without_edge(
     false
 }
 
-fn aromatic_atom_needs_double_bond(atom: &Atom) -> bool {
+fn aromatic_atom_needs_double_bond(atom: &Atom, occupied: u16) -> bool {
     if !atom.aromatic {
         return false;
     }
     match atom.atomic_number {
+        6 if atom.charge == 0 => occupied < 4,
+        7 if atom.charge == 0 => occupied < 3 && atom.explicit_hydrogens == 0,
+        7 if atom.charge == 1 => occupied + u16::from(atom.explicit_hydrogens) < 4,
         5 | 6 => atom.charge >= 0,
         7 | 15 | 33 => atom.explicit_hydrogens == 0 && atom.charge >= 0,
         8 | 16 | 34 => false,
@@ -584,6 +602,21 @@ mod tests {
         let naphthalene = sanitize(&parse_smiles("c1ccc2ccccc2c1").unwrap()).unwrap();
         assert_eq!(naphthalene.aromatic_double_bonds.len(), 5);
         assert_eq!(naphthalene.implicit_hydrogens.iter().sum::<u8>(), 8);
+    }
+
+    #[test]
+    fn aromatic_substituents_respect_existing_valence() {
+        for (smiles, doubles) in [
+            ("Cn1cccc1", 2),
+            ("Cn1c(=O)c2c(ncn2C)n(C)c1=O", 2),
+            ("O=c1cccc[nH]1", 2),
+            ("[nH+]1ccccc1", 3),
+            ("C[n+]1ccccc1", 3),
+        ] {
+            let molecule = parse_smiles(smiles).unwrap();
+            let report = sanitize(&molecule).unwrap();
+            assert_eq!(report.aromatic_double_bonds.len(), doubles, "{smiles}");
+        }
     }
 
     #[test]

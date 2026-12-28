@@ -2972,3 +2972,131 @@ fn parse_cdxml_right_side_double_bonds_render_on_begin_to_end_right_side() {
         "outer line should render on B->E right side, got {max_rendered_projection}"
     );
 }
+
+#[test]
+fn imported_standalone_bracket_pairs_survive_native_reopen() {
+    for path in [
+        "manual/desktop/kuohao.cdxml",
+        "manual/desktop/kuohao-acs.cdxml",
+    ] {
+        let mut editor = Engine::new();
+        editor
+            .load_cdxml_document(&read_cdxml_fixture(path))
+            .unwrap();
+        let groups = editor
+            .state()
+            .document
+            .logical_objects
+            .bracketed_groups
+            .clone();
+        assert_eq!(groups.len(), 3);
+        assert!(groups
+            .iter()
+            .all(|g| g.attachments.len() == 2 && g.bracketed_entity_ids.is_empty()));
+        let tags = editor.state().document.logical_objects.object_tags.clone();
+        assert_eq!(tags.len(), 6);
+        assert_eq!(
+            tags.iter()
+                .map(|t| &t.id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            6
+        );
+        let original = editor.document_json().unwrap();
+        // Older CCJS writers retained the local IDs 1 and 2 on all three graphics.
+        let mut legacy: serde_json::Value = serde_json::from_str(&original).unwrap();
+        for tag in legacy["logicalObjects"]["objectTags"]
+            .as_array_mut()
+            .unwrap()
+        {
+            tag["id"] = if tag["name"] == "bracketusage" {
+                serde_json::json!("1")
+            } else {
+                serde_json::json!("2")
+            };
+        }
+        let restored = parse_document_json(&legacy.to_string()).unwrap();
+        assert_eq!(restored.logical_objects.object_tags, tags);
+        legacy["logicalObjects"]["objectTags"][1]["id"] = serde_json::json!("1");
+        assert!(parse_document_json(&legacy.to_string()).is_err());
+        for _ in 0..2 {
+            let serialized = editor.document_json().unwrap();
+            editor.load_document_json(&serialized).unwrap();
+            assert_eq!(editor.state().document.logical_objects.object_tags, tags);
+            assert_eq!(
+                editor.state().document.logical_objects.bracketed_groups,
+                groups
+            );
+        }
+        editor.set_document_style_preset("acs-document-1996");
+        assert_eq!(
+            editor.state().document.logical_objects.bracketed_groups,
+            groups
+        );
+        let mut duplicate: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let attachments = &mut duplicate["logicalObjects"]["bracketedGroups"][0]["attachments"];
+        attachments[1]["bracketObjectId"] = attachments[0]["bracketObjectId"].clone();
+        assert!(parse_document_json(&duplicate.to_string()).is_err());
+        for field in ["attachments", "bracketObjectIds"] {
+            let mut invalid: serde_json::Value = serde_json::from_str(&original).unwrap();
+            invalid["logicalObjects"]["bracketedGroups"][0][field] = serde_json::json!([]);
+            assert!(
+                parse_document_json(&invalid.to_string()).is_err(),
+                "{field}"
+            );
+        }
+        let mut invalid: serde_json::Value = serde_json::from_str(&original).unwrap();
+        invalid["logicalObjects"]["bracketedGroups"][0]["attachments"][0]["bracketObjectId"] =
+            serde_json::json!("missing");
+        assert!(parse_document_json(&invalid.to_string()).is_err());
+    }
+}
+
+#[test]
+fn cdxml_native_reopen_preserves_bond_contact_points() {
+    let mut editor = Engine::new();
+    editor
+        .load_cdxml_document(include_str!("../../../../figure1.cdxml"))
+        .unwrap();
+    let points = |editor: &Engine| {
+        let list = serde_json::to_value(editor.render_list()).unwrap();
+        let mut result = Vec::new();
+        for item in list.as_array().unwrap() {
+            if item["role"] != "document-bond" {
+                continue;
+            }
+            if let Some(vertices) = item["points"].as_array() {
+                for vertex in vertices {
+                    result.push((
+                        item["bondId"].as_str().unwrap().to_owned(),
+                        vertex["x"].as_f64().unwrap(),
+                        vertex["y"].as_f64().unwrap(),
+                    ));
+                }
+            }
+        }
+        result
+    };
+    let first = points(&editor);
+    assert!(first.len() > 100);
+    for _ in 0..2 {
+        let native = editor.document_json().unwrap();
+        editor.load_document_json(&native).unwrap();
+        let reopened = points(&editor);
+        assert_eq!(first.len(), reopened.len());
+        let mut largest = (0.0, "");
+        for ((bond, x, y), (other, u, v)) in first.iter().zip(&reopened) {
+            assert_eq!(bond, other);
+            let delta = (x - u).abs().max((y - v).abs());
+            if delta > largest.0 {
+                largest = (delta, bond.as_str());
+            }
+        }
+        assert!(
+            largest.0 < 1e-7,
+            "bond {} changed by {} pt",
+            largest.1,
+            largest.0
+        );
+    }
+}

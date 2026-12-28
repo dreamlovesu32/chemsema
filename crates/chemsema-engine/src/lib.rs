@@ -9,6 +9,8 @@ mod document;
 mod editing;
 mod embedded_preview;
 mod engine;
+#[cfg(any(test, all(feature = "wasm", target_arch = "wasm32")))]
+mod text_draft_history;
 mod gel_electrophoresis;
 mod geometry;
 mod geometry_constraints;

@@ -113,8 +113,35 @@ struct LabelAnchorMetricsJson {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+struct GlyphFaceSlot {
+    range: [usize; 2],
+    #[serde(skip)]
+    decoded: OnceLock<GlyphOutlineFaceJson>,
+}
+
+impl GlyphFaceSlot {
+    fn decode_json(&self) -> String {
+        let data = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_faces.bin"));
+        let [start, end] = self.range;
+        let mut decoder = flate2::read::GzDecoder::new(&data[start..end]);
+        let mut json = String::new();
+        decoder
+            .read_to_string(&mut json)
+            .expect("glyph face must decompress");
+        json
+    }
+
+    fn get(&self) -> &GlyphOutlineFaceJson {
+        self.decoded.get_or_init(|| {
+            serde_json::from_str(&self.decode_json()).expect("glyph face must be valid JSON")
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct GlyphOutlineFamilyJson {
-    faces: HashMap<String, GlyphOutlineFaceJson>,
+    faces: HashMap<String, GlyphFaceSlot>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -341,6 +368,32 @@ pub fn build_label_glyph_geometry_with_profile(
     retreat_origin: [f64; 2],
     profile: GlyphClipProfile,
 ) -> LabelGlyphGeometry {
+    build_label_glyph_geometry_for_layout(
+        runs,
+        line_runs,
+        position,
+        box_value,
+        default_font_size,
+        line_height,
+        line_advances,
+        retreat_origin,
+        profile,
+        true,
+    )
+}
+
+pub(crate) fn build_label_glyph_geometry_for_layout(
+    runs: &[LabelRun],
+    line_runs: &[Vec<LabelRun>],
+    position: [f64; 2],
+    box_value: Option<[f64; 4]>,
+    default_font_size: f64,
+    line_height: f64,
+    line_advances: &[f64],
+    retreat_origin: [f64; 2],
+    profile: GlyphClipProfile,
+    include_clips: bool,
+) -> LabelGlyphGeometry {
     // Build world-space clip polygons from the same styled runs used for
     // label rendering, so bonds can retreat from actual glyph shapes instead
     // of the much coarser text bounding box.
@@ -372,7 +425,9 @@ pub fn build_label_glyph_geometry_with_profile(
         };
         for placement in glyph_placements_for_runs(line, position[0], baseline_y, default_font_size)
         {
-            let Some(glyph_geometry) = glyph_geometry_with_profile(&placement, profile) else {
+            let Some(glyph_geometry) =
+                glyph_geometry_for_layout(&placement, profile, include_clips)
+            else {
                 continue;
             };
             let glyph_index = geometry.glyph_polygons.len();
@@ -388,7 +443,7 @@ pub fn build_label_glyph_geometry_with_profile(
             geometry.clip_polygons.extend(glyph_geometry.clip_polygons);
         }
     }
-    if !contact_glyphs.is_empty() {
+    if include_clips && !contact_glyphs.is_empty() {
         let contacts = localized_axis_contact_polygons(
             &contact_glyphs,
             retreat_origin,
@@ -918,6 +973,20 @@ fn shape_polygon_with_profile(
     glyph_geometry_with_profile(placement, profile).map(|geometry| geometry.glyph_polygon)
 }
 
+/// Reuse a bounded span for contour buffers. Counting across fragments
+/// also covers imports with many small, separately labelled molecules.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn prepare_label_heap(pending: &mut usize, labels: usize) {
+    *pending += labels;
+    if *pending >= 16 {
+        *pending %= 16;
+        let mut reusable = Vec::<u8>::new();
+        if reusable.try_reserve_exact(4 * 1024 * 1024).is_ok() {
+            std::hint::black_box(reusable);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BuiltGlyphGeometry {
     glyph_polygon: Vec<[f64; 2]>,
@@ -927,6 +996,14 @@ struct BuiltGlyphGeometry {
 fn glyph_geometry_with_profile(
     placement: &GlyphPlacement,
     profile: GlyphClipProfile,
+) -> Option<BuiltGlyphGeometry> {
+    glyph_geometry_for_layout(placement, profile, true)
+}
+
+fn glyph_geometry_for_layout(
+    placement: &GlyphPlacement,
+    profile: GlyphClipProfile,
+    include_clips: bool,
 ) -> Option<BuiltGlyphGeometry> {
     if !placement.visible {
         return None;
@@ -949,6 +1026,12 @@ fn glyph_geometry_with_profile(
         return None;
     }
 
+    if !include_clips {
+        return Some(BuiltGlyphGeometry {
+            glyph_polygon,
+            clip_polygons: Vec::new(),
+        });
+    }
     let margin = profile.natural_outset_pt.max(0.0);
     let mut clip_polygons = Vec::new();
     for contour in &contours {
@@ -998,14 +1081,9 @@ fn glyph_geometry_with_profile(
 
 fn shared_glyph_outlines() -> &'static SharedGlyphOutlinesJson {
     SHARED_GLYPH_OUTLINES.get_or_init(|| {
-        let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_outlines.json.gz"));
-        let mut decoder = flate2::read::GzDecoder::new(&compressed[..]);
-        let mut json = String::new();
-        decoder
-            .read_to_string(&mut json)
-            .expect("shared glyph outline manifest must decompress");
         let manifest: SharedGlyphOutlinesJson =
-            serde_json::from_str(&json).expect("shared glyph outline manifest must be valid JSON");
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/glyph_index.json")))
+                .expect("shared glyph index must be valid JSON");
         assert_eq!(manifest.version, 4, "unsupported glyph outline manifest");
         manifest
     })
@@ -1062,6 +1140,7 @@ fn lookup_glyph_face(
                 // their vertical GDI character metrics.
                 .or_else(|| family.faces.get("regular"))
         })
+        .map(GlyphFaceSlot::get)
 }
 
 /// ChemDraw positions a single-line molecule label so that the atom lies at
@@ -1143,7 +1222,7 @@ fn lookup_glyph_outline(
                     .get(glyph_face_key(font_weight, italic))
                     .or_else(|| family.faces.get("regular"))
             })
-            .and_then(|face| face.glyphs.get(key))
+            .and_then(|face| face.get().glyphs.get(key))
             .or_else(|| {
                 // This is the same explicit glyph-substitution chain used by the
                 // label renderer for characters absent from the selected family.
@@ -1157,7 +1236,7 @@ fn lookup_glyph_outline(
                             .families
                             .get(family)
                             .and_then(|family| family.faces.get("regular"))
-                            .and_then(|face| face.glyphs.get(key))
+                            .and_then(|face| face.get().glyphs.get(key))
                     })
             })
     };
@@ -1210,6 +1289,7 @@ fn lookup_glyph_kerning_em(
         .families
         .get(resolved_family)
         .and_then(|family| family.faces.get(glyph_face_key(font_weight, italic)))
+        .map(GlyphFaceSlot::get)
         // Kerning never crosses the explicit font-substitution boundary.
         .filter(|face| face.glyphs.contains_key(&left) && face.glyphs.contains_key(&right))
         .and_then(|face| face.kerning.get(&left))
@@ -1374,14 +1454,16 @@ fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
 }
 
 fn circle_polygon(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
-    (0..GLYPH_CIRCLE_STEPS)
-        .map(|index| {
+    static DIRECTIONS: OnceLock<[[f64; 2]; GLYPH_CIRCLE_STEPS]> = OnceLock::new();
+    let directions = DIRECTIONS.get_or_init(|| {
+        std::array::from_fn(|index| {
             let angle = std::f64::consts::TAU * index as f64 / GLYPH_CIRCLE_STEPS as f64;
-            [
-                center[0] + radius * angle.cos(),
-                center[1] + radius * angle.sin(),
-            ]
+            [angle.cos(), angle.sin()]
         })
+    });
+    directions
+        .iter()
+        .map(|[x, y]| [center[0] + radius * x, center[1] + radius * y])
         .collect()
 }
 
@@ -1392,23 +1474,42 @@ fn capsule_polygon(start: [f64; 2], end: [f64; 2], radius: f64) -> Option<Vec<[f
         return None;
     }
     let angle = dy.atan2(dx);
+    // Repeated glyphs reuse directions, never positions, radii or rounded
+    // angles. Bound the cache for long editing sessions with varied fonts.
+    type Directions = [[f64; 2]; GLYPH_CIRCLE_STEPS + 2];
+    thread_local! {
+        static DIRECTIONS: std::cell::RefCell<HashMap<u64, Directions>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
     let half_steps = GLYPH_CIRCLE_STEPS / 2;
-    let mut points = Vec::with_capacity(GLYPH_CIRCLE_STEPS + 2);
-    for index in 0..=half_steps {
-        let theta = angle
-            + std::f64::consts::FRAC_PI_2
-            + std::f64::consts::PI * index as f64 / half_steps as f64;
-        points.push([
-            start[0] + radius * theta.cos(),
-            start[1] + radius * theta.sin(),
-        ]);
-    }
-    for index in 0..=half_steps {
-        let theta = angle - std::f64::consts::FRAC_PI_2
-            + std::f64::consts::PI * index as f64 / half_steps as f64;
-        points.push([end[0] + radius * theta.cos(), end[1] + radius * theta.sin()]);
-    }
-    Some(points)
+    DIRECTIONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        let directions = cache.entry(angle.to_bits()).or_insert_with(|| {
+            std::array::from_fn(|index| {
+                let base = if index <= half_steps {
+                    angle + std::f64::consts::FRAC_PI_2
+                } else {
+                    angle - std::f64::consts::FRAC_PI_2
+                };
+                let step = index % (half_steps + 1);
+                let theta = base + std::f64::consts::PI * step as f64 / half_steps as f64;
+                [theta.cos(), theta.sin()]
+            })
+        });
+        Some(
+            directions
+                .iter()
+                .enumerate()
+                .map(|(index, [x, y])| {
+                    let point = if index <= half_steps { start } else { end };
+                    [point[0] + radius * x, point[1] + radius * y]
+                })
+                .collect(),
+        )
+    })
 }
 
 fn localized_axis_contact_polygons(
@@ -2297,6 +2398,21 @@ mod tests {
     }
 
     #[test]
+    fn deferred_clip_generation_preserves_ink_hulls_at_all_margins() {
+        for character in ['N', 'O', 'α', '′', '中'] {
+            let placement = test_placement(character, "Arial", 10.0, 400, false);
+            for margin in [0.0, 0.75, 2.0] {
+                let profile = GlyphClipProfile::from_margin_width(margin);
+                let full = glyph_geometry_with_profile(&placement, profile).unwrap();
+                let layout = glyph_geometry_for_layout(&placement, profile, false).unwrap();
+                assert_eq!(layout.glyph_polygon, full.glyph_polygon);
+                assert!(layout.clip_polygons.is_empty());
+                assert!(!full.clip_polygons.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn text_symbol_polygons_are_available_for_label_clipping() {
         let runs = vec![LabelRun {
             text: "‰α≤→℃中".to_string(),
@@ -2406,6 +2522,38 @@ mod tests {
         let symbol = lookup_nominal_text_advance_em("Symbol", 400, false, '¹').unwrap();
         let arial = lookup_nominal_text_advance_em("Arial", 400, false, '¹').unwrap();
         assert!((symbol - arial).abs() > 0.1);
+    }
+
+    #[test]
+    fn glyph_faces_load_independently_and_preserve_the_full_source() {
+        let local: SharedGlyphOutlinesJson =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/glyph_index.json")))
+                .unwrap();
+        let original: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/glyph_outlines.json")).unwrap();
+        assert_eq!(local.version, original["version"]);
+        assert_eq!(
+            serde_json::to_value(&local.aliases).unwrap(),
+            original["aliases"]
+        );
+        let slots = || local.families.values().flat_map(|f| f.faces.values());
+        assert!(slots().all(|f| f.decoded.get().is_none()));
+        let regular = &local.families["Arial"].faces["regular"];
+        assert!(std::ptr::eq(regular.get(), regular.get()));
+        assert_eq!(slots().filter(|f| f.decoded.get().is_some()).count(), 1);
+        assert_eq!(
+            local.families.len(),
+            original["families"].as_object().unwrap().len()
+        );
+        for (name, family) in &local.families {
+            let expected = &original["families"][name]["faces"];
+            assert_eq!(family.faces.len(), expected.as_object().unwrap().len());
+            for (key, slot) in &family.faces {
+                let data: serde_json::Value = serde_json::from_str(&slot.decode_json()).unwrap();
+                assert_eq!(data, expected[key], "{name} {key}");
+                assert!(!slot.get().glyphs.is_empty());
+            }
+        }
     }
 
     #[test]

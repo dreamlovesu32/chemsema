@@ -135,7 +135,7 @@ impl Engine {
             label_anchor: None,
         };
         let order = match variant {
-            BondVariant::Double | BondVariant::DashedDouble => 2,
+            BondVariant::Double | BondVariant::DashedDouble | BondVariant::CrossedDouble => 2,
             BondVariant::Triple => 3,
             _ => 1,
         };
@@ -177,6 +177,7 @@ impl Engine {
                 return None;
             }
         }
+        document.ensure_molecule_for_insert();
         let preview_object_id = self
             .editable_fragment_for_anchor(anchor)
             .map(|entry| entry.object.id.clone());
@@ -184,10 +185,10 @@ impl Engine {
             if document.find_scene_object(object_id).is_some() {
                 document.editable_fragment_mut_for_object(object_id)?
             } else {
-                document.editable_fragment_mut()?
+                document.insertion_fragment_mut()?
             }
         } else {
-            document.editable_fragment_mut()?
+            document.insertion_fragment_mut()?
         };
         let begin_id = match &anchor.node_id {
             Some(node_id) => node_id.clone(),
@@ -287,7 +288,15 @@ impl Engine {
         end: &BondAnchor,
         order: u8,
     ) -> Option<ChemSemaDocument> {
-        let source = self.editable_fragment_for_anchor(anchor)?;
+        let blank;
+        let source = match self.editable_fragment_for_anchor(anchor) {
+            Some(entry) => entry,
+            None if anchor.node_id.is_none() && end.node_id.is_none() => {
+                blank = ChemSemaDocument::blank();
+                blank.editable_fragment()?
+            }
+            None => return None,
+        };
         if let (Some(begin_id), Some(end_id)) = (&anchor.node_id, &end.node_id) {
             if begin_id == end_id || self.bond_exists_in_fragment(source.fragment, begin_id, end_id)
             {
@@ -307,7 +316,7 @@ impl Engine {
             crate::Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: crate::ResourceData::Fragment(crate::MoleculeFragment::blank()),
+                data: crate::ResourceData::fragment(crate::MoleculeFragment::blank()),
                 meta: serde_json::Value::Null,
             },
         );
@@ -430,13 +439,21 @@ impl Engine {
     }
 
     pub(super) fn cycle_bond_center_style_untracked(&mut self, bond_id: &str) -> bool {
-        let (current_order, was_double_before) = self
+        let Some((object_id, current_order, was_double_before)) = self
             .state
             .document
-            .editable_fragment()
-            .and_then(|entry| entry.fragment.bonds.iter().find(|bond| bond.id == bond_id))
-            .map(|bond| (bond.order, bond.order == 2 && bond.double.is_some()))
-            .unwrap_or((1, false));
+            .insertion_fragments()
+            .find_map(|entry| {
+                let bond = entry.fragment.bonds.iter().find(|bond| bond.id == bond_id)?;
+                Some((
+                    entry.object.id.clone(),
+                    bond.order,
+                    bond.order == 2 && bond.double.is_some(),
+                ))
+            })
+        else {
+            return false;
+        };
         let default_side = self
             .preferred_double_bond_side(bond_id)
             .unwrap_or(DoubleBondPlacement::Right);
@@ -448,7 +465,7 @@ impl Engine {
             };
         let should_freeze_after_change = was_double_before;
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&object_id) else {
             self.undo_stack.pop();
             return false;
         };
@@ -461,7 +478,20 @@ impl Engine {
             self.undo_stack.pop();
             return false;
         };
+        let was_unknown = bond.has_unknown_alkene_stereo();
+        let crossed = self.state.tool.bond_variant == BondVariant::CrossedDouble;
         let changed = match self.state.tool.bond_variant {
+            BondVariant::CrossedDouble if was_unknown => false,
+            BondVariant::CrossedDouble => {
+                let placement = bond.double.as_ref().map_or(default_placement, |d| d.placement);
+                super::bond_styles::replace_with_plain_double_bond_style(bond, placement);
+                bond.line_styles.main = crate::BondLinePattern::Wavy;
+                true
+            }
+            BondVariant::Double if was_unknown => {
+                let placement = bond.double.as_ref().map_or(default_placement, |d| d.placement);
+                super::bond_styles::replace_with_plain_double_bond_style(bond, placement)
+            }
             BondVariant::Single => apply_single_tool_center_style(bond, default_placement),
             BondVariant::Double => apply_double_tool_center_style(bond, default_placement),
             BondVariant::Triple => replace_with_plain_triple_bond_style(bond),
@@ -479,6 +509,26 @@ impl Engine {
         if !changed {
             self.undo_stack.pop();
             return false;
+        }
+        if let Some(import) = bond
+            .meta
+            .pointer_mut("/import/cdxml")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            // The editor has replaced the imported line or wedge style.
+            import.remove("display");
+            import.remove("display2");
+            import.insert("styleEdited".into(), serde_json::json!(true));
+        }
+        if crossed || was_unknown {
+            bond.properties.absolute_stereo = crate::BondAbsoluteStereo::Unspecified;
+            if let Some(mark) = bond.meta.pointer_mut("/import/sdf/stereo") {
+                *mark = serde_json::json!(0);
+            }
+            if let Some(mark) = bond.meta.pointer_mut("/chemistry/smiles/unspecifiedAlkene") {
+                *mark = serde_json::json!(false);
+            }
+            bond.meta["alkeneStyleEdited"] = serde_json::json!(true);
         }
         if let Some(double) = bond.double.as_mut() {
             double.frozen = should_freeze_after_change;

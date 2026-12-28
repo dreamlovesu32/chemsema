@@ -4,7 +4,7 @@ use super::text_edit::{
 };
 use super::{
     ArrowEditDragState, ArrowEditMode, CommandDelta, CommandTargetSet, EditorCommand, Engine,
-    PendingSelectTarget,
+    HistoryEntry, PendingSelectTarget,
 };
 use crate::{
     angle_between, arrow_endpoint_style_handle_points, arrow_object_focus_points,
@@ -207,6 +207,7 @@ struct FragmentSelectionItem {
 struct SelectionArrangeItem {
     original_bounds: AxisBounds,
     bounds: AxisBounds,
+    fragment_object_id: Option<String>,
     node_ids: Vec<String>,
     text_object_ids: Vec<String>,
     mirror_x: Option<f64>,
@@ -242,12 +243,13 @@ pub(super) struct SelectionMoveDrag {
     start: Point,
     node_originals: Vec<NodeMoveOriginal>,
     text_originals: Vec<TextMoveOriginal>,
+    attached_symbol_translations: Vec<(String, [f64; 2])>,
     mode: SelectionMoveMode,
     preserve_selection_after_drag: bool,
     clear_selection_after_drag: bool,
     transient_only: bool,
     preview_point: Option<Point>,
-    undo_pushed: bool,
+    before: Option<HistoryEntry>,
     changed: bool,
 }
 
@@ -257,7 +259,7 @@ pub(super) struct SelectionRotateDrag {
     start_angle: f64,
     node_originals: Vec<NodeMoveOriginal>,
     text_originals: Vec<TextMoveOriginal>,
-    undo_pushed: bool,
+    before: Option<HistoryEntry>,
     changed: bool,
 }
 
@@ -349,7 +351,7 @@ pub(super) struct SelectionResizeDrag {
     bounds: AxisBounds,
     node_originals: Vec<NodeMoveOriginal>,
     object_originals: Vec<ObjectResizeOriginal>,
-    undo_pushed: bool,
+    before: Option<HistoryEntry>,
     changed: bool,
 }
 
@@ -377,7 +379,7 @@ impl Engine {
 
     fn explicit_selected_object_hit_bounds(&self) -> Vec<AxisBounds> {
         let mut bounds = Vec::new();
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if !object.visible {
                 continue;
             }
@@ -523,7 +525,7 @@ impl Engine {
         for object in self
             .state
             .document
-            .scene_objects()
+            .visible_scene_objects()
             .into_iter()
             .filter(|object| object.object_type == "line" && object.visible)
         {
@@ -836,11 +838,14 @@ impl Engine {
             return false;
         }
         self.apply_selection_rotate_drag(point, alt_key);
-        let changed = self
+        let drag = self
             .selection_rotate_drag
-            .as_ref()
-            .is_some_and(|drag| drag.changed);
-        self.selection_rotate_drag = None;
+            .take()
+            .expect("selection transform exists");
+        let changed = drag.changed;
+        if let Some(entry) = drag.before {
+            self.end_selection_transform_preview(entry, changed);
+        }
         if changed {
             clear_select_hover_overlay(self);
         } else {
@@ -875,11 +880,14 @@ impl Engine {
             return false;
         }
         self.apply_selection_resize_drag(point);
-        let changed = self
+        let drag = self
             .selection_resize_drag
-            .as_ref()
-            .is_some_and(|drag| drag.changed);
-        self.selection_resize_drag = None;
+            .take()
+            .expect("selection transform exists");
+        let changed = drag.changed;
+        if let Some(entry) = drag.before {
+            self.end_selection_transform_preview(entry, changed);
+        }
         if changed {
             clear_select_hover_overlay(self);
         } else {
@@ -909,27 +917,97 @@ impl Engine {
         })
     }
 
+    // Only a completed translation of a whole object changes cell ownership.
+    // Never split a molecule on a node drag, or reassign a moving table's children.
+    fn update_moved_cell_contents(&mut self, drag: &SelectionMoveDrag, entry: &mut HistoryEntry) {
+        if !self.state.document.objects.iter().any(|o| o.payload.table.is_some() || !o.children.is_empty()) {
+            return;
+        }
+        let mut targets = BTreeMap::new();
+        let mut carried = BTreeSet::new();
+        for original in &drag.text_originals {
+            if let Some(table) = &original.object.payload.table {
+                carried.extend(table.cells.iter().flat_map(|c| c.content_object_ids.iter().cloned()));
+                continue;
+            }
+            if !matches!(original.object.object_type.as_str(), "text" | "shape" | "line" | "molecule") {
+                continue;
+            }
+            if let Some(obj) = self.state.document.find_scene_object(&original.object_id) {
+                if let Some(bounds) = scene_object_selection_bounds(&self.state.document, obj) {
+                    targets.insert(obj.id.clone(), Point::new(
+                        (bounds.min_x + bounds.max_x) * 0.5,
+                        (bounds.min_y + bounds.max_y) * 0.5,
+                    ));
+                }
+            }
+        }
+        if !drag.node_originals.is_empty() {
+            let mut counts = BTreeMap::new();
+            for node in &drag.node_originals {
+                *counts.entry(node.object_id.as_str()).or_insert(0usize) += 1;
+            }
+            for fragment in self.state.document.editable_fragments() {
+                let nodes = &fragment.fragment.nodes;
+                if nodes.is_empty() || counts.get(fragment.object.id.as_str()) != Some(&nodes.len()) {
+                    continue;
+                }
+                let mut center = Point::new(0., 0.);
+                for node in nodes {
+                    let point = fragment.world_point_for_node(node);
+                    center.x += point.x / nodes.len() as f64;
+                    center.y += point.y / nodes.len() as f64;
+                }
+                targets.insert(fragment.object.id.clone(), center);
+            }
+        }
+        targets.retain(|id, _| !carried.contains(id));
+        if targets.is_empty() { return; }
+        let destinations: BTreeMap<_, _> = targets.into_iter()
+            .map(|(id, point)| (id, self.editable_cell_hit(point))).collect();
+        let mut changes = Vec::new();
+        for object in self.state.document.scene_objects() {
+            let Some(table) = &object.payload.table else { continue };
+            if self.state.document.scene_object_is_effectively_locked(&object.id) { continue; }
+            for (index, cell) in table.cells.iter().enumerate() {
+                for (id, dest) in &destinations {
+                    let belongs = dest.as_ref().is_some_and(|hit|
+                        hit.object_id == object.id && hit.row == cell.row && hit.column == cell.column);
+                    if belongs != cell.content_object_ids.contains(id) {
+                        changes.push((object.id.clone(), index, id.clone(), belongs));
+                    }
+                }
+            }
+        }
+        for (table_id, index, id, belongs) in changes {
+            let Some(object) = self.state.document.find_scene_object_mut(&table_id) else { continue };
+            if let super::HistorySnapshot::SceneObjects { before_objects, .. } = &mut entry.snapshot {
+                if !before_objects.iter().any(|o| o.id == table_id) {
+                    before_objects.push(object.clone());
+                }
+            }
+            let Some(table) = &mut object.payload.table else { continue };
+            let ids = &mut table.cells[index].content_object_ids;
+            if belongs { ids.push(id); } else { ids.retain(|i| i != &id); }
+        }
+    }
+
     fn finish_selection_move_untracked(&mut self, point: Point, alt_key: bool) -> bool {
         if self.selection_drag.is_none() {
             return false;
         }
         self.apply_selection_move_drag(point, alt_key);
-        let changed = self
-            .selection_drag
-            .as_ref()
-            .is_some_and(|drag| drag.changed);
-        let clear_selection_after_drag = self
-            .selection_drag
-            .as_ref()
-            .is_some_and(|drag| drag.clear_selection_after_drag);
-        let transient_only = self
-            .selection_drag
-            .as_ref()
-            .is_some_and(|drag| drag.transient_only);
-        // A native annotation drag is a render-only preview. Releasing it
-        // drops the preview; the persistent document never held the offset.
-        let committed_change = changed && !transient_only;
-        self.selection_drag = None;
+        let mut drag = self.selection_drag.take().expect("selection move exists");
+        let changed = drag.changed;
+        let clear_selection_after_drag = drag.clear_selection_after_drag;
+        // A native annotation move is only a render preview.
+        let committed_change = changed && !drag.transient_only;
+        if let Some(mut entry) = drag.before.take() {
+            if committed_change && matches!(drag.mode, SelectionMoveMode::Translate) {
+                self.update_moved_cell_contents(&drag, &mut entry);
+            }
+            self.end_selection_transform_preview(entry, committed_change);
+        }
         if changed {
             if clear_selection_after_drag {
                 self.state.selection = SelectionState::default();
@@ -942,12 +1020,53 @@ impl Engine {
     }
 
     pub fn apply_selection_arrange_command(&mut self, command: &str) -> bool {
+        // Match the reference editor's one-pixel step at 96 DPI and 100% zoom.
+        const NUDGE_STEP_PT: f64 = 0.75;
+        let delta = match command {
+            "nudge-left" => Some(Point::new(-NUDGE_STEP_PT, 0.0)),
+            "nudge-right" => Some(Point::new(NUDGE_STEP_PT, 0.0)),
+            "nudge-up" => Some(Point::new(0.0, -NUDGE_STEP_PT)),
+            "nudge-down" => Some(Point::new(0.0, NUDGE_STEP_PT)),
+            _ => None,
+        };
+        if let Some(delta) = delta {
+            return self.with_command(EditorCommand::MoveSelection, |engine| {
+                engine.nudge_selection_untracked(delta)
+            });
+        }
         self.with_command(
             EditorCommand::ApplySelectionArrange {
                 command: command.to_string(),
             },
             |engine| engine.apply_selection_arrange_command_untracked(command),
         )
+    }
+
+    fn nudge_selection_untracked(&mut self, delta: Point) -> bool {
+        if self.drag.is_some()
+            || self.selection_drag.is_some()
+            || self.selection_rotate_drag.is_some()
+            || self.selection_resize_drag.is_some()
+            || self.has_active_creation_drag()
+            || self.arrow_edit_drag.is_some()
+            || self.shape_edit_drag.is_some()
+            || self.bracket_edit_drag.is_some()
+            || self.tlc_spot_drag.is_some()
+        {
+            return false;
+        }
+        let Some(mut drag) = self.build_selection_move_drag(Point::new(0.0, 0.0), true, false)
+        else {
+            return false;
+        };
+        if drag.transient_only {
+            return false;
+        }
+        drag.mode = SelectionMoveMode::Translate;
+        self.push_undo_snapshot();
+        apply_selection_drag_to_document(self, &drag, delta, true);
+        self.clear_interaction();
+        true
     }
 
     fn apply_selection_arrange_command_untracked(&mut self, command: &str) -> bool {
@@ -1074,6 +1193,7 @@ impl Engine {
         if self.state.selection.is_empty() {
             return false;
         }
+        let protected = self.state.document.protected_selection_ids(&self.state.selection);
         self.push_undo_snapshot();
         let selected_text: BTreeSet<String> =
             self.state.selection.text_objects.iter().cloned().collect();
@@ -1104,6 +1224,12 @@ impl Engine {
             .map(|object| (object.id.clone(), object.object_type.clone()))
             .collect::<Vec<_>>();
         for (object_id, object_type) in selected_object_ids {
+            if !selected_text.contains(&object_id) && !selected_graphics.contains(&object_id) {
+                continue;
+            }
+            if protected.contains(&object_id) {
+                continue;
+            }
             if selected_text.contains(&object_id) && object_type == "text" {
                 changed |= self.apply_color_to_object_by_id(&object_id, color, ColorTarget::Text);
             } else if selected_graphics.contains(&object_id) {
@@ -1111,7 +1237,7 @@ impl Engine {
                     self.apply_color_to_object_by_id(&object_id, color, ColorTarget::Graphic);
             }
         }
-        changed |= self.apply_color_to_selected_fragment(color);
+        changed |= self.apply_color_to_selected_fragment(color, &protected);
         if !changed {
             self.undo_stack.pop();
             return false;
@@ -1123,7 +1249,7 @@ impl Engine {
         true
     }
 
-    fn apply_color_to_selected_fragment(&mut self, color: &str) -> bool {
+    fn apply_color_to_selected_fragment(&mut self, color: &str, protected: &BTreeSet<String>) -> bool {
         let selected_labels: BTreeSet<String> =
             self.state.selection.label_nodes.iter().cloned().collect();
         let selected_nodes: BTreeSet<String> = self.state.selection.nodes.iter().cloned().collect();
@@ -1137,6 +1263,9 @@ impl Engine {
             .map(|entry| entry.object.id.clone())
             .collect::<Vec<_>>();
         for object_id in object_ids {
+            if protected.contains(&object_id) {
+                continue;
+            }
             let mut color_molecule_object = false;
             if let Some(entry) = self
                 .state
@@ -1663,6 +1792,114 @@ impl Engine {
         self.clear_interaction();
     }
 
+    // Keep groups atomic. Selecting an individual child can break group transforms.
+    pub(super) fn selectable_type(&self, object: &crate::SceneObject) -> Option<&'static str> {
+        if !object.visible || object.locked {
+            return None;
+        }
+        if object.kind() == crate::SceneObjectKind::Molecule {
+            let resource = self.state.document.resources.get(object.payload.resource_ref.as_ref()?)?;
+            let fragment = resource.data.as_fragment()?;
+            if fragment.nodes.is_empty() && fragment.bonds.is_empty() {
+                return None;
+            }
+        }
+        Some(object.kind().as_str())
+    }
+
+    pub(super) fn select_by_type(&mut self, kind: &str) -> bool {
+        let mut selection = SelectionState::default();
+        for object in &self.state.document.objects {
+            if self.selectable_type(object) != Some(kind) {
+                continue;
+            }
+            match object.kind() {
+                crate::SceneObjectKind::Text => selection.text_objects.push(object.id.clone()),
+                crate::SceneObjectKind::Molecule => {
+                    let Some(fragment) = object.payload.resource_ref.as_ref()
+                        .and_then(|key| self.state.document.resources.get(key))
+                        .and_then(|resource| resource.data.as_fragment()) else { continue };
+                    selection.molecule_objects.push(object.id.clone());
+                    for node in &fragment.nodes {
+                        selection.nodes.push(node.id.clone());
+                        if node.label.is_some() {
+                            selection.label_nodes.push(node.id.clone());
+                        }
+                    }
+                    selection.bonds.extend(fragment.bonds.iter().map(|bond| bond.id.clone()));
+                }
+                _ => selection.arrow_objects.push(object.id.clone()),
+            }
+        }
+        if selection.is_empty() {
+            return false;
+        }
+        let changed = self.state.selection != selection;
+        self.state.selection = selection;
+        self.clear_interaction();
+        changed
+    }
+
+    pub(super) fn invert_selection(&mut self) -> bool {
+        let current = &self.state.selection;
+        let selected = |ids: &[String]| ids.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        let objects = selected(&current.arrow_objects);
+        let texts = selected(&current.text_objects);
+        let molecules = selected(&current.molecule_objects);
+        let mut nodes = selected(&current.nodes);
+        nodes.extend(current.label_nodes.iter().cloned());
+        let bonds = selected(&current.bonds);
+        let mut next = SelectionState::default();
+        for object in &self.state.document.objects {
+            if self.selectable_type(object).is_none() {
+                continue;
+            }
+            match object.kind() {
+                crate::SceneObjectKind::Text => {
+                    if !texts.contains(&object.id) {
+                        next.text_objects.push(object.id.clone());
+                    }
+                }
+                crate::SceneObjectKind::Molecule => {
+                    if molecules.contains(&object.id) {
+                        continue;
+                    }
+                    let Some(fragment) = object.payload.resource_ref.as_ref()
+                        .and_then(|key| self.state.document.resources.get(key))
+                        .and_then(|resource| resource.data.as_fragment()) else { continue };
+                    // A partial complement must never promote the entire molecule.
+                    let mut complete = true;
+                    for node in &fragment.nodes {
+                        if nodes.contains(&node.id) {
+                            complete = false;
+                            continue;
+                        }
+                        next.nodes.push(node.id.clone());
+                        if node.label.is_some() {
+                            next.label_nodes.push(node.id.clone());
+                        }
+                    }
+                    for bond in &fragment.bonds {
+                        if bonds.contains(&bond.id) {
+                            complete = false;
+                        } else {
+                            next.bonds.push(bond.id.clone());
+                        }
+                    }
+                    if complete {
+                        next.molecule_objects.push(object.id.clone());
+                    }
+                }
+                _ if !objects.contains(&object.id) => next.arrow_objects.push(object.id.clone()),
+                _ => {}
+            }
+        }
+        let changed = current != &next;
+        self.state.selection = next;
+        self.clear_interaction();
+        changed
+    }
+
     pub fn select_all(&mut self) -> bool {
         let mut selection = SelectionState::default();
         for object in &self.state.document.objects {
@@ -1747,7 +1984,14 @@ impl Engine {
     }
 
     pub fn context_hit_test_json(&self, point: Point) -> String {
-        let Some(hit) = self.select_hit_at_point(point) else {
+        let hit = self.select_hit_at_point(point).or_else(|| {
+            crate::editing::hit_test_rendered_line(&self.state.document, point).map(|object| {
+                SelectHit::ArrowObject {
+                    object_id: object.id.clone(),
+                }
+            })
+        });
+        let Some(hit) = hit else {
             return json!({ "kind": "canvas" }).to_string();
         };
         if let Some(group_id) = self.selected_ancestor_group_id_for_hit(&hit) {
@@ -1780,7 +2024,7 @@ impl Engine {
                 let object = self
                     .state
                     .document
-                    .scene_objects()
+                    .visible_scene_objects()
                     .into_iter()
                     .find(|object| object.id == object_id);
                 let table_cell = object
@@ -1937,7 +2181,7 @@ impl Engine {
     }
 
     fn image_hover_at_point(&self, point: Point) -> Option<(String, AxisBounds)> {
-        let mut objects = self.state.document.scene_objects();
+        let mut objects = self.state.document.visible_scene_objects();
         objects.sort_by(|a, b| b.z_index.cmp(&a.z_index).then_with(|| b.id.cmp(&a.id)));
         objects.into_iter().find_map(|object| {
             if object.object_type != "image" || !object.visible || object.locked {
@@ -1976,8 +2220,34 @@ impl Engine {
         None
     }
 
+    // Keep a table background draggable without obscuring the objects
+    // belonging to its cells. Unrelated objects behind the table stay hidden.
+    fn table_content_hit(&self, table: &crate::TableData, point: Point) -> Option<SelectHit> {
+        let owns = |id: &str| table.cells.iter()
+            .any(|cell| cell.content_object_ids.iter().any(|v| v == id));
+        if let Some(arrow) = hit_test_arrow_center(&self.state.document, point, ARROW_HIT_RADIUS) {
+            if owns(&arrow.object_id) {
+                return Some(SelectHit::ArrowObject { object_id: arrow.object_id });
+            }
+        }
+        let hit = self.chemistry_select_hit_at_point(point)?;
+        let belongs = match &hit {
+            SelectHit::TextObject { object_id } | SelectHit::ArrowObject { object_id } => owns(object_id),
+            _ => self.state.document.editable_fragments().into_iter().any(|entry| {
+                owns(&entry.object.id) && match &hit {
+                    SelectHit::Label { node_id } | SelectHit::Node { node_id } =>
+                        entry.fragment.nodes.iter().any(|n| &n.id == node_id),
+                    SelectHit::Bond { bond_id } =>
+                        entry.fragment.bonds.iter().any(|b| &b.id == bond_id),
+                    _ => false,
+                }
+            }),
+        };
+        belongs.then_some(hit)
+    }
+
     fn graphic_select_hit_at_point(&self, point: Point) -> Option<SelectHit> {
-        let mut objects = self.state.document.scene_objects();
+        let mut objects = self.state.document.visible_scene_objects();
         objects.sort_by(|a, b| b.z_index.cmp(&a.z_index).then_with(|| b.id.cmp(&a.id)));
         for object in objects {
             if !matches!(
@@ -1987,6 +2257,7 @@ impl Engine {
                     | "symbol"
                     | "shape"
                     | "table"
+                    | "stoichiometry-grid"
                     | "image"
                     | "spectrum"
                     | "geometry"
@@ -2024,6 +2295,11 @@ impl Engine {
                     continue;
                 };
                 if point_in_bounds(point, bounds.expanded(crate::px_to_pt(3.0))) {
+                    if let Some(table) = object.payload.table.as_ref() {
+                        if let Some(hit) = self.table_content_hit(table, point) {
+                            return Some(hit);
+                        }
+                    }
                     return Some(SelectHit::ArrowObject {
                         object_id: object.id.clone(),
                     });
@@ -2052,7 +2328,7 @@ impl Engine {
             region: true,
             ..SelectionState::default()
         };
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if object.object_type != "text" || !object.visible {
                 continue;
             }
@@ -2063,7 +2339,7 @@ impl Engine {
                 selection.text_objects.push(object.id.clone());
             }
         }
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if object.object_type != "line" || !object.visible {
                 continue;
             }
@@ -2077,10 +2353,17 @@ impl Engine {
                 selection.arrow_objects.push(object.id.clone());
             }
         }
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if !matches!(
                 object.object_type.as_str(),
-                "curve" | "bracket" | "symbol" | "shape" | "table" | "image" | "spectrum"
+                "curve"
+                    | "bracket"
+                    | "symbol"
+                    | "shape"
+                    | "table"
+                    | "stoichiometry-grid"
+                    | "image"
+                    | "spectrum"
             ) || !object.visible
             {
                 continue;
@@ -2162,7 +2445,7 @@ impl Engine {
     fn selection_hit_bounds(&self) -> Vec<AxisBounds> {
         let overlay = group_selection_overlay(self);
         let mut bounds = Vec::new();
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if overlay.hides_object(&object.id) {
                 continue;
             }
@@ -2179,7 +2462,7 @@ impl Engine {
                 bounds.push(AxisBounds::from_array(text_bounds));
             }
         }
-        for object in self.state.document.scene_objects() {
+        for object in self.state.document.visible_scene_objects() {
             if overlay.hides_object(&object.id) {
                 continue;
             }
@@ -2243,6 +2526,7 @@ impl Engine {
             items.push(SelectionArrangeItem {
                 original_bounds: AxisBounds::from_array(bounds),
                 bounds: AxisBounds::from_array(bounds),
+                fragment_object_id: None,
                 node_ids: Vec::new(),
                 text_object_ids: vec![object.id.clone()],
                 mirror_x: None,
@@ -2278,6 +2562,7 @@ impl Engine {
                 items.push(SelectionArrangeItem {
                     original_bounds: bounds,
                     bounds,
+                    fragment_object_id: Some(entry.object.id.clone()),
                     node_ids,
                     text_object_ids: Vec::new(),
                     mirror_x: None,
@@ -2298,7 +2583,7 @@ impl Engine {
             return None;
         }
         let mut node_ids = selected_movable_node_ids(self);
-        let text_ids = selected_text_object_ids(self);
+        let text_ids = self.selected_transform_object_ids();
         if node_ids.is_empty() && text_ids.is_empty() {
             return None;
         }
@@ -2331,12 +2616,31 @@ impl Engine {
         }
 
         let mut text_originals = Vec::new();
+        let mut attached_symbol_translations = Vec::new();
         for object in self.state.document.scene_objects() {
             if text_ids.contains(&object.id) {
                 text_originals.push(TextMoveOriginal {
                     object_id: object.id.clone(),
                     object: object.clone(),
                 });
+            }
+            if object.object_type == "symbol"
+                && object
+                    .payload
+                    .extra
+                    .get("attachedAtomId")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|atom| {
+                        node_ids
+                            .binary_search_by(|id| id.as_str().cmp(atom))
+                            .is_ok()
+                    })
+                && !self
+                    .state
+                    .document
+                    .scene_object_is_effectively_locked(&object.id)
+            {
+                attached_symbol_translations.push((object.id.clone(), object.transform.translate));
             }
         }
 
@@ -2356,12 +2660,13 @@ impl Engine {
             start,
             node_originals,
             text_originals,
+            attached_symbol_translations,
             mode,
             preserve_selection_after_drag,
             clear_selection_after_drag,
             transient_only,
             preview_point: None,
-            undo_pushed: false,
+            before: None,
             changed: false,
         })
     }
@@ -2377,15 +2682,43 @@ impl Engine {
             self.selection_drag = Some(drag);
             return;
         }
-        if changed && !drag.undo_pushed && !drag.transient_only {
-            self.push_undo_snapshot();
-            drag.undo_pushed = true;
+        if changed && drag.before.is_none() {
+            drag.before = Some(self.capture_undo_snapshot());
         }
         if changed {
             apply_selection_drag_to_document(self, &drag, point, alt_key);
-            drag.changed = true;
+        } else if let Some(entry) = drag.before.take() {
+            self.end_selection_transform_preview(entry, false);
         }
+        drag.changed = changed;
         self.selection_drag = Some(drag);
+    }
+
+    pub(super) fn cancel_selection_transform_preview(&mut self) {
+        let moving = self.selection_drag.take().and_then(|drag| drag.before);
+        let rotating = self
+            .selection_rotate_drag
+            .take()
+            .and_then(|drag| drag.before);
+        let resizing = self
+            .selection_resize_drag
+            .take()
+            .and_then(|drag| drag.before);
+        if let Some(entry) = moving.or(rotating).or(resizing) {
+            self.end_selection_transform_preview(entry, false);
+        }
+    }
+
+    fn end_selection_transform_preview(&mut self, entry: HistoryEntry, changed: bool) {
+        if changed {
+            self.record_undo_snapshot(entry);
+            return;
+        }
+        let selection = self.state.selection.clone();
+        let next_id = self.next_id;
+        self.restore_history_before_snapshot(&entry);
+        self.state.selection = selection;
+        self.next_id = next_id;
     }
 
     pub(super) fn selection_move_preview_document(&self) -> Option<crate::ChemSemaDocument> {
@@ -2426,7 +2759,7 @@ impl Engine {
             return None;
         }
         let mut node_ids = selected_movable_node_ids(self);
-        let text_ids = selected_text_object_ids(self);
+        let text_ids = self.selected_transform_object_ids();
         if node_ids.is_empty() && text_ids.is_empty() {
             return None;
         }
@@ -2459,7 +2792,7 @@ impl Engine {
             start_angle: angle_between(center, start),
             node_originals,
             text_originals,
-            undo_pushed: false,
+            before: None,
             changed: false,
         })
     }
@@ -2470,14 +2803,15 @@ impl Engine {
         };
         let angle = selection_rotate_delta_degrees(&drag, point, alt_key);
         let changed = angle.abs() > crate::EPSILON;
-        if changed && !drag.undo_pushed {
-            self.push_undo_snapshot();
-            drag.undo_pushed = true;
+        if changed && drag.before.is_none() {
+            drag.before = Some(self.capture_undo_snapshot());
         }
         if changed {
             apply_selection_rotation_to_document(self, &drag, angle);
-            drag.changed = true;
+        } else if let Some(entry) = drag.before.take() {
+            self.end_selection_transform_preview(entry, false);
         }
+        drag.changed = changed;
         self.selection_rotate_drag = Some(drag);
     }
 
@@ -2498,7 +2832,7 @@ impl Engine {
         }
 
         let mut node_ids = selected_movable_node_ids(self);
-        let selected_objects = self.selected_resize_object_ids();
+        let selected_objects = self.selected_transform_object_ids();
         if node_ids.is_empty() && selected_objects.is_empty() {
             return None;
         }
@@ -2525,7 +2859,7 @@ impl Engine {
             bounds,
             node_originals,
             object_originals,
-            undo_pushed: false,
+            before: None,
             changed: false,
         })
     }
@@ -2537,25 +2871,24 @@ impl Engine {
         let (scale_x, scale_y) = selection_resize_scale(&drag, point);
         let changed =
             (scale_x - 1.0).abs() > crate::EPSILON || (scale_y - 1.0).abs() > crate::EPSILON;
-        if changed && !drag.undo_pushed {
-            self.push_undo_snapshot();
-            drag.undo_pushed = true;
-        }
-        if changed || drag.changed {
-            apply_selection_resize_to_document(self, &drag, scale_x, scale_y);
+        if changed && drag.before.is_none() {
+            drag.before = Some(self.capture_undo_snapshot());
         }
         if changed {
-            drag.changed = true;
+            apply_selection_resize_to_document(self, &drag, scale_x, scale_y);
+        } else if let Some(entry) = drag.before.take() {
+            self.end_selection_transform_preview(entry, false);
         }
+        drag.changed = changed;
         self.selection_resize_drag = Some(drag);
     }
 
-    fn selected_resize_object_ids(&self) -> BTreeSet<String> {
+    pub(super) fn selected_transform_object_ids(&self) -> BTreeSet<String> {
         selected_text_object_ids(self)
     }
 
     pub(super) fn selection_render_list(&self) -> Vec<RenderPrimitive> {
-        if self.selection_rotate_drag.is_some() {
+        if self.state.selection.is_empty() || self.selection_rotate_drag.is_some() {
             return Vec::new();
         }
         if self
@@ -2942,4 +3275,39 @@ fn node_move_originals_for_ids(
         }
     }
     originals
+}
+
+
+#[cfg(test)]
+mod invert_selection_tests {
+    use super::*;
+
+    #[test]
+    fn partial_bond_complement_does_not_select_the_whole_molecule() {
+        let mut engine = Engine::new();
+        engine.execute_command(EditorCommand::PasteSmiles {
+            smiles: "CCO".into(),
+            x: 100.0,
+            y: 100.0,
+        }).unwrap();
+        engine.select_all();
+        let bonds = engine.state.selection.bonds.clone();
+        assert_eq!(bonds.len(), 2);
+        engine.state.selection = SelectionState {
+            bonds: vec![bonds[0].clone()],
+            ..SelectionState::default()
+        };
+        let initial = engine.state.selection.clone();
+        assert!(engine.invert_selection());
+        assert_eq!(engine.state.selection.bonds, vec![bonds[1].clone()]);
+        assert!(engine.state.selection.molecule_objects.is_empty());
+        assert!(engine.invert_selection());
+        assert_eq!(engine.state.selection, initial);
+        engine.select_all();
+        let object_id = engine.state.selection.molecule_objects[0].clone();
+        engine.clear_selection();
+        engine.state.document.objects.iter_mut().find(|o| o.id == object_id).unwrap().locked = true;
+        assert!(!engine.invert_selection());
+        assert!(engine.state.selection.is_empty());
+    }
 }

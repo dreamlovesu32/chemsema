@@ -239,7 +239,7 @@ pub(super) fn cdxml_group_object(
         id: format!("obj_group_{group_number:03}"),
         object_type: "group".to_string(),
         name: format!("group {group_number}"),
-        visible: true,
+        visible: cdxml_object_visible(node),
         locked: false,
         z_index,
         transform: Transform::identity(),

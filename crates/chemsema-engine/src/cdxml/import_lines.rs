@@ -115,7 +115,7 @@ pub(in crate::cdxml) fn append_curve_objects(
             id: format!("obj_curve_{index:03}"),
             object_type: "curve".to_string(),
             name: format!("curve {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(18),
             transform: Transform::identity(),
@@ -283,6 +283,16 @@ pub(in crate::cdxml) fn append_line_objects(
                 parse_f64(node.attr("AngularSize")).filter(|value| value.abs() > crate::EPSILON)
             {
                 arrow_head.insert("curve".to_string(), json!(curve));
+                // CDXML uses Solid for both swept variants. Recover the same
+                // editable kind that the curve command chooses from the sign.
+                if cdxml_kind == "solid" {
+                    let kind = if curve < 0.0 {
+                        "curved"
+                    } else {
+                        "curved-mirror"
+                    };
+                    arrow_head.insert("kind".to_string(), json!(kind));
+                }
             }
             if let Some(no_go) = node
                 .attr("NoGo")
@@ -382,7 +392,7 @@ pub(in crate::cdxml) fn append_line_objects(
             id: format!("obj_line_{index:03}"),
             object_type: "line".to_string(),
             name: format!("line {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(if is_arrow { 20 } else { 18 }),
             transform: Transform::identity(),

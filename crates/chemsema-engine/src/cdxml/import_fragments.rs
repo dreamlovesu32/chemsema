@@ -99,6 +99,7 @@ pub(super) fn normalize_fragment(
         Some(crate::GlyphClipProfile::from_margin_width(
             defaults.margin_width,
         )),
+        true,
     );
     if let Some(area) = fragment
         .colored_areas
@@ -148,6 +149,7 @@ fn materialize_automatic_carbon_labels(
                     explicit_hydrogens.unwrap_or(inferred_hydrogens),
                     include_charge,
                     include_radical,
+                    !explicit_valence_mismatch,
                 )
             })
         })
@@ -164,7 +166,7 @@ fn materialize_automatic_carbon_labels(
             .or(defaults.line_height)
             .unwrap_or(CdxmlLineHeight::Variable),
     );
-    for (node_id, hydrogens, include_charge, include_radical) in plans {
+    for (node_id, hydrogens, include_charge, include_radical, tracks_valence) in plans {
         let Some(node) = fragment.nodes.iter_mut().find(|node| node.id == node_id) else {
             continue;
         };
@@ -221,6 +223,7 @@ fn materialize_automatic_carbon_labels(
             "carbonValenceLabel": {
                 "source": "cdxml-generated",
                 "userEdited": false,
+                "tracksValence": tracks_valence,
             }
         });
         node.num_hydrogens = hydrogens;

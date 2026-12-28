@@ -646,27 +646,48 @@ impl Engine {
         let stroke_width = self.options.bond_stroke_world_pt().value();
         let bold_width = self.options.bold_bond_width_world_pt().value();
         let wedge_width = self.options.wedge_width_world_pt().value();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
-            return false;
-        };
-        let object_translate = entry.object.transform.translate;
+        let object_ids = self
+            .state
+            .document
+            .unlocked_editable_fragments()
+            .filter(|entry| {
+                entry
+                    .fragment
+                    .bonds
+                    .iter()
+                    .any(|bond| selected.contains(&bond.id))
+            })
+            .map(|entry| entry.object.id.clone())
+            .collect::<Vec<_>>();
         let mut changed = false;
-        for bond in &mut entry.fragment.bonds {
-            if selected.contains(&bond.id) {
-                changed |= apply_bond_style_key(bond, &style, bold_width, wedge_width);
+        for object_id in object_ids {
+            let Some(mut entry) = self
+                .state
+                .document
+                .editable_fragment_mut_for_object(&object_id)
+            else {
+                continue;
+            };
+            let mut fragment_changed = false;
+            for bond in &mut entry.fragment.bonds {
+                if selected.contains(&bond.id) {
+                    fragment_changed |= apply_bond_style_key(bond, &style, bold_width, wedge_width);
+                }
+            }
+            if fragment_changed {
+                refresh_attached_node_label_geometry_for_all_nodes(
+                    entry.fragment,
+                    entry.object.transform.translate,
+                    stroke_width,
+                );
+                entry.update_bounds();
+                changed = true;
             }
         }
         if !changed {
             self.undo_stack.pop();
             return false;
         }
-        refresh_attached_node_label_geometry_for_all_nodes(
-            entry.fragment,
-            object_translate,
-            stroke_width,
-        );
-        entry.update_bounds();
         self.state.overlay.hover_bond_center = None;
         self.pointer_bond_target = None;
         true
@@ -727,29 +748,48 @@ impl Engine {
         let stroke_width = self.options.bond_stroke_world_pt().value();
         let glyph_clip_profile =
             super::text_edit::glyph_clip_profile_for_margin_width(self.options.margin_width);
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            return false;
-        };
-        let object_translate = entry.object.transform.translate;
-        let mut changed = false;
-        for node in &mut entry.fragment.nodes {
-            if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+        let owners = self.selected_label_fragment_ids(&selected_nodes, &selected_labels);
+        let mut any_changed = false;
+        for owner in owners {
+            let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
                 continue;
+            };
+            let object_translate = entry.object.transform.translate;
+            let mut changed = false;
+            for node in &mut entry.fragment.nodes {
+                if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+                    continue;
+                }
+                if let Some(label) = &mut node.label {
+                    changed |= apply_node_label_style(label, command, value);
+                }
             }
-            if let Some(label) = &mut node.label {
-                changed |= apply_node_label_style(label, command, value);
+            if changed {
+                refresh_attached_node_label_geometry_for_all_nodes_with_profile(
+                    entry.fragment,
+                    object_translate,
+                    stroke_width,
+                    Some(glyph_clip_profile),
+                    false,
+                );
+                entry.update_bounds();
             }
+            any_changed |= changed;
         }
-        if changed {
-            refresh_attached_node_label_geometry_for_all_nodes_with_profile(
-                entry.fragment,
-                object_translate,
-                stroke_width,
-                Some(glyph_clip_profile),
-            );
-            entry.update_bounds();
-        }
-        changed
+        any_changed
+    }
+
+    fn selected_label_fragment_ids(
+        &self,
+        nodes: &BTreeSet<String>,
+        labels: &BTreeSet<String>,
+    ) -> Vec<String> {
+        self.state.document.unlocked_editable_fragments()
+            .filter(|entry| entry.fragment.nodes.iter().any(|node| {
+                nodes.contains(&node.id) || labels.contains(&node.id)
+            }))
+            .map(|entry| entry.object.id.clone())
+            .collect()
     }
 
     pub fn set_chemical_check_for_selection(&mut self, enabled: bool) -> bool {
@@ -779,43 +819,50 @@ impl Engine {
         }
         let stroke_width = self.options.bond_stroke_world_pt().value();
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
-            return false;
-        };
-        let object_translate = entry.object.transform.translate;
-        let mut changed = false;
-        let mut changed_node_ids = Vec::new();
-        for node in &mut entry.fragment.nodes {
-            if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+        let owners = self.selected_label_fragment_ids(&selected_nodes, &selected_labels);
+        let mut any_changed = false;
+        for owner in owners {
+            let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
                 continue;
-            }
-            if node.label.is_some() {
-                changed |= set_node_label_interpret_chemically(node, enabled);
-                changed_node_ids.push(node.id.clone());
-            }
-            if write_legacy_chemical_check {
-                changed |= set_value_object_bool(&mut node.meta, "chemicalCheck", enabled);
-                if let Some(label) = &mut node.label {
-                    changed |= set_value_object_bool(&mut label.meta, "chemicalCheck", enabled);
+            };
+            let object_translate = entry.object.transform.translate;
+            let mut changed = false;
+            let mut changed_node_ids = Vec::new();
+            for node in &mut entry.fragment.nodes {
+                if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+                    continue;
+                }
+                if node.label.is_some() {
+                    changed |= set_node_label_interpret_chemically(node, enabled);
+                    changed_node_ids.push(node.id.clone());
+                }
+                if write_legacy_chemical_check {
+                    changed |= set_value_object_bool(&mut node.meta, "chemicalCheck", enabled);
+                    if let Some(label) = &mut node.label {
+                        changed |= set_value_object_bool(&mut label.meta, "chemicalCheck", enabled);
+                    }
                 }
             }
+            if !changed {
+                continue;
+            }
+            for node_id in changed_node_ids {
+                refresh_label_recognition_for_node(entry.fragment, &node_id);
+            }
+            refresh_element_valence_recognition_for_all_nodes(entry.fragment);
+            refresh_implicit_hydrogens(entry.fragment);
+            refresh_attached_node_label_geometry_for_all_nodes(
+                entry.fragment,
+                object_translate,
+                stroke_width,
+            );
+            entry.update_bounds();
+            any_changed |= changed;
         }
-        if !changed {
+        if !any_changed {
             self.undo_stack.pop();
             return false;
         }
-        for node_id in changed_node_ids {
-            refresh_label_recognition_for_node(entry.fragment, &node_id);
-        }
-        refresh_element_valence_recognition_for_all_nodes(entry.fragment);
-        refresh_implicit_hydrogens(entry.fragment);
-        refresh_attached_node_label_geometry_for_all_nodes(
-            entry.fragment,
-            object_translate,
-            stroke_width,
-        );
-        entry.update_bounds();
         self.state.overlay.hover_endpoint = None;
         self.state.overlay.hover_text_box = None;
         true
@@ -1016,177 +1063,49 @@ impl Engine {
             .pointer("/import/cdxml/defaults/showNonTerminalCarbonLabels")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        self.push_undo_snapshot();
-        let Some(entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
+        let fragments = self
+            .state
+            .document
+            .unlocked_editable_fragments()
+            .filter(|entry| {
+                entry
+                    .fragment
+                    .nodes
+                    .iter()
+                    .any(|node| selected.contains(&node.id))
+            })
+            .collect::<Vec<_>>();
+        let selected = fragments
+            .iter()
+            .flat_map(|entry| &entry.fragment.nodes)
+            .filter(|node| selected.contains(&node.id))
+            .map(|node| node.id.clone())
+            .collect::<BTreeSet<_>>();
+        if selected.is_empty() {
             return false;
-        };
+        }
+        let object_ids = fragments
+            .into_iter()
+            .map(|entry| entry.object.id.clone())
+            .collect::<Vec<_>>();
+        self.push_undo_snapshot();
         let mut changed = false;
-        for node in &mut entry.fragment.nodes {
-            if !selected.contains(&node.id) {
-                continue;
-            }
-            let node_changed = match &update {
-                AtomPropertyUpdate::ExternalConnectionType(next) => {
-                    let mut node_changed = false;
-                    match next {
-                        Some(connection_type) => {
-                            let number = node
-                                .external_connection
-                                .as_ref()
-                                .and_then(|connection| connection.number);
-                            node_changed |= replace_if_different(
-                                &mut node.external_connection,
-                                Some(crate::ExternalConnection {
-                                    connection_type: *connection_type,
-                                    number,
-                                }),
-                            );
-                            node_changed |= replace_if_different(&mut node.element, String::new());
-                            node_changed |= replace_if_different(&mut node.atomic_number, 0);
-                            node_changed |= replace_if_different(&mut node.charge, 0);
-                            node_changed |= replace_if_different(&mut node.num_hydrogens, 0);
-                            node_changed |= replace_if_different(&mut node.label, None);
-                            node_changed |= replace_if_different(&mut node.is_placeholder, false);
-                            node_changed |= replace_if_different(
-                                &mut node.atom_properties,
-                                crate::AtomProperties::default(),
-                            );
-                        }
-                        None => {
-                            node_changed |=
-                                replace_if_different(&mut node.external_connection, None);
-                            if node.atomic_number == 0 {
-                                node_changed |=
-                                    replace_if_different(&mut node.element, "C".to_string());
-                                node_changed |= replace_if_different(&mut node.atomic_number, 6);
-                            }
-                        }
-                    }
-                    node_changed
-                }
-                AtomPropertyUpdate::ExternalConnectionNumber(next) => {
-                    let Some(connection) = node.external_connection.as_mut() else {
-                        continue;
-                    };
-                    replace_if_different(&mut connection.number, *next)
-                }
-                AtomPropertyUpdate::Isotope(next) => {
-                    replace_if_different(&mut node.atom_properties.isotope_mass, *next)
-                }
-                AtomPropertyUpdate::Abundance(next) => {
-                    replace_if_different(&mut node.atom_properties.isotopic_abundance, *next)
-                }
-                AtomPropertyUpdate::Radical(next) => {
-                    let mut node_changed =
-                        replace_if_different(&mut node.atom_properties.radical, *next);
-                    if !crate::node_attached_electron_symbols(node).is_empty() {
-                        let meta = node.meta.as_object_mut().expect("node meta is an object");
-                        node_changed |= replace_if_different(
-                            meta.entry("symbolBaseRadicalCount".to_string())
-                                .or_insert(serde_json::Value::Null),
-                            serde_json::json!(next.electron_count()),
-                        );
-                    }
-                    node_changed
-                }
-                AtomPropertyUpdate::AtomNumber(next) => {
-                    replace_if_different(&mut node.atom_properties.atom_number, next.clone())
-                        | replace_if_different(
-                            &mut node.atom_properties.show_atom_number,
-                            Some(next.is_some()),
-                        )
-                }
-                AtomPropertyUpdate::ShowAtomNumber(next) => {
-                    replace_if_different(&mut node.atom_properties.show_atom_number, *next)
-                }
-                AtomPropertyUpdate::Stereo(next) => {
-                    replace_if_different(&mut node.atom_properties.cip_stereo, next.clone())
-                        | replace_if_different(
-                            &mut node.atom_properties.show_atom_stereo,
-                            Some(next.is_some()),
-                        )
-                }
-                AtomPropertyUpdate::ShowStereo(next) => {
-                    replace_if_different(&mut node.atom_properties.show_atom_stereo, *next)
-                }
-                AtomPropertyUpdate::ElementList(values, excluded) => {
-                    replace_if_different(&mut node.atom_properties.element_list, values.clone())
-                        | replace_if_different(
-                            &mut node.atom_properties.element_list_excluded,
-                            *excluded,
-                        )
-                }
-                AtomPropertyUpdate::GenericList(values, excluded) => {
-                    replace_if_different(&mut node.atom_properties.generic_list, values.clone())
-                        | replace_if_different(
-                            &mut node.atom_properties.generic_list_excluded,
-                            *excluded,
-                        )
-                }
-                AtomPropertyUpdate::FreeSites(next) => {
-                    replace_if_different(&mut node.atom_properties.free_sites, *next)
-                }
-                AtomPropertyUpdate::ShowAtomQuery(next) => {
-                    replace_if_different(&mut node.atom_properties.show_atom_query, *next)
-                }
-                AtomPropertyUpdate::RingBondCount(next) => {
-                    replace_if_different(&mut node.atom_properties.ring_bond_count, *next)
-                }
-                AtomPropertyUpdate::UnsaturatedBonds(next) => {
-                    replace_if_different(&mut node.atom_properties.unsaturated_bonds, *next)
-                }
-                AtomPropertyUpdate::SubstituentsUpTo(next) => {
-                    replace_if_different(&mut node.atom_properties.substituents_up_to, *next)
-                }
-                AtomPropertyUpdate::SubstituentsExactly(next) => {
-                    replace_if_different(&mut node.atom_properties.substituents_exactly, *next)
-                }
-                AtomPropertyUpdate::Translation(next) => {
-                    replace_if_different(&mut node.atom_properties.translation, *next)
-                }
-                AtomPropertyUpdate::AbnormalValence(next) => {
-                    replace_if_different(&mut node.atom_properties.abnormal_valence, *next)
-                }
-                AtomPropertyUpdate::ReactionChange(next) => {
-                    replace_if_different(&mut node.atom_properties.reaction_change, *next)
-                }
-                AtomPropertyUpdate::ReactionStereo(next) => {
-                    replace_if_different(&mut node.atom_properties.reaction_stereo, *next)
-                }
-                AtomPropertyUpdate::ShowTerminalCarbonLabel(next) => replace_if_different(
-                    &mut node.atom_properties.show_terminal_carbon_label,
-                    *next,
-                ),
-                AtomPropertyUpdate::ShowNonTerminalCarbonLabel(next) => replace_if_different(
-                    &mut node.atom_properties.show_non_terminal_carbon_label,
-                    *next,
-                ),
-            };
-            changed |= node_changed;
-            if node_changed
-                && matches!(
-                    update,
-                    AtomPropertyUpdate::ElementList(_, _) | AtomPropertyUpdate::GenericList(_, _)
-                )
+        for object_id in &object_ids {
+            if let Some(entry) = self
+                .state
+                .document
+                .editable_fragment_mut_for_object(object_id)
             {
-                changed |= refresh_atom_query_list_label(node);
+                changed |= apply_atom_property_update_to_fragment(
+                    entry.fragment,
+                    &selected,
+                    &update,
+                    show_terminal_default,
+                    show_non_terminal_default,
+                );
             }
         }
-        if matches!(
-            update,
-            AtomPropertyUpdate::ShowTerminalCarbonLabel(_)
-                | AtomPropertyUpdate::ShowNonTerminalCarbonLabel(_)
-        ) {
-            changed |= refresh_carbon_display_labels(
-                entry.fragment,
-                &selected,
-                show_terminal_default,
-                show_non_terminal_default,
-            );
-        }
-        let _ = entry;
-        self.finish_atom_property_update(selected, update, changed)
+        self.finish_atom_property_update(selected, update, changed, &object_ids)
     }
 
     fn finish_atom_property_update(
@@ -1194,6 +1113,7 @@ impl Engine {
         selected: BTreeSet<String>,
         update: AtomPropertyUpdate,
         mut changed: bool,
+        object_ids: &[String],
     ) -> bool {
         changed |= sync_linked_atom_annotation_objects(
             &mut self.state.document.objects,
@@ -1211,7 +1131,14 @@ impl Engine {
                 | AtomPropertyUpdate::ShowNonTerminalCarbonLabel(_)
         ) {
             let stroke_width = self.options.bond_stroke_world_pt().value();
-            if let Some(mut entry) = self.state.document.editable_fragment_mut() {
+            for object_id in object_ids {
+                let Some(mut entry) = self
+                    .state
+                    .document
+                    .editable_fragment_mut_for_object(object_id)
+                else {
+                    continue;
+                };
                 let object_translate = entry.object.transform.translate;
                 refresh_implicit_hydrogens(entry.fragment);
                 refresh_element_valence_recognition_for_all_nodes(entry.fragment);
@@ -1227,8 +1154,14 @@ impl Engine {
             self.undo_stack.pop();
             return false;
         }
-        if let Some(mut entry) = self.state.document.editable_fragment_mut() {
-            entry.update_bounds();
+        for object_id in object_ids {
+            if let Some(mut entry) = self
+                .state
+                .document
+                .editable_fragment_mut_for_object(object_id)
+            {
+                entry.update_bounds();
+            }
         }
         self.state.overlay.hover_endpoint = None;
         self.state.overlay.hover_text_box = None;
@@ -1244,30 +1177,37 @@ impl Engine {
         }
         let stroke_width = self.options.bond_stroke_world_pt().value();
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
-            return false;
-        };
-        let object_translate = entry.object.transform.translate;
-        let mut changed = false;
-        for node in &mut entry.fragment.nodes {
-            if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+        let owners = self.selected_label_fragment_ids(&selected_nodes, &selected_labels);
+        let mut any_changed = false;
+        for owner in owners {
+            let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
+                continue;
+            };
+            let object_translate = entry.object.transform.translate;
+            let mut changed = false;
+            for node in &mut entry.fragment.nodes {
+                if !selected_labels.contains(&node.id) && !selected_nodes.contains(&node.id) {
+                    continue;
+                }
+                changed |= crate::set_node_user_num_hydrogens_override(node, count);
+            }
+            if !changed {
                 continue;
             }
-            changed |= crate::set_node_user_num_hydrogens_override(node, count);
+            refresh_implicit_hydrogens(entry.fragment);
+            refresh_element_valence_recognition_for_all_nodes(entry.fragment);
+            refresh_attached_node_label_geometry_for_all_nodes(
+                entry.fragment,
+                object_translate,
+                stroke_width,
+            );
+            entry.update_bounds();
+            any_changed |= changed;
         }
-        if !changed {
+        if !any_changed {
             self.undo_stack.pop();
             return false;
         }
-        refresh_implicit_hydrogens(entry.fragment);
-        refresh_element_valence_recognition_for_all_nodes(entry.fragment);
-        refresh_attached_node_label_geometry_for_all_nodes(
-            entry.fragment,
-            object_translate,
-            stroke_width,
-        );
-        entry.update_bounds();
         self.state.overlay.hover_endpoint = None;
         self.state.overlay.hover_text_box = None;
         true
@@ -1297,59 +1237,58 @@ impl Engine {
         let bond_length = self.options.bond_length_world_pt().value();
         let mut expanded_node_ids = Vec::new();
 
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            self.undo_stack.pop();
-            return false;
-        };
-        let target_ids = entry
-            .fragment
-            .nodes
-            .iter()
-            .filter(|node| selected_labels.contains(&node.id) || selected_nodes.contains(&node.id))
-            .filter_map(|node| label_expansion_from_node(node).map(|_| node.id.clone()))
-            .collect::<Vec<_>>();
-        if target_ids.is_empty() {
-            self.undo_stack.pop();
-            return false;
-        }
-
-        let mut changed = false;
-        for node_id in target_ids {
-            if expand_label_node_in_fragment(
-                entry.fragment,
-                &node_id,
-                bond_length,
-                stroke_width,
-                bold_width,
-                wedge_width,
-                0.0,
-                hash_spacing,
-                bond_spacing,
-                margin_width,
-                &mut expanded_node_ids,
-            ) {
-                changed = true;
+        let owners = self.selected_label_fragment_ids(&selected_nodes, &selected_labels);
+        let mut any_changed = false;
+        for owner in owners {
+            let Some(mut entry) = self.state.document.editable_fragment_mut_for_object(&owner) else {
+                continue;
+            };
+            let target_ids = entry
+                .fragment
+                .nodes
+                .iter()
+                .filter(|node| selected_labels.contains(&node.id) || selected_nodes.contains(&node.id))
+                .filter_map(|node| label_expansion_from_node(node).map(|_| node.id.clone()))
+                .collect::<Vec<_>>();
+            if target_ids.is_empty() {
+                continue;
             }
-        }
 
-        if !changed {
+            let mut changed = false;
+            for node_id in target_ids {
+                if expand_label_node_in_fragment(
+                    entry.fragment,
+                    &node_id,
+                    bond_length,
+                    stroke_width,
+                    bold_width,
+                    wedge_width,
+                    0.0,
+                    hash_spacing,
+                    bond_spacing,
+                    margin_width,
+                    &mut expanded_node_ids,
+                ) {
+                    changed = true;
+                }
+            }
+
+            if !changed {
+                continue;
+            }
+            refresh_attached_node_label_geometry_for_all_nodes(
+                entry.fragment,
+                entry.object.transform.translate,
+                stroke_width,
+            );
+            entry.update_bounds();
+            refresh_element_valence_recognition_for_all_nodes(entry.fragment);
+            any_changed |= changed;
+        }
+        if !any_changed {
             self.undo_stack.pop();
             return false;
         }
-        refresh_attached_node_label_geometry_for_all_nodes(
-            entry.fragment,
-            entry.object.transform.translate,
-            stroke_width,
-        );
-        entry.update_bounds();
-        let _ = entry;
-        refresh_element_valence_recognition_for_all_nodes(
-            self.state
-                .document
-                .editable_fragment_mut()
-                .expect("editable fragment should still exist")
-                .fragment,
-        );
         self.refresh_symbol_chemistry();
         self.state.selection = SelectionState {
             nodes: expanded_node_ids,
@@ -1358,6 +1297,178 @@ impl Engine {
         self.clear_interaction();
         true
     }
+}
+
+fn apply_atom_property_update_to_fragment(
+    fragment: &mut MoleculeFragment,
+    selected: &BTreeSet<String>,
+    update: &AtomPropertyUpdate,
+    show_terminal_default: bool,
+    show_non_terminal_default: bool,
+) -> bool {
+    let mut changed = false;
+    for node in &mut fragment.nodes {
+        if !selected.contains(&node.id) {
+            continue;
+        }
+        let node_changed = match update {
+            AtomPropertyUpdate::ExternalConnectionType(next) => {
+                let mut node_changed = false;
+                match next {
+                    Some(connection_type) => {
+                        let number = node
+                            .external_connection
+                            .as_ref()
+                            .and_then(|connection| connection.number);
+                        node_changed |= replace_if_different(
+                            &mut node.external_connection,
+                            Some(crate::ExternalConnection {
+                                connection_type: *connection_type,
+                                number,
+                            }),
+                        );
+                        node_changed |= replace_if_different(&mut node.element, String::new());
+                        node_changed |= replace_if_different(&mut node.atomic_number, 0);
+                        node_changed |= replace_if_different(&mut node.charge, 0);
+                        node_changed |= replace_if_different(&mut node.num_hydrogens, 0);
+                        node_changed |= replace_if_different(&mut node.label, None);
+                        node_changed |= replace_if_different(&mut node.is_placeholder, false);
+                        node_changed |= replace_if_different(
+                            &mut node.atom_properties,
+                            crate::AtomProperties::default(),
+                        );
+                    }
+                    None => {
+                        node_changed |= replace_if_different(&mut node.external_connection, None);
+                        if node.atomic_number == 0 {
+                            node_changed |=
+                                replace_if_different(&mut node.element, "C".to_string());
+                            node_changed |= replace_if_different(&mut node.atomic_number, 6);
+                        }
+                    }
+                }
+                node_changed
+            }
+            AtomPropertyUpdate::ExternalConnectionNumber(next) => {
+                let Some(connection) = node.external_connection.as_mut() else {
+                    continue;
+                };
+                replace_if_different(&mut connection.number, *next)
+            }
+            AtomPropertyUpdate::Isotope(next) => {
+                replace_if_different(&mut node.atom_properties.isotope_mass, *next)
+            }
+            AtomPropertyUpdate::Abundance(next) => {
+                replace_if_different(&mut node.atom_properties.isotopic_abundance, *next)
+            }
+            AtomPropertyUpdate::Radical(next) => {
+                let mut node_changed =
+                    replace_if_different(&mut node.atom_properties.radical, *next);
+                if !crate::node_attached_electron_symbols(node).is_empty() {
+                    let meta = node.meta.as_object_mut().expect("node meta is an object");
+                    node_changed |= replace_if_different(
+                        meta.entry("symbolBaseRadicalCount".to_string())
+                            .or_insert(serde_json::Value::Null),
+                        serde_json::json!(next.electron_count()),
+                    );
+                }
+                node_changed
+            }
+            AtomPropertyUpdate::AtomNumber(next) => {
+                replace_if_different(&mut node.atom_properties.atom_number, next.clone())
+                    | replace_if_different(
+                        &mut node.atom_properties.show_atom_number,
+                        Some(next.is_some()),
+                    )
+            }
+            AtomPropertyUpdate::ShowAtomNumber(next) => {
+                replace_if_different(&mut node.atom_properties.show_atom_number, *next)
+            }
+            AtomPropertyUpdate::Stereo(next) => {
+                replace_if_different(&mut node.atom_properties.cip_stereo, next.clone())
+                    | replace_if_different(
+                        &mut node.atom_properties.show_atom_stereo,
+                        Some(next.is_some()),
+                    )
+            }
+            AtomPropertyUpdate::ShowStereo(next) => {
+                replace_if_different(&mut node.atom_properties.show_atom_stereo, *next)
+            }
+            AtomPropertyUpdate::ElementList(values, excluded) => {
+                replace_if_different(&mut node.atom_properties.element_list, values.clone())
+                    | replace_if_different(
+                        &mut node.atom_properties.element_list_excluded,
+                        *excluded,
+                    )
+            }
+            AtomPropertyUpdate::GenericList(values, excluded) => {
+                replace_if_different(&mut node.atom_properties.generic_list, values.clone())
+                    | replace_if_different(
+                        &mut node.atom_properties.generic_list_excluded,
+                        *excluded,
+                    )
+            }
+            AtomPropertyUpdate::FreeSites(next) => {
+                replace_if_different(&mut node.atom_properties.free_sites, *next)
+            }
+            AtomPropertyUpdate::ShowAtomQuery(next) => {
+                replace_if_different(&mut node.atom_properties.show_atom_query, *next)
+            }
+            AtomPropertyUpdate::RingBondCount(next) => {
+                replace_if_different(&mut node.atom_properties.ring_bond_count, *next)
+            }
+            AtomPropertyUpdate::UnsaturatedBonds(next) => {
+                replace_if_different(&mut node.atom_properties.unsaturated_bonds, *next)
+            }
+            AtomPropertyUpdate::SubstituentsUpTo(next) => {
+                replace_if_different(&mut node.atom_properties.substituents_up_to, *next)
+            }
+            AtomPropertyUpdate::SubstituentsExactly(next) => {
+                replace_if_different(&mut node.atom_properties.substituents_exactly, *next)
+            }
+            AtomPropertyUpdate::Translation(next) => {
+                replace_if_different(&mut node.atom_properties.translation, *next)
+            }
+            AtomPropertyUpdate::AbnormalValence(next) => {
+                replace_if_different(&mut node.atom_properties.abnormal_valence, *next)
+            }
+            AtomPropertyUpdate::ReactionChange(next) => {
+                replace_if_different(&mut node.atom_properties.reaction_change, *next)
+            }
+            AtomPropertyUpdate::ReactionStereo(next) => {
+                replace_if_different(&mut node.atom_properties.reaction_stereo, *next)
+            }
+            AtomPropertyUpdate::ShowTerminalCarbonLabel(next) => {
+                replace_if_different(&mut node.atom_properties.show_terminal_carbon_label, *next)
+            }
+            AtomPropertyUpdate::ShowNonTerminalCarbonLabel(next) => replace_if_different(
+                &mut node.atom_properties.show_non_terminal_carbon_label,
+                *next,
+            ),
+        };
+        changed |= node_changed;
+        if node_changed
+            && matches!(
+                update,
+                AtomPropertyUpdate::ElementList(_, _) | AtomPropertyUpdate::GenericList(_, _)
+            )
+        {
+            changed |= refresh_atom_query_list_label(node);
+        }
+    }
+    if matches!(
+        update,
+        AtomPropertyUpdate::ShowTerminalCarbonLabel(_)
+            | AtomPropertyUpdate::ShowNonTerminalCarbonLabel(_)
+    ) {
+        changed |= refresh_carbon_display_labels(
+            fragment,
+            selected,
+            show_terminal_default,
+            show_non_terminal_default,
+        );
+    }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1523,6 +1634,74 @@ pub(crate) fn expand_complete_labels_in_fragment(
         );
     }
     changed
+}
+
+pub(crate) fn collapsed_terminal_label_fragment(
+    fragment: &MoleculeFragment,
+    node: &Node,
+    options: &EditorOptions,
+) -> Option<MoleculeFragment> {
+    if !node.is_placeholder
+        || node
+            .meta
+            .pointer("/import/cdxml/hasCollapsedFragment")
+            .and_then(JsonValue::as_bool)
+            == Some(true)
+    {
+        return None;
+    }
+    let expansion = label_expansion_from_node(node)?;
+    if expansion.get("connectionKind").and_then(JsonValue::as_str) != Some("terminal")
+        || expansion
+            .get("attachments")
+            .and_then(JsonValue::as_array)?
+            .len()
+            != 1
+    {
+        return None;
+    }
+    let mut connections = fragment
+        .bonds
+        .iter()
+        .filter(|bond| bond.begin == node.id || bond.end == node.id);
+    let bond = connections.next()?;
+    if bond.order != 1 || connections.next().is_some() {
+        return None;
+    }
+    let other_id = if bond.begin == node.id {
+        &bond.end
+    } else {
+        &bond.begin
+    };
+    let neighbor = fragment
+        .nodes
+        .iter()
+        .find(|candidate| &candidate.id == other_id)?;
+    let mut external = expansion_atom_to_node(
+        &JsonValue::Null,
+        format!("{}-external-connection", node.id),
+        neighbor.point(),
+    );
+    external.atomic_number = 0;
+    external.element = "*".to_string();
+    external.external_connection = Some(crate::ExternalConnection::default());
+    let link = expansion_bond(
+        format!("{}-external-bond", node.id),
+        external.id.clone(),
+        node.id.clone(),
+        1,
+        options.bond_stroke_world_pt().value(),
+        options.bold_bond_width_world_pt().value(),
+        options.wedge_width_world_pt().value(),
+        0.0,
+        options.hash_spacing,
+        options.bond_spacing,
+        options.margin_width,
+    );
+    let mut collapsed = MoleculeFragment::blank();
+    collapsed.nodes.extend([node.clone(), external]);
+    collapsed.bonds.push(link);
+    expand_complete_labels_in_fragment(&mut collapsed, options).then_some(collapsed)
 }
 
 fn label_expansion_from_node(node: &Node) -> Option<JsonValue> {
@@ -1712,7 +1891,7 @@ fn expansion_atom_to_node(atom: &JsonValue, id: String, position: Point) -> Node
                 line_height_mode: "variable".to_string(),
                 line_advances: Vec::new(),
                 glyph_polygons: Vec::new(),
-                glyph_clip_polygons: Vec::new(),
+                glyph_clip_polygons: Default::default(),
                 glyph_clip_polygon_owners: Vec::new(),
                 box_value: None,
                 meta: JsonValue::Null,
@@ -2308,7 +2487,7 @@ fn apply_node_label_style(label: &mut crate::NodeLabel, command: &str, value: &s
     match command {
         "font-family" => {
             changed |= set_option_string(&mut label.font_family, value);
-            for_label_runs(label, |run| {
+            changed |= for_label_runs(label, |run| {
                 set_label_run_string(&mut run.font_family, value, "Arial")
             });
         }
@@ -2317,7 +2496,7 @@ fn apply_node_label_style(label: &mut crate::NodeLabel, command: &str, value: &s
                 return false;
             };
             changed |= set_option_number(&mut label.font_size, size);
-            for_label_runs(label, |run| set_label_run_number(&mut run.font_size, size));
+            changed |= for_label_runs(label, |run| set_label_run_number(&mut run.font_size, size));
         }
         "align" => {
             changed |= set_option_string(&mut label.align, normalize_text_align(value));
@@ -2328,25 +2507,21 @@ fn apply_node_label_style(label: &mut crate::NodeLabel, command: &str, value: &s
             } else {
                 "normal"
             };
-            for_label_runs(label, |run| {
+            changed |= for_label_runs(label, |run| {
                 set_label_run_string(&mut run.font_style, style, "normal")
             });
-            changed = true;
         }
         "underline" => {
             let enabled = parse_enabled_value(value);
-            for_label_runs(label, |run| set_label_run_bool(&mut run.underline, enabled));
-            changed = true;
+            changed |= for_label_runs(label, |run| set_label_run_bool(&mut run.underline, enabled));
         }
         "outline" => {
             let enabled = parse_enabled_value(value);
-            for_label_runs(label, |run| set_label_run_bool(&mut run.outline, enabled));
-            changed = true;
+            changed |= for_label_runs(label, |run| set_label_run_bool(&mut run.outline, enabled));
         }
         "shadow" => {
             let enabled = parse_enabled_value(value);
-            for_label_runs(label, |run| set_label_run_bool(&mut run.shadow, enabled));
-            changed = true;
+            changed |= for_label_runs(label, |run| set_label_run_bool(&mut run.shadow, enabled));
         }
         "superscript" | "subscript" | "formula" => {
             let script = if parse_enabled_value(value) {
@@ -2358,16 +2533,14 @@ fn apply_node_label_style(label: &mut crate::NodeLabel, command: &str, value: &s
             } else {
                 "normal"
             };
-            for_label_runs(label, |run| {
+            changed |= for_label_runs(label, |run| {
                 set_label_run_string(&mut run.script, script, "normal")
             });
-            changed = true;
         }
         "line-height" => {}
         _ => {
             let weight = if parse_enabled_value(value) { 700 } else { 400 };
-            for_label_runs(label, |run| set_label_run_u32(&mut run.font_weight, weight));
-            changed = true;
+            changed |= for_label_runs(label, |run| set_label_run_u32(&mut run.font_weight, weight));
         }
     }
     changed
@@ -2391,18 +2564,43 @@ fn ensure_label_runs(label: &mut crate::NodeLabel) {
     });
 }
 
-fn for_label_runs<F>(label: &mut crate::NodeLabel, mut apply: F)
+fn for_label_runs<F>(label: &mut crate::NodeLabel, mut apply: F) -> bool
 where
     F: FnMut(&mut crate::LabelRun),
 {
-    for run in &mut label.runs {
+    let mut changed = false;
+    for run in label.runs.iter_mut().chain(label.line_runs.iter_mut().flatten()) {
+        let before = run.clone();
         apply(run);
+        changed |= *run != before;
     }
-    for line in &mut label.line_runs {
-        for run in line {
-            apply(run);
+    // Relayout uses the original chemical runs, which may differ from the
+    // displayed runs in order, hydrogen count and subscripts. Edit styles
+    // in place without replacing source text or dropping extension fields.
+    if let Some(runs) = label.meta.get_mut("sourceRuns").and_then(JsonValue::as_array_mut) {
+        for value in runs {
+            let Ok(mut run) = serde_json::from_value::<crate::LabelRun>(value.clone()) else {
+                continue;
+            };
+            let before = json!(run);
+            apply(&mut run);
+            let after = json!(run);
+            let Some(fields) = value.as_object_mut() else { continue };
+            for key in ["fontFamily", "fontSize", "fontWeight", "fontStyle", "underline",
+                        "outline", "shadow", "script"] {
+                if before.get(key) == after.get(key) {
+                    continue;
+                }
+                if let Some(next) = after.get(key) {
+                    fields.insert(key.to_string(), next.clone());
+                } else {
+                    fields.remove(key);
+                }
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 fn parse_enabled_value(value: &str) -> bool {

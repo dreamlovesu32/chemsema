@@ -123,6 +123,25 @@ pub(super) fn collect_document_colors(document: &ChemSemaDocument, colors: &mut 
                 }
             }
         }
+        // Plate marks can override their parent style. Include those colors
+        // before serializing the shared CDXML/CDX color table.
+        if let Some(gel) = &object.payload.gel_electrophoresis {
+            colors.ensure(&gel.color);
+            for band in gel.lanes.iter().flat_map(|lane| &lane.bands) {
+                colors.ensure(&band.color);
+            }
+        }
+        if let Some(lanes) = object.payload.extra.get("lanes").and_then(Value::as_array) {
+            for lane in lanes {
+                if let Some(spots) = lane.get("spots").and_then(Value::as_array) {
+                    for spot in spots {
+                        if let Some(color) = spot.get("color").and_then(Value::as_str) {
+                            colors.ensure(color);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(table) = object.payload.table.as_ref() {
             colors.ensure(&table.default_border.color);
             for cell in &table.cells {

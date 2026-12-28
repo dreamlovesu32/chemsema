@@ -64,7 +64,15 @@ pub(super) fn official_property_info(tag: u16) -> Option<(String, String)> {
     // Keep their typed names in interchange as well as in the display adapter.
     if matches!(tag, 0x0A69 | 0x0A6D) {
         let schema = property_schema(tag)?;
-        return Some((schema.name.to_string(), if tag == 0x0A69 { "Unformatted" } else { "UINT32" }.to_string()));
+        return Some((
+            schema.name.to_string(),
+            if tag == 0x0A69 {
+                "Unformatted"
+            } else {
+                "UINT32"
+            }
+            .to_string(),
+        ));
     }
     static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
     let schema = SCHEMA.get_or_init(|| {

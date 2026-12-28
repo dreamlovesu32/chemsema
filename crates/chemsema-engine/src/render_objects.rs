@@ -8,7 +8,7 @@ mod graphics;
 #[path = "render_objects/text.rs"]
 mod text;
 
-pub(super) use arrows::render_line_object;
+pub(crate) use arrows::render_line_object;
 pub(super) use graphics::{
     render_bracket_object, render_curve_object, render_shape_object,
     render_stoichiometry_grid_object, render_table_object,
@@ -407,13 +407,6 @@ pub(super) fn render_molecule_object_targets(
         return;
     }
 
-    let node_map: BTreeMap<&str, &Node> = fragment
-        .nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect();
-    let stroke = molecule_stroke(document, object);
-    let object_id = Some(object.id.clone());
     let mut target_render_bond_ids = BTreeSet::new();
     for bond in &fragment.bonds {
         let touches_target_node =
@@ -422,6 +415,18 @@ pub(super) fn render_molecule_object_targets(
             target_render_bond_ids.insert(bond.id.clone());
         }
     }
+    if target_render_bond_ids.is_empty()
+        && !fragment.nodes.iter().any(|node| target_node_ids.contains(&node.id))
+    {
+        return;
+    }
+    let node_map: BTreeMap<&str, &Node> = fragment
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let stroke = molecule_stroke(document, object);
+    let object_id = Some(object.id.clone());
     expand_target_render_bond_ids_for_contact_nodes(&mut target_render_bond_ids, &fragment.bonds);
     expand_target_render_bond_ids_for_crossings(
         &mut target_render_bond_ids,
@@ -2034,6 +2039,7 @@ fn expand_target_render_bond_ids_for_crossings(
                 (&bonds[other_index], &bonds[target_index])
             };
             if bonds_have_crossing_margin(document, object, node_map, over_bond, under_bond) {
+                extra.insert(under_bond.id.clone());
                 extra.insert(over_bond.id.clone());
             }
         }

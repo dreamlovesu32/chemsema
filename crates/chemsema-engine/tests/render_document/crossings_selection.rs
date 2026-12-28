@@ -348,6 +348,41 @@ fn attached_label_crossings_use_the_rendered_character_axis() {
 }
 
 #[test]
+fn repeated_opaque_near_endpoint_knockouts_use_one_painted_polygon() {
+    let cdxml = r#"<CDXML LineWidth="0.60" MarginWidth="1.60">
+ <page id="1">
+  <fragment id="11">
+   <n id="100" p="43.15 43.94"/><n id="101" p="20.33 50.27"/>
+   <n id="102" p="10.74 43.32"/><n id="103" p="30.30 60.10"/>
+   <n id="104" p="43.15 43.94"/><n id="105" p="20.33 50.27"/>
+   <b id="109" Z="1" B="100" E="101"/><b id="110" Z="2" B="104" E="105"/>
+   <b id="111" Z="3" B="102" E="103"/>
+  </fragment>
+ </page>
+</CDXML>"#;
+    let mut document = parse_cdxml_document(cdxml, None).expect("repeated near-endpoint contacts");
+    let count_painted_knockouts = |document: &ChemSemaDocument| {
+        render_document(document)
+            .into_iter()
+            .filter(|primitive| {
+                matches!(
+                    primitive,
+                    RenderPrimitive::Polygon {
+                        role: RenderRole::DocumentKnockout,
+                        bond_id: Some(bond_id),
+                        ..
+                    } if bond_id == "111"
+                )
+            })
+            .count()
+    };
+    document.document.page.background = "#ffffff".to_string();
+    assert_eq!(count_painted_knockouts(&document), 1);
+    document.document.page.background = "#ffffff80".to_string();
+    assert_eq!(count_painted_knockouts(&document), 2);
+}
+
+#[test]
 fn cdxml_near_endpoint_crossings_use_finite_margin_caps() {
     let cdxml = r#"<?xml version="1.0" encoding="UTF-8" ?>
 <CDXML BoundingBox="0 0 260 110" LineWidth="0.60" BoldWidth="2.0"
@@ -1895,6 +1930,50 @@ fn engine_groups_and_ungroups_selected_scene_objects_without_geometry_drift() {
         render_primitives_bounds(render_document(&engine.state().document).iter())
             .expect("ungrouped document should render");
     assert_eq!(before, ungrouped_bounds);
+}
+
+#[test]
+fn context_hit_test_reaches_the_painted_edge_of_a_curved_arrowhead() {
+    let source = json!({
+        "format": { "name": "chemsema", "version": "0.1", "unit": "pt" },
+        "document": {
+            "id": "doc_arrow_hit", "title": "Arrow head",
+            "page": { "width": 200.0, "height": 160.0, "background": "#ffffff" }
+        },
+        "styles": { "style_arrow": { "kind": "stroke", "stroke": "#ff0000", "strokeWidth": 2.0 } },
+        "objects": [{
+            "id": "arrow_a", "type": "line", "visible": true, "styleRef": "style_arrow",
+            "payload": {
+                "kind": "line",
+                "points": [[-126.0, -66.75], [-23.25, -66.75]],
+                "head": "end", "tail": "start",
+                "arrowGeometry": {
+                    "center": [-74.63, -96.41],
+                    "majorAxisEnd": [-15.3, -96.41],
+                    "minorAxisEnd": [-74.63, -37.09]
+                },
+                "arrowHead": {
+                    "bold": true, "centerLength": 39.38, "curve": 120,
+                    "head": "full", "kind": "curved-mirror", "length": 45,
+                    "noGo": "hash", "tail": "half-left", "width": 11.26
+                }
+            }
+        }],
+        "resources": {}
+    });
+    let mut engine = Engine::new();
+    engine.load_document_json(&source.to_string()).unwrap();
+    let point = Point::new(-76.0, -54.0);
+    assert!(render_document(&engine.state().document).iter().any(|primitive| {
+        matches!(primitive, RenderPrimitive::Polygon { points, .. } if chemsema_engine::point_in_polygon(point, points))
+    }));
+    let hit: serde_json::Value =
+        serde_json::from_str(&engine.context_hit_test_json(point)).unwrap();
+    assert_eq!(hit["objectId"], "arrow_a");
+    assert!(engine.state().selection.is_empty());
+    let outside: serde_json::Value =
+        serde_json::from_str(&engine.context_hit_test_json(Point::new(-120.0, -16.0))).unwrap();
+    assert_eq!(outside["kind"], "canvas");
 }
 
 #[test]

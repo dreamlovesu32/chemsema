@@ -102,6 +102,7 @@ pub(super) fn normalize_node(
             "implicitHydrogenLabel": {
                 "source": "cdxml-generated",
                 "userEdited": false,
+                "showOnChargedElement": !defaults.hide_implicit_hydrogens,
             }
         });
         label = Some(generated);
@@ -537,7 +538,7 @@ pub(super) fn node_label(
             .map(round2)
             .collect(),
         glyph_polygons: Vec::new(),
-        glyph_clip_polygons: Vec::new(),
+        glyph_clip_polygons: Default::default(),
         glyph_clip_polygon_owners: Vec::new(),
         box_value: None,
         meta: json!({

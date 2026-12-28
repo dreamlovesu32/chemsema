@@ -2271,7 +2271,7 @@ fn load_engine_from_file(path: &str) -> Result<Engine, String> {
         "cdxml" | "cdx" => {
             load_cdxml_document_with_cache(&mut engine, &opened.text, &opened.format)?
         }
-        "sdf" => engine.load_sdf_document(&opened.text)?,
+        "sdf" | "mol" => engine.load_sdf_document(&opened.text)?,
         "svg" => {
             return Err(
                 "SVG is an export format and cannot be opened as an editable document.".to_string(),
@@ -2492,6 +2492,7 @@ fn write_engine_output_with_raster(
         "ccjz" => service.write_document_file(path, &document_json(engine)?, Some("ccjz")),
         "cdxml" => service.write_document_file(path, &engine.document_cdxml(), Some("cdxml")),
         "cdx" => service.write_document_file(path, &engine.document_cdxml(), Some("cdx")),
+        "mol" => service.write_document_file(path, &engine.document_mol()?, Some("mol")),
         "sdf" => service.write_document_file(path, &engine.document_sdf()?, Some("sdf")),
         "svg" => service.write_document_file(path, &engine.document_svg(), Some("svg")),
         _ => Err(format!("Unsupported output format '{format}'.")),
@@ -2508,6 +2509,7 @@ fn write_engine_output_to_stdout(engine: &Engine, format: &str) -> Result<(), St
         "cdx" => io::stdout()
             .write_all(&engine.document_cdx()?)
             .map_err(|error| error.to_string()),
+        "mol" => write_stdout_text(&engine.document_mol()?),
         "sdf" => write_stdout_text(&engine.document_sdf()?),
         "svg" => write_stdout_text(&engine.document_svg()),
         "png" => Err("Writing PNG to stdout is not supported.".to_string()),
@@ -2677,6 +2679,7 @@ fn normalize_format(value: &str) -> Result<String, String> {
         "cdxml" => "cdxml",
         "cdx" => "cdx",
         "sdf" | "sd" => "sdf",
+        "mol" => "mol",
         "svg" => "svg",
         "png" => "png",
         "emf" => "emf",
@@ -2757,6 +2760,7 @@ mod tests {
     fn normalizes_common_formats() {
         assert_eq!(normalize_format("json").unwrap(), "json");
         assert_eq!(normalize_format(".cdxml").unwrap(), "cdxml");
+        assert_eq!(normalize_format("mol").unwrap(), "mol");
         assert_eq!(normalize_format("sd").unwrap(), "sdf");
         assert_eq!(normalize_format("png").unwrap(), "png");
         assert_eq!(normalize_format("emf").unwrap(), "emf");

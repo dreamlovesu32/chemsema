@@ -42,12 +42,12 @@ use self::geometry::*;
 use self::labels::*;
 pub(crate) use self::labels::{
     carbon_valence_hydrogen_count_for_node, element_symbol_info, formula_hydrogen_count_for_node,
-    implicit_hydrogen_label_text_for_count, mark_shortcut_implicit_hydrogen_label,
+    implicit_hydrogen_label_text_for_count, mark_shortcut_implicit_hydrogen_label, materialize_structure_labels,
     refresh_attached_node_label_geometry_for_all_nodes,
     refresh_attached_node_label_geometry_for_all_nodes_with_profile,
     refresh_attached_node_label_geometry_for_node,
     refresh_attached_node_label_geometry_for_node_with_profile,
-    refresh_attached_node_label_geometry_for_node_without_implicit_hydrogen_refresh,
+    refresh_node_label_layout_before_polygon_rebuild,
     refresh_element_valence_recognition_for_all_nodes, refresh_implicit_hydrogens,
     refresh_label_recognition_for_node, standalone_element_hydrogen_count,
 };
@@ -187,6 +187,7 @@ pub(crate) fn make_periodic_element_node_label(text: &str, position: [f64; 2]) -
         false,
         None,
         GlyphClipProfile::from_margin_width(crate::DEFAULT_BOND_MARGIN_WIDTH_PT.value()),
+        false,
     )
 }
 
@@ -801,7 +802,7 @@ impl Engine {
     }
 
     fn override_node_label_source_text(&mut self, node_id: &str, source_text: &str) -> bool {
-        let Some(entry) = self.state.document.editable_fragment_mut() else {
+        let Some(entry) = self.state.document.editable_fragment_mut_for_node(node_id) else {
             return false;
         };
         let Some(node) = entry
@@ -847,7 +848,7 @@ impl Engine {
 
     pub(super) fn set_node_charge_direct(&mut self, node_id: &str, charge: i32) -> bool {
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_node(node_id) else {
             self.undo_stack.pop();
             return false;
         };
@@ -1159,7 +1160,7 @@ impl Engine {
 
     pub(super) fn replace_node_label_untracked(&mut self, node_id: &str, label: &str) -> bool {
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_node(node_id) else {
             self.undo_stack.pop();
             return false;
         };
@@ -1213,7 +1214,7 @@ impl Engine {
     }
 
     fn endpoint_text_session(&self, node_id: &str, _point: Point) -> Option<TextEditSession> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.editable_fragment_for_node(node_id)?;
         let node = entry
             .fragment
             .nodes
@@ -1376,7 +1377,7 @@ impl Engine {
         line_height: f64,
         selection: Option<TextEditSelectionState>,
     ) -> TextEditLayout {
-        let Some(entry) = self.state.document.editable_fragment() else {
+        let Some(entry) = self.state.document.editable_fragment_for_node(node_id) else {
             return build_text_object_edit_layout(
                 session,
                 text,
@@ -1424,6 +1425,7 @@ impl Engine {
             false,
             None,
             self.glyph_clip_profile(),
+            false,
         );
         build_endpoint_label_edit_layout_from_label(
             text,
@@ -1521,6 +1523,7 @@ impl Engine {
                 self.next_text_z_index(),
             );
             self.state.document.objects.push(object);
+            self.attach_new_object_to_cell(Point::new(x, y), next_id);
             true
         };
         if !changed {
@@ -1555,7 +1558,7 @@ impl Engine {
         let glyph_clip_profile = self.glyph_clip_profile();
         let bond_stroke_width = self.options.bond_stroke_world_pt().value();
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
+        let Some(mut entry) = self.state.document.editable_fragment_mut_for_node(node_id) else {
             self.undo_stack.pop();
             return false;
         };
@@ -1632,8 +1635,21 @@ impl Engine {
         let Some(object_id) = object_id else {
             return false;
         };
+        if !self
+            .state
+            .document
+            .find_scene_object(object_id)
+            .is_some_and(|object| object.object_type == "text")
+        {
+            return false;
+        }
         self.push_undo_snapshot();
-        if !remove_text_object_from_siblings(&mut self.state.document.objects, object_id) {
+        if self
+            .state
+            .document
+            .remove_scene_objects_by_id(&std::collections::BTreeSet::from([object_id]))
+            == 0
+        {
             self.undo_stack.pop();
             return false;
         }
@@ -1652,7 +1668,7 @@ impl Engine {
     pub(super) fn hit_test_text_object(&self, point: Point) -> Option<(String, [f64; 4])> {
         let mut best: Option<(i32, usize, String)> = None;
         let mut best_bounds: Option<[f64; 4]> = None;
-        for (index, object) in self.state.document.scene_objects().into_iter().enumerate() {
+        for (index, object) in self.state.document.visible_scene_objects().into_iter().enumerate() {
             if object.object_type != "text" || !object.visible {
                 continue;
             }
@@ -1758,22 +1774,6 @@ fn apply_text_command_content(
         session.display_mode = content.display_mode;
     }
     session
-}
-
-fn remove_text_object_from_siblings(
-    siblings: &mut Vec<crate::SceneObject>,
-    object_id: &str,
-) -> bool {
-    if let Some(index) = siblings
-        .iter()
-        .position(|object| object.id == object_id && object.object_type == "text")
-    {
-        siblings.remove(index);
-        return true;
-    }
-    siblings
-        .iter_mut()
-        .any(|object| remove_text_object_from_siblings(&mut object.children, object_id))
 }
 
 pub(super) fn apply_node_label_replacement(
@@ -1948,6 +1948,7 @@ fn apply_node_label_text_edit_with_options(
         node.is_placeholder,
         label_layout_decision_for_command_display_mode(session.display_mode, text),
         glyph_clip_profile,
+        false,
     );
     set_label_command_display_mode_meta(&mut next_label, session.display_mode);
     if preserve_measured_box {

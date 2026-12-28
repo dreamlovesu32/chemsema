@@ -1,6 +1,17 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class TextDraftHistory {
+    free(): void;
+    [Symbol.dispose](): void;
+    can_redo(): boolean;
+    can_undo(): boolean;
+    constructor();
+    record(before: string, after: string): void;
+    redo(): string | undefined;
+    undo(): string | undefined;
+}
+
 export class WasmEngine {
     free(): void;
     [Symbol.dispose](): void;
@@ -66,6 +77,7 @@ export class WasmEngine {
     documentColorsJson(): string;
     documentJson(): string;
     documentLayoutDialogJson(): string;
+    documentMol(): string;
     documentPatchJson(): string;
     documentSdf(): string;
     documentStylePreset(): string;
@@ -107,6 +119,7 @@ export class WasmEngine {
     pasteClipboard(): boolean;
     pasteClipboardJson(json: string): boolean;
     pasteDocumentJson(json: string): boolean;
+    pasteSdf(sdf: string): boolean;
     pasteSelectionAnalysisCaption(digits: number): boolean;
     pendingGraphicObjectId(): string;
     pointerDown(x: number, y: number, alt_key: boolean): void;
@@ -118,6 +131,7 @@ export class WasmEngine {
     redo(): boolean;
     renderBoundsJson(scope: string): string;
     renderListJson(): string;
+    renderListWithDocumentBoundsJson(): string;
     renderTargetsJson(request_json: string): string;
     reorderLogicalObject(kind: string, id: string, index: number): boolean;
     replaceHoveredEndpointLabel(label: string): boolean;
@@ -154,6 +168,7 @@ export class WasmEngine {
     shapeToolIconSvg(kind: string, style: string): string;
     spatialQueryJson(min_x: number, min_y: number, max_x: number, max_y: number): string;
     stateJson(): string;
+    suggestChromatographyValue(kind: string, draft: string, lane_index: number): number | undefined;
     symbolToolIconSvg(kind: string): string;
     takePendingDialogJson(): string;
     templateLibraryLayoutDialogJson(cdxml: string): string;
@@ -180,6 +195,13 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_textdrafthistory_free: (a: number, b: number) => void;
+    readonly textdrafthistory_can_redo: (a: number) => number;
+    readonly textdrafthistory_can_undo: (a: number) => number;
+    readonly textdrafthistory_new: () => number;
+    readonly textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly textdrafthistory_redo: (a: number) => [number, number];
+    readonly textdrafthistory_undo: (a: number) => [number, number];
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly wasmengine_activeArrowEditDegrees: (a: number) => number;
     readonly wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
@@ -243,6 +265,7 @@ export interface InitOutput {
     readonly wasmengine_documentColorsJson: (a: number) => [number, number, number, number];
     readonly wasmengine_documentJson: (a: number) => [number, number, number, number];
     readonly wasmengine_documentLayoutDialogJson: (a: number) => [number, number];
+    readonly wasmengine_documentMol: (a: number) => [number, number, number, number];
     readonly wasmengine_documentPatchJson: (a: number) => [number, number, number, number];
     readonly wasmengine_documentSdf: (a: number) => [number, number, number, number];
     readonly wasmengine_documentStylePreset: (a: number) => [number, number];
@@ -284,6 +307,7 @@ export interface InitOutput {
     readonly wasmengine_pasteClipboard: (a: number) => number;
     readonly wasmengine_pasteClipboardJson: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_pasteDocumentJson: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmengine_pasteSdf: (a: number, b: number, c: number) => [number, number, number];
     readonly wasmengine_pasteSelectionAnalysisCaption: (a: number, b: number) => number;
     readonly wasmengine_pendingGraphicObjectId: (a: number) => [number, number];
     readonly wasmengine_pointerDown: (a: number, b: number, c: number, d: number) => void;
@@ -295,6 +319,7 @@ export interface InitOutput {
     readonly wasmengine_redo: (a: number) => number;
     readonly wasmengine_renderBoundsJson: (a: number, b: number, c: number) => [number, number];
     readonly wasmengine_renderListJson: (a: number) => [number, number, number, number];
+    readonly wasmengine_renderListWithDocumentBoundsJson: (a: number) => [number, number, number, number];
     readonly wasmengine_renderTargetsJson: (a: number, b: number, c: number) => [number, number, number, number];
     readonly wasmengine_reorderLogicalObject: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly wasmengine_replaceHoveredEndpointLabel: (a: number, b: number, c: number) => number;
@@ -331,6 +356,7 @@ export interface InitOutput {
     readonly wasmengine_shapeToolIconSvg: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmengine_spatialQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmengine_stateJson: (a: number) => [number, number, number, number];
+    readonly wasmengine_suggestChromatographyValue: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly wasmengine_symbolToolIconSvg: (a: number, b: number, c: number) => [number, number];
     readonly wasmengine_takePendingDialogJson: (a: number) => [number, number];
     readonly wasmengine_templateLibraryLayoutDialogJson: (a: number, b: number, c: number) => [number, number, number, number];

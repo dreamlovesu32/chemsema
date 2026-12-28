@@ -174,7 +174,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         name: "bundle",
         summary: "Write an object-grounded agent bundle with target detail, context, capture, editable subset, identity map, and manifest.",
-        usage: "chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf] [--pretty]",
+        usage: "chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf|mol] [--pretty]",
         example: "chemsema-cli bundle input.cdxml --target object:obj_mol_001 --out-dir output/bundle --context-radius 40 --capture-format png --subset-format ccjs --pretty",
     },
     CommandSpec {
@@ -209,7 +209,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "convert",
-        summary: "Convert a whole editable document, or an editable target subset, between ChemSema, CDXML/CDX, SDF, SVG, PNG, and Windows EMF export formats.",
+        summary: "Convert a whole editable document, or an editable target subset, between ChemSema, CDXML/CDX, SDF/MOL, SVG, PNG, and Windows EMF export formats.",
         usage: "chemsema-cli convert <input> <output> [--target <selector> ...|--targets <selector;selector>] [--selection-only] [--format <format>] [--scale <n>|--width <px>|--height <px>]",
         example: "chemsema-cli convert input.cdxml molecule-1.cdxml --target molecule:1",
     },
@@ -795,8 +795,8 @@ fn capabilities_value() -> Value {
         ],
         "commands": command_specs_json(),
         "formats": {
-            "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf"],
-            "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "svg", "png", "emf"],
+            "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol"],
+            "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol", "svg", "png", "emf"],
             "chemicalAnalysis": ["chemical-graph-v2", "smiles", "inchi", "inchi-key"],
             "captureOutput": ["svg", "png"],
             "clipboardOutput": ["windows-office-ole", "chemsema-payload-json"]
@@ -814,7 +814,7 @@ pub(crate) fn about_value() -> Value {
             "name": "ChemSema",
             "version": env!("CARGO_PKG_VERSION"),
             "identifier": "com.chemsema.desktop",
-            "description": "ChemSema is a desktop, browser, and CLI chemical drawing toolkit with editable ChemSema JSON, CDXML/CDX, SDF, SVG, and Office/OLE clipboard workflows."
+            "description": "ChemSema is a desktop, browser, and CLI chemical drawing toolkit with editable ChemSema JSON, CDXML/CDX, SDF/MOL, SVG, and Office/OLE clipboard workflows."
         },
         "entrypoints": {
             "gui": {
@@ -865,8 +865,8 @@ pub(crate) fn about_value() -> Value {
         },
         "documentation": documentation_metadata(),
         "formats": {
-            "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf"],
-            "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "svg", "png", "emf"],
+            "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol"],
+            "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol", "svg", "png", "emf"],
             "chemicalAnalysis": ["chemical-graph-v2", "smiles", "inchi", "inchi-key"],
             "captureOutput": ["svg", "png"],
             "clipboardOutput": ["windows-office-ole", "chemsema-payload-json"]
@@ -1393,8 +1393,8 @@ pub(crate) fn doctor_command(args: &[String]) -> Result<(), String> {
             "commands": COMMAND_SPECS.iter().map(|spec| spec.name).collect::<Vec<_>>(),
             "documentation": documentation_metadata(),
             "formats": {
-                "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf"],
-                "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "svg", "png", "emf"],
+                "editableInput": ["ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol"],
+                "documentOutput": ["json", "ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol", "svg", "png", "emf"],
                 "chemicalAnalysis": ["chemical-graph-v2", "smiles", "inchi", "inchi-key"],
                 "captureOutput": ["svg", "png"],
                 "clipboardOutput": ["windows-office-ole", "chemsema-payload-json"]

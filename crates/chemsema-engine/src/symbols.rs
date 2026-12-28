@@ -410,15 +410,40 @@ fn refresh_symbol_object_attachment_payloads(
     changed
 }
 
+fn node_has_symbol_state(node: &Node) -> bool {
+    [
+        SYMBOL_BASE_CHARGE_META,
+        SYMBOL_BASE_RADICAL_META,
+        ATTACHED_ELECTRON_SYMBOLS_META,
+        RADICAL_COUNT_META,
+        EFFECTIVE_NUM_HYDROGENS_META,
+        CHARGE_SYMBOL_INVALID_META,
+    ]
+    .iter()
+    .any(|key| node.meta.get(key).is_some())
+}
+
 fn refresh_node_attached_electron_symbols(
     document: &mut ChemSemaDocument,
     attachments: &[SymbolAttachment],
 ) -> bool {
-    let resource_refs = document
-        .editable_fragments()
-        .iter()
-        .filter_map(|entry| entry.object.payload.resource_ref.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut by_node: BTreeMap<&str, Vec<&SymbolAttachment>> = BTreeMap::new();
+    for attachment in attachments {
+        if let Some(node_id) = attachment.node_id.as_deref() {
+            by_node.entry(node_id).or_default().push(attachment);
+        }
+    }
+    let resource_refs =
+        document
+            .editable_fragments()
+            .into_iter()
+            .filter(|entry| {
+                entry.fragment.nodes.iter().any(|node| {
+                    by_node.contains_key(node.id.as_str()) || node_has_symbol_state(node)
+                })
+            })
+            .filter_map(|entry| entry.object.payload.resource_ref.clone())
+            .collect::<std::collections::BTreeSet<_>>();
     let mut changed = false;
     for resource_ref in resource_refs {
         let Some(fragment) = document
@@ -428,21 +453,15 @@ fn refresh_node_attached_electron_symbols(
         else {
             continue;
         };
-        changed |= refresh_fragment_attached_electron_symbols(fragment, attachments);
+        changed |= refresh_fragment_attached_electron_symbols(fragment, &by_node);
     }
     changed
 }
 
 fn refresh_fragment_attached_electron_symbols(
     fragment: &mut crate::MoleculeFragment,
-    attachments: &[SymbolAttachment],
+    by_node: &BTreeMap<&str, Vec<&SymbolAttachment>>,
 ) -> bool {
-    let mut by_node: BTreeMap<&str, Vec<&SymbolAttachment>> = BTreeMap::new();
-    for attachment in attachments {
-        if let Some(node_id) = attachment.node_id.as_deref() {
-            by_node.entry(node_id).or_default().push(attachment);
-        }
-    }
     let mut connection_orders: BTreeMap<&str, i32> = BTreeMap::new();
     for bond in &fragment.bonds {
         let order = i32::from(bond.order.max(1));
@@ -452,20 +471,15 @@ fn refresh_fragment_attached_electron_symbols(
 
     let mut changed = false;
     for node in &mut fragment.nodes {
-        let old_symbol_charge = attached_symbol_charge_sum(node);
-        let old_symbol_radical = attached_symbol_radical_sum(node);
-        let had_symbol_state = old_symbol_charge != 0
-            || old_symbol_radical != 0
-            || node.meta.get(SYMBOL_BASE_CHARGE_META).is_some()
-            || node.meta.get(SYMBOL_BASE_RADICAL_META).is_some()
-            || node.meta.get(ATTACHED_ELECTRON_SYMBOLS_META).is_some()
-            || node.meta.get(RADICAL_COUNT_META).is_some()
-            || node.meta.get(EFFECTIVE_NUM_HYDROGENS_META).is_some()
-            || node.meta.get(CHARGE_SYMBOL_INVALID_META).is_some();
-        let node_attachments = by_node.remove(node.id.as_str()).unwrap_or_default();
-        if node_attachments.is_empty() && !had_symbol_state {
+        let node_attachments = by_node
+            .get(node.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if node_attachments.is_empty() && !node_has_symbol_state(node) {
             continue;
         }
+        let old_symbol_charge = attached_symbol_charge_sum(node);
+        let old_symbol_radical = attached_symbol_radical_sum(node);
         let base_charge = node
             .meta
             .get(SYMBOL_BASE_CHARGE_META)
@@ -556,7 +570,7 @@ fn refresh_fragment_attached_electron_symbols(
             connection_order,
             base_charge,
             base_radical,
-            &node_attachments,
+            node_attachments,
         );
         changed |= set_node_meta_value(
             node,
@@ -1046,6 +1060,37 @@ pub fn cdxml_symbol_anchor_height(kind: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_refresh_preserves_unaffected_shared_fragments_and_removes_stale_attachment() {
+        let mut doc = ChemSemaDocument::blank();
+        doc.editable_fragment_mut()
+            .unwrap()
+            .fragment
+            .nodes
+            .push(Node::carbon("n_unlinked".into(), Point::new(100.0, 120.0)));
+        let snapshot = doc.clone();
+        assert!(!refresh_attached_electron_symbols(&mut doc));
+        assert!(std::ptr::eq(
+            doc.editable_fragment().unwrap().fragment,
+            snapshot.editable_fragment().unwrap().fragment
+        ));
+
+        let entry = doc.editable_fragment_mut().unwrap();
+        let node = &mut entry.fragment.nodes[0];
+        node.charge = 1;
+        node.meta = json!({"attachedElectronSymbols":[{"chargeDelta":1,"radicalDelta":0}]});
+        let formerly_linked = doc.clone();
+
+        assert!(refresh_attached_electron_symbols(&mut doc));
+        let updated = &doc.editable_fragment().unwrap().fragment.nodes[0];
+        assert_eq!(updated.charge, 0);
+        assert!(node_attached_electron_symbols(updated).is_empty());
+        assert_eq!(
+            formerly_linked.editable_fragment().unwrap().fragment.nodes[0].charge,
+            1
+        );
+    }
 
     #[test]
     fn default_circled_charge_uses_chemdraw_anchor_inset() {

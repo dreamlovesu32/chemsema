@@ -154,7 +154,7 @@ fn automatic_double_bond_side_for_segment(
     ignored_bond_id: Option<&str>,
 ) -> DoubleBondPlacement {
     if let Some(placement) =
-        ring_double_bond_placement_for_segment(fragment, begin_id, end_id, ignored_bond_id)
+        ring_side_for_segment(fragment, begin_id, end_id, ignored_bond_id)
     {
         return placement;
     }
@@ -221,7 +221,7 @@ fn automatic_double_bond_placement_for_segment_with_tie_breaker(
     tie_break_bond_id: Option<&str>,
 ) -> DoubleBondPlacement {
     if let Some(placement) =
-        ring_double_bond_placement_for_segment(fragment, begin_id, end_id, ignored_bond_id)
+        ring_side_for_segment(fragment, begin_id, end_id, ignored_bond_id)
     {
         return placement;
     }
@@ -334,7 +334,7 @@ fn segment_has_effectively_collinear_neighbor_double_bond(
     })
 }
 
-fn ring_double_bond_placement_for_segment(
+pub(super) fn ring_side_for_segment(
     fragment: &crate::MoleculeFragment,
     begin_id: &str,
     end_id: &str,
@@ -741,7 +741,7 @@ fn replace_with_plain_single_bond_style(bond: &mut Bond) -> bool {
     true
 }
 
-fn replace_with_plain_double_bond_style(bond: &mut Bond, placement: DoubleBondPlacement) -> bool {
+pub(super) fn replace_with_plain_double_bond_style(bond: &mut Bond, placement: DoubleBondPlacement) -> bool {
     bond.order = 2;
     bond.double = Some(DoubleBond {
         placement,

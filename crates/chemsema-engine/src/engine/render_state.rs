@@ -362,6 +362,18 @@ impl Engine {
         bond_ids: &BTreeSet<String>,
         object_ids: &BTreeSet<String>,
     ) -> Vec<RenderPrimitive> {
+        if node_ids.is_empty() && bond_ids.is_empty() && object_ids.len() == 1 {
+            if let Some(preview) = self
+                .chromatography_preview_object()
+                .filter(|object| object_ids.contains(&object.id))
+            {
+                let mut out = Vec::new();
+                if preview.visible {
+                    crate::render::render_scene_object(&mut out, &self.state.document, preview);
+                }
+                return out;
+            }
+        }
         if let Some(preview_document) = self.preview_document() {
             return render_document_targets(&preview_document, node_ids, bond_ids, object_ids);
         }

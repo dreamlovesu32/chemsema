@@ -21,6 +21,7 @@ pub fn parse_bracket_tool_value(value: &str) -> BracketKind {
 pub fn parse_bond_tool_value(value: &str) -> BondVariant {
     match value {
         "double" => BondVariant::Double,
+        "crossed-double" => BondVariant::CrossedDouble,
         "triple" => BondVariant::Triple,
         "dashed" => BondVariant::Dashed,
         "dashed-double" => BondVariant::DashedDouble,

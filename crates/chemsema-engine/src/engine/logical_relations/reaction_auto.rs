@@ -64,7 +64,11 @@ impl Engine {
             changed |= retain_existing(&mut group.member_entity_ids, &entity_exists);
             changed |= retain_existing(&mut group.attachment_node_ids, &|id| node_ids.contains(id));
         }
-        for group in &mut logical.bracketed_groups {
+        let bracket_before = logical.bracketed_groups.len();
+        logical.bracketed_groups.retain_mut(|group| {
+            // Losing the last member of a chemical group must not turn it
+            // into a standalone graphic pair.
+            let was_graphic_pair = group.is_imported_graphic_pair();
             changed |= retain_existing(&mut group.bracket_object_ids, &|id| scene_ids.contains(id));
             changed |= retain_existing(&mut group.bracketed_entity_ids, &entity_exists);
             let attachment_before = group.attachments.len();
@@ -94,7 +98,12 @@ impl Engine {
                 true
             });
             changed |= attachment_before != group.attachments.len();
-        }
+            !group.attachments.is_empty()
+                && (!group.bracketed_entity_ids.is_empty()
+                    || !group.unresolved_bracketed_source_ids.is_empty()
+                    || (was_graphic_pair && group.is_imported_graphic_pair()))
+        });
+        changed |= bracket_before != logical.bracketed_groups.len();
         let alternative_before = logical.alternative_groups.len();
         logical.alternative_groups.retain(|group| {
             !group.member_entity_ids.is_empty()
@@ -102,13 +111,6 @@ impl Engine {
                 || !group.attachment_node_ids.is_empty()
         });
         changed |= alternative_before != logical.alternative_groups.len();
-        let bracket_before = logical.bracketed_groups.len();
-        logical.bracketed_groups.retain(|group| {
-            !group.attachments.is_empty()
-                && (!group.bracketed_entity_ids.is_empty()
-                    || !group.unresolved_bracketed_source_ids.is_empty())
-        });
-        changed |= bracket_before != logical.bracketed_groups.len();
         let logical_ids = logical
             .all_ids()
             .into_iter()
@@ -290,6 +292,23 @@ impl Engine {
     }
 
     fn infer_reaction_steps(&self, axes: &[ReactionArrowAxis]) -> Vec<InferredReactionStep> {
+        if axes.is_empty() {
+            return Vec::new();
+        }
+        let scene_objects = self.state.document.scene_objects();
+        // One molecule object can be assigned to at most one side. Avoid
+        // measuring captions or building the spatial index for a step that
+        // cannot have both a reactant and a product.
+        if scene_objects
+            .iter()
+            .filter(|object| {
+                object.object_type == "molecule" && object.link_policy == LinkPolicy::Auto
+            })
+            .nth(1)
+            .is_none()
+        {
+            return Vec::new();
+        }
         let mut steps = axes
             .iter()
             .map(|axis| {
@@ -307,7 +326,6 @@ impl Engine {
             })
             .collect::<BTreeMap<_, _>>();
 
-        let scene_objects = self.state.document.scene_objects();
         // A document may contain a very large molecule resource but only a
         // handful of page entities. Building the render-derived spatial index
         // in that case walks every atom and bond merely to filter a few scene

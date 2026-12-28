@@ -33,7 +33,7 @@ fn molecule_at(id: &str, resource_id: &str, x: f64, y: f64) -> (SceneObject, (St
             Resource {
                 resource_type: "molecule".to_string(),
                 encoding: "chemical/x-chemsema-fragment+json".to_string(),
-                data: ResourceData::Fragment(fragment),
+                data: ResourceData::fragment(fragment),
                 meta: Value::Null,
             },
         ),
@@ -184,6 +184,34 @@ fn diagonal_arrow_uses_its_local_axis_for_reactant_and_product() {
     let step = &engine.state.document.reaction_schemes[0].steps[0];
     assert_eq!(step.reactant_entity_ids, ["left"]);
     assert_eq!(step.product_entity_ids, ["right"]);
+}
+
+#[test]
+fn reaction_inference_skips_bounds_until_both_sides_are_possible() {
+    let mut engine = Engine::new();
+    let (left, left_resource) = molecule("left", "left_resource", 20.0);
+    let (right, right_resource) = molecule("right", "right_resource", 190.0);
+    engine.state.document.resources.clear();
+    engine
+        .state
+        .document
+        .resources
+        .extend([left_resource, right_resource]);
+    engine.state.document.objects = vec![left, condition_text("above", 110.0, 75.0)];
+    CENTER_QUERIES.with(|count| count.set(0));
+    engine.reconcile_logical_relations_after_document_change();
+    assert_eq!(CENTER_QUERIES.with(|count| count.get()), 0);
+    engine.state.document.objects.push(reaction_arrow());
+    engine.reconcile_logical_relations_after_document_change();
+    assert_eq!(CENTER_QUERIES.with(|count| count.get()), 0);
+    engine.state.document.objects.push(right);
+    assert!(engine.reconcile_logical_relations_after_document_change());
+    assert!(CENTER_QUERIES.with(|count| count.get()) > 0);
+    let step = &engine.state.document.reaction_schemes[0].steps[0];
+    assert_eq!(step.objects_above_arrow, ["above"]);
+    engine.state.document.objects.pop();
+    engine.reconcile_logical_relations_after_document_change();
+    assert!(engine.state.document.reaction_schemes.is_empty());
 }
 
 #[test]

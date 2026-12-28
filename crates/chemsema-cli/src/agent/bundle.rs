@@ -323,12 +323,12 @@ pub(crate) fn parse_subset_format(value: &str) -> Result<String, String> {
     let normalized = value.trim().trim_start_matches('.').to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "ccjs" | "ccjz" | "cdxml" | "cdx" | "sdf"
+        "ccjs" | "ccjz" | "cdxml" | "cdx" | "sdf" | "mol"
     ) {
         Ok(normalized)
     } else {
         Err(format!(
-            "Unsupported bundle --subset-format '{value}'. Expected ccjs, ccjz, cdxml, cdx, or sdf."
+            "Unsupported bundle --subset-format '{value}'. Expected ccjs, ccjz, cdxml, cdx, sdf, or mol."
         ))
     }
 }

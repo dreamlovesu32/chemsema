@@ -232,6 +232,68 @@ impl SpectrumData {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpectrumAxes {
+    pub x_low: f64,
+    pub x_spacing: f64,
+    pub x_type: SpectrumXAxisType,
+    pub x_axis_label: String,
+    pub y_low: f64,
+    pub y_scale: f64,
+    pub y_type: SpectrumYAxisType,
+    pub y_axis_label: String,
+}
+
+impl SpectrumAxes {
+    pub(crate) fn from_spectrum(spectrum: &SpectrumData) -> Self {
+        Self {
+            x_low: spectrum.x_low,
+            x_spacing: spectrum.x_spacing,
+            x_type: spectrum.x_type,
+            x_axis_label: spectrum.x_axis_label.clone(),
+            y_low: spectrum.y_low,
+            y_scale: spectrum.y_scale,
+            y_type: spectrum.y_type,
+            y_axis_label: spectrum.y_axis_label.clone(),
+        }
+    }
+
+    pub(crate) fn can_apply_to(&self, spectrum: &SpectrumData) -> bool {
+        if ![self.x_low, self.x_spacing, self.y_low, self.y_scale]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return false;
+        }
+        if (self.x_low != spectrum.x_low || self.x_spacing != spectrum.x_spacing)
+            && (self.x_spacing == 0.0
+                || !(self.x_low + self.x_spacing * spectrum.data_points.len() as f64).is_finite())
+        {
+            return false;
+        }
+        if self.y_low != spectrum.y_low || self.y_scale != spectrum.y_scale {
+            return self.y_scale != 0.0
+                && spectrum
+                    .data_points
+                    .iter()
+                    .all(|point| (self.y_low + point * self.y_scale).is_finite());
+        }
+        true
+    }
+
+    pub(crate) fn apply_to(self, spectrum: &mut SpectrumData) {
+        spectrum.x_low = self.x_low;
+        spectrum.x_spacing = self.x_spacing;
+        spectrum.x_type = self.x_type;
+        spectrum.x_axis_label = self.x_axis_label;
+        spectrum.y_low = self.y_low;
+        spectrum.y_scale = self.y_scale;
+        spectrum.y_type = self.y_type;
+        spectrum.y_axis_label = self.y_axis_label;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

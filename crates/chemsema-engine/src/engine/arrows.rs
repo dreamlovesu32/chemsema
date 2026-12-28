@@ -268,12 +268,11 @@ impl Engine {
             return;
         };
         self.state.overlay.preview = None;
-        let end = if drag.has_dragged {
-            drag.end
-                .unwrap_or_else(|| arrow_drag_end(drag.start, event.point(), event.alt_key))
-        } else {
+        let point = event.point();
+        if !drag.has_dragged && drag.start.distance(point) < DRAG_START_THRESHOLD {
             return;
-        };
+        }
+        let end = arrow_drag_end(drag.start, point, event.alt_key);
         if drag.start.distance(end) <= crate::EPSILON {
             return;
         }
@@ -321,6 +320,7 @@ impl Engine {
         let object_id = self.next_id("obj_line");
         let object = self.arrow_scene_object(start, end, object_id.clone(), style_id);
         self.state.document.objects.push(object);
+        self.attach_new_object_to_cell(start, object_id.clone());
         self.note_pending_select_target(PendingSelectTarget::GraphicObject(object_id.clone()));
         Some(object_id)
     }
@@ -501,6 +501,53 @@ impl Engine {
             engine.apply_arrow_options_to_selection_untracked(
                 variant, head_size, curve, head_style, tail_style, bold, no_go,
             )
+        })
+    }
+
+    fn swappable_arrowheads(&self, id: &str) -> Option<(ArrowEndpointStyle, ArrowEndpointStyle)> {
+        let document = &self.state.document;
+        let object = document.find_scene_object(id)?;
+        if object.object_type != "line" || document.scene_object_is_effectively_locked(id) {
+            return None;
+        }
+        let head = crate::line_object_endpoint_style(object, "head", "end");
+        let tail = crate::line_object_endpoint_style(object, "tail", "start");
+        (head != tail).then_some((head, tail))
+    }
+
+    pub(super) fn can_swap_arrowheads(&self) -> bool {
+        self.state
+            .selection
+            .arrow_objects
+            .iter()
+            .any(|id| self.swappable_arrowheads(id).is_some())
+    }
+
+    pub fn swap_selected_arrowheads(&mut self) -> bool {
+        let changes: Vec<_> = self
+            .state
+            .selection
+            .arrow_objects
+            .iter()
+            .filter_map(|id| self.swappable_arrowheads(id).map(|ends| (id.clone(), ends)))
+            .collect();
+        if changes.is_empty() {
+            return false;
+        }
+        let object_ids = changes.iter().map(|(id, _)| id.clone()).collect();
+        self.with_command(EditorCommand::SwapArrowheads { object_ids }, |engine| {
+            engine.push_undo_snapshot();
+            let mut changed = false;
+            for (id, (head, tail)) in changes {
+                changed |= update_arrow_object_endpoint_styles(engine, &id, Some(tail), Some(head));
+            }
+            if !changed {
+                engine.undo_stack.pop();
+                return false;
+            }
+            engine.state.overlay.hover_arrow = None;
+            engine.state.overlay.hover_shape = None;
+            true
         })
     }
 

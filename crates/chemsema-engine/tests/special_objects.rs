@@ -9,6 +9,31 @@ mod support;
 use support::read_optional_cdxml_fixture;
 
 #[test]
+fn cdx_export_explicitly_rejects_gel_electrophoresis_for_both_public_paths() {
+    let cdxml = r#"<CDXML><page id="1">
+        <gepplate id="2" BoundingBox="0 0 120 180" StartRange="0" EndRange="1">
+          <geplane id="3" LabelText="1">
+            <gepband id="4" BandValue="0.5" Width="655360" Height="196608"/>
+          </geplane>
+        </gepplate>
+      </page></CDXML>"#;
+    let document = parse_cdxml_document(cdxml, None).expect("gel CDXML imports");
+    assert!(document
+        .scene_objects()
+        .iter()
+        .any(|object| object.payload.gel_electrophoresis.is_some()));
+
+    for result in [
+        document_to_cdx(&document),
+        chemsema_engine::cdxml_to_cdx(cdxml),
+    ] {
+        let error = result.expect_err("CDX must not silently discard a gel plate");
+        assert!(error.contains("gel electrophoresis"), "{error}");
+        assert!(error.contains("CCJS or CDXML"), "{error}");
+    }
+}
+
+#[test]
 fn parse_cdxml_imports_rest_fixture_special_bonds_and_table() {
     let Some(cdxml) = read_optional_cdxml_fixture("rest.cdxml") else {
         return;
@@ -120,6 +145,176 @@ fn parse_cdxml_imports_rest_fixture_special_bonds_and_table() {
             ..
         } if object_id == "obj_shape_tlc_001"
     )));
+}
+
+#[test]
+fn gel_scale_uses_physical_line_width_and_preserves_external_axis_metadata() {
+    let cdxml = read_optional_cdxml_fixture("gel-electrophoresis.cdxml")
+        .expect("gel electrophoresis fixture")
+        .replace("AxisWidth=\"1\"", "AxisWidth=\"711.5\"");
+    let document = parse_cdxml_document(&cdxml, Some("chemdraw-axis-width"))
+        .expect("a real ChemDraw axis-width value should parse");
+    let plate = document
+        .objects
+        .iter()
+        .find(|object| object.payload.gel_electrophoresis.is_some())
+        .expect("native gel plate");
+    let gel = plate
+        .payload
+        .gel_electrophoresis
+        .as_ref()
+        .expect("typed gel data");
+    let scale_lines = render_document(&document)
+        .into_iter()
+        .filter_map(|primitive| match primitive {
+            RenderPrimitive::Path {
+                object_id: Some(id),
+                stroke_width,
+                ..
+            } if id == plate.id => Some(stroke_width),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!scale_lines.is_empty(), "gel scale must be rendered");
+    assert!(scale_lines.into_iter().all(|width| width <= gel.line_width));
+    assert!(document_to_cdxml(&document).contains("AxisWidth=\"711.5\""));
+}
+
+#[test]
+fn cdxml_gel_marker_cache_does_not_create_independent_text_or_arrows() {
+    let marker = r#"<marker TagType="Unknown" Name="marker">
+        <t p="106.50 80.80" BoundingBox="104.45 74.56 121.10 81.56"><s>1.88</s></t>
+        <arrow BoundingBox="104.45 79.51 107.84 81.56" FillType="None"
+            ArrowheadType="Solid" Head3D="107.67 79.98 0" Tail3D="104.62 81.10 0"/>
+    </marker>"#;
+    let source = format!(
+        r#"<CDXML><page id="1">
+        <gepplate id="10" BoundingBox="60 60 180 200" UnitID="1" StartRange="10" EndRange="100">
+          {marker}<geplane id="11">
+            <gepband id="12" BandValue="75" ShowValue="yes">{marker}</gepband>
+          </geplane>
+          <marker TagType="Unknown" Name="authored"><t p="140 95"><s>Gel note</s></t></marker>
+        </gepplate>
+        <marker TagType="Unknown" Name="marker"><t p="200 80"><s>Page note</s></t></marker>
+        </page></CDXML>"#
+    );
+    let document = parse_cdxml_document(&source, None).expect("gel imports");
+    assert_eq!(
+        document.objects.len(),
+        3,
+        "the plate and the two authored texts"
+    );
+    let plate = document
+        .objects
+        .iter()
+        .find(|object| object.payload.gel_electrophoresis.is_some())
+        .unwrap();
+    for caption in ["Gel note", "Page note"] {
+        assert!(
+            document.objects.iter().any(|object| {
+                object
+                    .payload
+                    .extra
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(caption)
+            }),
+            "authored caption must remain editable: {caption}"
+        );
+    }
+    let primitives = render_document(&document);
+    let labels = primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            RenderPrimitive::Text {
+                text, object_id, ..
+            } if text == "1.88" => Some(object_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(labels, vec![&Some(plate.id.clone())]);
+}
+
+#[test]
+fn cdxml_gel_plate_uses_its_page_background_when_opaque() {
+    for (transparency, expected_fill) in [("", "#ff0000"), ("Transparent=\"yes\"", "none")] {
+        let source = format!(
+            r#"<CDXML bgcolor="2"><colortable><color r="1" g="0" b="0"/></colortable>
+            <page id="1"><gepplate id="10" BoundingBox="60 60 180 200" {transparency}/>
+            </page></CDXML>"#
+        );
+        let document = parse_cdxml_document(&source, None).expect("gel imports");
+        assert!(
+            render_document(&document).iter().any(|primitive| matches!(
+                primitive, RenderPrimitive::Polygon { fill, .. } if fill == expected_fill
+            )),
+            "expected the imported gel plate to use {expected_fill}"
+        );
+    }
+}
+
+#[test]
+fn mass_scale_gel_uses_the_native_wells_band_contours_and_hit_centers() {
+    let source = r#"<CDXML><colortable><color r="1" g="0" b="0"/></colortable><page id="1">
+        <gepplate id="10" TopLeft="72 68" TopRight="222 68" BottomRight="222 208"
+          BottomLeft="72 208" UnitID="1" StartRange="10" EndRange="100"
+          Transparent="yes" LineWidth="1">
+          <geplane id="11"><gepband id="12" BandValue="75" Width="786432"
+            Height="196608" ShowValue="yes" color="2"/></geplane>
+          <geplane id="13"><gepband id="14" BandValue="65" Width="786432"
+            Height="196608" CurveType="128"/></geplane>
+          <geplane id="15"><gepband id="16" BandValue="55" Width="786432"
+            Height="196608" CurveType="0"/></geplane>
+        </gepplate>
+        </page></CDXML>"#;
+    let document = parse_cdxml_document(source, None).expect("native gel imports");
+    let primitives = render_document(&document);
+    let outline = primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            RenderPrimitive::Polygon { points, fill, .. } if fill == "none" => Some(points),
+            _ => None,
+        })
+        .expect("transparent gel retains its outline");
+    let bottom_edges = outline
+        .iter()
+        .filter(|point| (point.y - 75.5).abs() < 0.001)
+        .map(|point| point.x - 72.0)
+        .collect::<Vec<_>>();
+    for (actual, expected) in bottom_edges
+        .iter()
+        .zip([23.3333, 53.3333, 60.0, 90.0, 96.6667, 126.6667])
+    {
+        assert!((actual - expected).abs() < 0.001);
+    }
+    assert_eq!(bottom_edges.len(), 6, "each well has a 30 pt bottom edge");
+    let (_, bounds) = primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            RenderPrimitive::Path {
+                stroke,
+                stroke_width,
+                points,
+                ..
+            } if stroke == "#ff0000" => Some((stroke_width, points)),
+            _ => None,
+        })
+        .expect("an omitted curve type renders a colored outline");
+    assert!((bounds[1].x - bounds[0].x - 13.0).abs() < 0.001);
+    assert!((bounds[2].y - bounds[0].y - 4.0).abs() < 0.001);
+    assert!(primitives.iter().any(|primitive| matches!(
+        primitive, RenderPrimitive::Text { text, fill, .. }
+          if text == "1.88" && fill.as_deref() == Some("#ff0000")
+    )));
+    let mut engine = Engine::new();
+    engine
+        .load_cdxml_document(source)
+        .expect("native gel loads");
+    let hit = engine
+        .tlc_spot_hit_test(Point::new(110.333333, 90.805))
+        .expect("native band hits");
+    assert_eq!(hit.lane_index, 0);
+    assert!((hit.center.x - 110.333333).abs() < 0.001);
 }
 
 #[test]
@@ -323,6 +518,51 @@ fn plasmid_map_import_render_and_export_are_native() {
             .map(|marker| marker.position)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn native_gel_units_share_logarithmic_band_geometry() {
+    let original = read_optional_cdxml_fixture("gel-electrophoresis.cdxml")
+        .expect("gel electrophoresis fixture");
+    for (unit, axis, caption, tick) in [
+        (1, "log(Mass/kDa)", "1.88", "1.60"),
+        (2, "Mass(kDa)", "75 kDa", "40"),
+        (3, "Distance", "0.12", "0.40"),
+    ] {
+        let mut engine = Engine::new();
+        let cdxml = original.replace("UnitID=\"0\"", &format!("UnitID=\"{unit}\""));
+        engine.load_cdxml_document(&cdxml).expect("native gel");
+        let primitives = render_document(&engine.state().document);
+        let labels = primitives
+            .iter()
+            .filter_map(|primitive| match primitive {
+                RenderPrimitive::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            labels.contains(&axis),
+            "missing axis for unit {unit}: {labels:?}"
+        );
+        assert!(
+            labels.contains(&caption),
+            "missing band value for unit {unit}"
+        );
+        assert!(labels.contains(&tick), "missing scale tick for unit {unit}");
+        let plate_top = 60.0;
+        let plate_height = 140.0;
+        let migration_height = plate_height - 17.5;
+        let y_for_band = |value: f64| plate_top + 7.5 + migration_height * (2.0 - value.log10());
+        let x = 100.0;
+        let begin = engine
+            .begin_tlc_spot_drag(Point::new(x, y_for_band(75.0)))
+            .expect("rendered native band is hit at its log value");
+        assert!((begin.center.y - y_for_band(75.0)).abs() < 0.02);
+        let moved = engine
+            .finish_tlc_spot_drag(Point::new(x, y_for_band(50.0)))
+            .expect("native band drag");
+        assert!((moved.rf - 50.0).abs() < 0.02, "{moved:?}");
+    }
 }
 
 #[test]
@@ -888,4 +1128,193 @@ fn imported_fragment_bond<'a>(
         })
         .and_then(|fragment| fragment.bonds.iter().find(|bond| bond.id == bond_id))
         .unwrap_or_else(|| panic!("bond {bond_id} missing from fragment {fragment_ref}"))
+}
+
+#[test]
+fn plasmid_export_preserves_arc_and_arrow_end_across_origin() {
+    let source = include_str!("fixtures/cdxml/plasmid-map.cdxml");
+    for (start, end, sweep, head_is_right) in [
+        (1000, 11000, 300.0, true),
+        (11000, 1000, 60.0, false),
+        (3001, 9001, 180.0, true),
+    ] {
+        let input = source
+            .replace("RegionStart=\"1000\"", &format!("RegionStart=\"{start}\""))
+            .replace("RegionEnd=\"11000\"", &format!("RegionEnd=\"{end}\""));
+        let document = parse_cdxml_document(&input, None).unwrap();
+        let binary = document_to_cdx(&document).unwrap();
+        for xml in [
+            document_to_cdxml(&document),
+            chemsema_engine::cdx_to_cdxml(&binary).unwrap(),
+        ] {
+            let region = xml
+                .split_once("<plasmidregion")
+                .unwrap()
+                .1
+                .split_once('>')
+                .unwrap()
+                .0;
+            let attribute = |key: &str| {
+                let prefix = format!("{key}=\"");
+                region
+                    .split_once(&prefix)
+                    .unwrap()
+                    .1
+                    .split_once('"')
+                    .unwrap()
+                    .0
+            };
+            let x = |key| {
+                attribute(key)
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            assert_eq!(attribute("AngularSize").parse::<f64>().unwrap(), sweep);
+            assert_eq!(attribute("ArrowheadTail"), "Full");
+            assert_eq!(x("Head3D") > x("Center3D"), head_is_right);
+            assert_eq!(x("Tail3D") < x("Center3D"), head_is_right);
+        }
+    }
+}
+
+#[test]
+fn plasmid_marker_text_survives_indented_cdxml_and_repeated_cdx_reopen() {
+    let source = include_str!("fixtures/cdxml/plasmid-map.cdxml").replace(
+        r#"><s font="3" size="12" color="0">1000</s></t>"#,
+        ">\n  <s font=\"3\"> ori </s>\n  <s font=\"3\"> A </s>\n</t>",
+    );
+    let mut document = parse_cdxml_document(&source, None).unwrap();
+    for step in 0..=4 {
+        let map = document
+            .scene_objects()
+            .into_iter()
+            .find_map(|o| o.payload.plasmid_map.as_ref())
+            .unwrap();
+        assert_eq!(map.markers[0].label, " ori  A ", "step {step}");
+        assert_eq!(map.markers[1].label, "11000", "step {step}");
+        if step < 4 {
+            document = if step % 2 == 0 {
+                parse_cdx_document(&document_to_cdx(&document).unwrap(), None).unwrap()
+            } else {
+                parse_cdxml_document(&document_to_cdxml(&document), None).unwrap()
+            };
+        }
+    }
+}
+
+#[test]
+fn plasmid_markers_keep_distinct_owners_at_the_same_position() {
+    let input = include_str!("fixtures/cdxml/plasmid-map.cdxml").replace(
+        "</plasmidregion></plasmidmap>",
+        r#"</plasmidregion>
+        <plasmidregion id="20" RegionStart="11000" RegionEnd="1000">
+            <plasmidmarker id="21" Value="1000"><t><s>wrapped</s></t></plasmidmarker>
+        </plasmidregion>
+        <plasmidmarker id="22" Value="1000"><t><s>free</s></t></plasmidmarker>
+        </plasmidmap>"#,
+    );
+    let doc = parse_cdxml_document(&input, None).unwrap();
+    let xml = parse_cdxml_document(&document_to_cdxml(&doc), None).unwrap();
+    let cdx = parse_cdx_document(&document_to_cdx(&doc).unwrap(), None).unwrap();
+    for document in [doc, xml, cdx] {
+        let map = document
+            .scene_objects()
+            .into_iter()
+            .find_map(|o| o.payload.plasmid_map.as_ref())
+            .unwrap();
+        map.validate().unwrap();
+        assert_eq!(map.markers.len(), 4);
+        for (label, expected) in [
+            ("1000", Some(1000)),
+            ("11000", Some(1000)),
+            ("wrapped", Some(11000)),
+            ("free", None),
+        ] {
+            let marker = map.markers.iter().find(|m| m.label == label).unwrap();
+            let owner = marker
+                .region_id
+                .as_ref()
+                .map(|id| map.regions.iter().find(|r| &r.id == id).unwrap().start);
+            assert_eq!(owner, expected, "{label}");
+        }
+        let mut invalid = map.clone();
+        invalid.markers[0].region_id = Some("missing".into());
+        assert!(invalid.validate().is_err());
+    }
+}
+
+#[test]
+fn gel_alpha_roundtrip_keeps_nearly_invisible_bands_translucent() {
+    let xml = include_str!("fixtures/cdxml/gel-electrophoresis.cdxml");
+    let mut doc = parse_cdxml_document(xml, None).unwrap();
+    for alpha in [0.0, 1.0 / 65535.0, 0.00001526, 0.0001, 0.5, 1.0] {
+        let gel = doc
+            .objects
+            .iter_mut()
+            .find_map(|o| o.payload.gel_electrophoresis.as_mut())
+            .unwrap();
+        gel.alpha = alpha;
+        gel.lanes[0].bands[0].alpha = alpha;
+        let mut saved = document_to_cdxml(&doc);
+        for _ in 0..3 {
+            let copy = parse_cdxml_document(&saved, None).unwrap();
+            let gel = copy
+                .objects
+                .iter()
+                .find_map(|o| o.payload.gel_electrophoresis.as_ref())
+                .unwrap();
+            for actual in [gel.alpha, gel.lanes[0].bands[0].alpha] {
+                assert!(
+                    (actual - alpha).abs() <= 0.5 / 65535.0 + 1e-12,
+                    "{alpha} became {actual}"
+                );
+            }
+            saved = document_to_cdxml(&copy);
+        }
+    }
+}
+
+#[test]
+fn tlc_and_plasmid_alpha_roundtrip_accepts_both_cdxml_scales() {
+    let tlc = r#"<CDXML><page id="1"><tlcplate id="2" TopLeft="10 10" TopRight="110 10" BottomLeft="10 110" BottomRight="110 110" alpha="0.00001526"><tlclane id="3"><tlcspot id="4" Rf="0.5" alpha="0.00001526" Width="327680" Height="327680"/></tlclane></tlcplate></page></CDXML>"#;
+    let map = include_str!("fixtures/cdxml/plasmid-map.cdxml").replacen(
+        "<plasmidregion",
+        r#"<plasmidregion alpha="0.00001526""#,
+        1,
+    );
+    for (raw, expected) in [
+        ("0.00001526", 0.00001526),
+        ("0.5", 0.5),
+        ("1", 1.0),
+        ("32768", 32768.0 / 65535.0),
+        ("65535", 1.0),
+    ] {
+        for (xml, is_map) in [(tlc, false), (map.as_str(), true)] {
+            let mut doc = parse_cdxml_document(&xml.replace("0.00001526", raw), None).unwrap();
+            for _ in 0..3 {
+                doc = parse_cdxml_document(&document_to_cdxml(&doc), None).unwrap();
+                if is_map {
+                    let map = doc
+                        .objects
+                        .iter()
+                        .find_map(|o| o.payload.plasmid_map.as_ref())
+                        .unwrap();
+                    assert!((map.regions[0].alpha - expected).abs() < 1e-12);
+                } else {
+                    let plate = doc
+                        .objects
+                        .iter()
+                        .find(|o| o.payload.extra.contains_key("lanes"))
+                        .unwrap();
+                    let fields = &plate.payload.extra;
+                    for value in [&fields["alpha"], &fields["lanes"][0]["spots"][0]["alpha"]] {
+                        assert!((value.as_f64().unwrap() - expected).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+    }
 }

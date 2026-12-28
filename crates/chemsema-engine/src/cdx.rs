@@ -64,11 +64,21 @@ pub fn document_to_cdx(document: &ChemSemaDocument) -> Result<Vec<u8>, String> {
     let cdxml = document_to_cdxml(document);
     let mut root = crate::cdxml::parse_xml_tree(&cdxml)?;
     normalize_compressed_embedded_payloads_for_cdx(&mut root)?;
-    let source = document.interchange.get("cdx").map(|source| &source.root);
+    // Binary passthrough must obey the same graph membership as the XML
+    // projection, including after undo/redo. Keep the original for history.
+    let mut binary_source = document.interchange.get("cdx").map(|s| s.root.clone());
+    if let Some(root) = binary_source.as_mut() {
+        crate::cdxml::retain_live_fragment_sources(root, document);
+    }
+    let source = binary_source.as_ref();
     if let Some(source) = source {
         overlay_unmodeled_cdx_values(&mut root, source);
     }
-    CdxWriter::new(source).write(&root)
+    let mut writer = CdxWriter::new(source);
+    if let Some(source) = source.filter(|_| document.scene_objects().iter().any(|o| o.payload.table.is_some())) {
+        writer.moved = moved_page_sources(source, &root);
+    }
+    writer.write(&root)
 }
 
 fn normalize_compressed_embedded_payloads_for_cdx(
@@ -185,6 +195,59 @@ struct CdxTextRun {
     color: u16,
 }
 
+// ChemDraw 22.2 writes plate ranges and band values as integers. Restrict
+// these mappings to their owners so other drawing objects keep their codecs.
+fn decode_plate_property(
+    owner: &str,
+    tag: u16,
+    data: &[u8],
+) -> Result<Option<(&'static str, String)>, String> {
+    let invalid = || {
+        format!(
+            "invalid CDX {owner} property {tag:#06x} ({} bytes)",
+            data.len()
+        )
+    };
+    let int = || -> Result<i32, String> {
+        Ok(i32::from_le_bytes(data.try_into().map_err(|_| invalid())?))
+    };
+    let short = || -> Result<u16, String> {
+        Ok(u16::from_le_bytes(data.try_into().map_err(|_| invalid())?))
+    };
+    let implied = || -> Result<String, String> {
+        if !data.is_empty() {
+            return Err(invalid());
+        }
+        Ok("yes".to_string())
+    };
+    Ok(Some(match (owner, tag) {
+        ("gepplate", 0x0AA4) => ("ShowBorders", implied()?),
+        ("gepplate", 0x0AB3) => ("ShowScale", implied()?),
+        ("gepplate", 0x0AB4) => ("UnitID", int()?.to_string()),
+        ("gepplate", 0x0AB5) => ("StartRange", int()?.to_string()),
+        ("gepplate", 0x0AB6) => ("EndRange", int()?.to_string()),
+        ("gepplate", 0x0ABA) => {
+            let width = f64::from_le_bytes(data.try_into().map_err(|_| invalid())?);
+            if !width.is_finite() {
+                return Err(invalid());
+            }
+            ("AxisWidth", width.to_string())
+        }
+        ("gepband", 0x0812 | 0x0813) => {
+            let name = if tag == 0x0812 { "Width" } else { "Height" };
+            (name, (f64::from(int()?) / CDX_COORD_FACTOR).to_string())
+        }
+        ("gepband", 0x0AB7) => ("ShowValue", implied()?),
+        ("gepband", 0x0AB8) => ("BandValue", int()?.to_string()),
+        ("gepband", 0x0A08) => ("CurveType", short()?.to_string()),
+        ("gepplate" | "gepband" | "tlcplate" | "tlcspot", 0x0306) => {
+            // Avoid interpreting one 16-bit opacity step as fully opaque.
+            ("alpha", (f64::from(short()?) / 65535.0).to_string())
+        }
+        _ => return Ok(None),
+    }))
+}
+
 fn decode_plasmid_property(
     object_name: &str,
     tag: u16,
@@ -223,6 +286,66 @@ fn encode_plasmid_property(
     };
     let numeric = value.parse::<i32>().ok()?;
     Some((tag, numeric.to_le_bytes().to_vec()))
+}
+
+// ObjectTag_Value is polymorphic. Plasmid markers reuse its tag for an
+// integer coordinate, so only apply this codec to objecttag children.
+fn decode_object_tag_value(kind: Option<&str>, data: &[u8]) -> Result<Option<String>, String> {
+    let value = match crate::ObjectTagType::from_cdxml(kind) {
+        crate::ObjectTagType::Long => i32::from_le_bytes(
+            data.try_into()
+                .map_err(|_| "invalid CDX Long object tag length")?,
+        )
+        .to_string(),
+        crate::ObjectTagType::Double => {
+            let v = f64::from_le_bytes(
+                data.try_into()
+                    .map_err(|_| "invalid CDX Double object tag length")?,
+            );
+            if !v.is_finite() {
+                return Err("non-finite CDX Double object tag".into());
+            }
+            v.to_string()
+        }
+        crate::ObjectTagType::String => {
+            // Unformatted bytes, without a CDXString style table. Leave
+            // unfamiliar encodings in the raw interchange record.
+            let Ok(text) = std::str::from_utf8(data) else {
+                return Ok(None);
+            };
+            if text
+                .chars()
+                .any(|c| c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
+            {
+                return Ok(None);
+            }
+            text.to_owned()
+        }
+        crate::ObjectTagType::Unknown => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+fn encode_object_tag_value(kind: Option<&str>, value: &str) -> Result<Vec<u8>, String> {
+    match crate::ObjectTagType::from_cdxml(kind) {
+        crate::ObjectTagType::Long => Ok(value
+            .parse::<i32>()
+            .map_err(|_| "invalid CDX Long object tag")?
+            .to_le_bytes()
+            .to_vec()),
+        crate::ObjectTagType::Double => {
+            let v = value
+                .parse::<f64>()
+                .map_err(|_| "invalid CDX Double object tag")?;
+            if !v.is_finite() {
+                return Err("non-finite CDX Double object tag".into());
+            }
+            Ok(v.to_le_bytes().to_vec())
+        }
+        crate::ObjectTagType::String | crate::ObjectTagType::Unknown => {
+            Ok(value.as_bytes().to_vec())
+        }
+    }
 }
 
 struct CdxReader<'a> {
@@ -296,6 +419,17 @@ impl<'a> CdxReader<'a> {
             });
             self.apply_property(&mut node, tag, data)?;
         }
+        // Read after the complete property list: Value can precede TagType.
+        if node.name == "objecttag" {
+            if let Some(raw) = node.properties.iter().rev().find(|p| p.tag == 0x0D05) {
+                if let Some(value) = decode_object_tag_value(
+                    node.attrs.get("TagType").map(String::as_str),
+                    &raw.data,
+                )? {
+                    node.attrs.insert("Value".into(), value);
+                }
+            }
+        }
         // UTF8Text is itself a styled CDXString, with its own byte offsets.
         // ChemDraw uses it in preference to the platform-encoded Text mirror.
         // Resolve after all properties so file order cannot change the result.
@@ -312,6 +446,13 @@ impl<'a> CdxReader<'a> {
     }
 
     fn apply_property(&mut self, node: &mut CdxNode, tag: u16, data: &[u8]) -> Result<(), String> {
+        if node.name == "objecttag" && tag == 0x0D05 {
+            return Ok(());
+        }
+        if let Some((name, value)) = decode_plate_property(&node.name, tag, data)? {
+            node.attrs.insert(name.to_string(), value);
+            return Ok(());
+        }
         if let Some((name, value)) = decode_plasmid_property(&node.name, tag, data) {
             node.attrs.insert(name.to_string(), value);
             return Ok(());
@@ -569,7 +710,43 @@ impl CdxmlWriter {
     }
 }
 
+// Cell pages and the canvas share a document-wide object ID space.
+// Retain the original binary fields only at the object's current location.
+fn moved_page_sources<'a>(
+    source: &'a InterchangeObject,
+    generated: &crate::cdxml::XmlNode,
+) -> BTreeMap<String, &'a InterchangeObject> {
+    fn locations(node: &crate::cdxml::XmlNode, pages: &mut BTreeMap<String, String>) {
+        for child in &node.children {
+            if node.name == "page" && matches!(child.name.as_str(), "fragment" | "graphic" | "arrow" | "t") {
+                if let Some(id) = child.attr("id") {
+                    pages.insert(id.to_owned(), node.attr("id").unwrap_or_default().to_owned());
+                }
+            }
+            locations(child, pages);
+        }
+    }
+    fn find<'a>(node: &'a InterchangeObject, pages: &BTreeMap<String, String>, moved: &mut BTreeMap<String, &'a InterchangeObject>) {
+        for child in &node.children {
+            if node.name == "page" {
+                if let Some(id) = &child.id {
+                    if pages.get(id).is_some_and(|page| page != node.id.as_deref().unwrap_or_default()) {
+                        moved.insert(id.clone(), child);
+                    }
+                }
+            }
+            find(child, pages, moved);
+        }
+    }
+    let mut pages = BTreeMap::new();
+    locations(generated, &mut pages);
+    let mut moved = BTreeMap::new();
+    find(source, &pages, &mut moved);
+    moved
+}
+
 struct CdxWriter<'a> {
+    moved: BTreeMap<String, &'a InterchangeObject>,
     next_id: u32,
     source: Option<&'a InterchangeObject>,
 }
@@ -577,6 +754,7 @@ struct CdxWriter<'a> {
 impl<'a> CdxWriter<'a> {
     fn new(source: Option<&'a InterchangeObject>) -> Self {
         Self {
+            moved: BTreeMap::new(),
             next_id: 5000,
             source,
         }
@@ -597,21 +775,137 @@ impl<'a> CdxWriter<'a> {
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
         let Some(tag) = object_tag(&node.name) else {
+            match node.name.as_str() {
+                "stoichiometrygrid" | "sgcomponent" => {
+                    return Err(
+                        "CDX has no verified StoichiometryGrid object or property tags; save as CCJS or CDXML"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
             return Ok(());
         };
         write_u16(out, tag);
         write_u32(out, self.xml_id(node));
         let mut written_properties = BTreeSet::new();
 
+        if node.name == "objecttag"
+            && node.attr("Value").is_some()
+            && matches!(node.attr("TagType"), None | Some("Unknown"))
+        {
+            write_property(out, 0x0D00, &3i16.to_le_bytes());
+            written_properties.insert(0x0D00);
+        }
         for (key, value) in &node.attrs {
-            if key == "id" {
+            if key == "id" || (node.name == "t" && key == "UTF8Text") {
                 continue;
+            }
+            if node.name == "objecttag" {
+                if key == "TagType" && written_properties.contains(&0x0D00) {
+                    continue;
+                }
+                if key == "Value" {
+                    let bytes = encode_object_tag_value(node.attr("TagType"), value)?;
+                    write_property(out, 0x0D05, &bytes);
+                    written_properties.insert(0x0D05);
+                    continue;
+                }
             }
             if node.name == "spectrum" && matches!(key.as_str(), "YLow" | "YScale") {
                 // YLow/YScale are the CDXML storage transform. CDX stores the
                 // decoded double array directly, as ChemDraw's own writer does.
                 continue;
             }
+            if matches!(node.name.as_str(), "gepplate" | "geplane" | "gepband") {
+                let invalid = || {
+                    format!("Cannot encode gel electrophoresis {key}={value} in CDX; save as CCJS or CDXML")
+                };
+                let number = || {
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(invalid)
+                };
+                // ChemDraw stores axis and band values as signed integers. Never
+                // truncate a fractional band into a different experimental value.
+                let integer = || -> Result<Vec<u8>, String> {
+                    let x = number()?;
+                    if x != f64::from(x as i32) {
+                        return Err(invalid());
+                    }
+                    Ok((x as i32).to_le_bytes().to_vec())
+                };
+                let property = match (node.name.as_str(), key.as_str()) {
+                    ("gepplate", "UnitID") => Some((0x0AB4, integer()?)),
+                    ("gepplate", "StartRange") => Some((0x0AB5, integer()?)),
+                    ("gepplate", "EndRange") => Some((0x0AB6, integer()?)),
+                    ("gepplate", "AxisWidth") => Some((0x0ABA, number()?.to_le_bytes().to_vec())),
+                    ("gepband", "BandValue") => Some((0x0AB8, integer()?)),
+                    ("gepband", "CurveType") => Some((
+                        0x0A08,
+                        value
+                            .parse::<u16>()
+                            .map_err(|_| invalid())?
+                            .to_le_bytes()
+                            .to_vec(),
+                    )),
+                    ("gepband", "Width" | "Height") => {
+                        Some((if key == "Width" { 0x0812 } else { 0x0813 }, integer()?))
+                    }
+                    ("gepplate", "ShowBorders" | "ShowScale") | ("gepband", "ShowValue") => {
+                        let tag = match key.as_str() {
+                            "ShowBorders" => 0x0AA4,
+                            "ShowScale" => 0x0AB3,
+                            _ => 0x0AB7,
+                        };
+                        written_properties.insert(tag);
+                        match value.as_str() {
+                            "yes" | "true" | "1" => write_property(out, tag, &[]),
+                            "no" | "false" | "0" => (),
+                            _ => return Err(invalid()),
+                        }
+                        continue;
+                    }
+                    (_, "LabelText") if !value.is_empty() => return Err(invalid()),
+                    (_, "LabelsAngle") if number()? != 0.0 => return Err(invalid()),
+                    _ => None,
+                };
+                if let Some((tag, bytes)) = property {
+                    write_property(out, tag, &bytes);
+                    written_properties.insert(tag);
+                    continue;
+                }
+            }
+            if matches!(
+                node.name.as_str(),
+                "tlcplate" | "tlcspot" | "gepplate" | "gepband"
+            ) && key == "alpha"
+            {
+                // ChemDraw's native plate opacity uses an unsigned 16-bit
+                // fraction. Older ChemSema records used 0x0303 instead.
+                let alpha = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=65535.0).contains(v))
+                    .ok_or_else(|| format!("invalid plate or feature alpha: {value}"))?;
+                let scaled = if alpha <= 1.0 { alpha * 65535.0 } else { alpha };
+                write_property(out, 0x0306, &(scaled.round() as u16).to_le_bytes());
+                written_properties.extend([0x0303, 0x0306]);
+                continue;
+            }
+            let spot_extent =
+                if node.name == "tlcspot" && matches!(key.as_str(), "Width" | "Height") {
+                    // The TLC CDXML writer emits these two extents as fixed-point integers.
+                    // The binary coordinate encoder takes printing points.
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .map(|raw| crate::cdxml::normalize_tlc_spot_extent(raw).to_string())
+                } else {
+                    None
+                };
             let spectrum_enum_value = if node.name == "spectrum" {
                 match key.as_str() {
                     "Class" => Some(
@@ -634,12 +928,12 @@ impl<'a> CdxWriter<'a> {
             } else {
                 None
             };
-            if let Some((prop_tag, bytes)) = encode_plasmid_property(
-                &node.name,
-                key,
-                spectrum_enum_value.as_deref().unwrap_or(value),
-            )
-            .or_else(|| encode_property(key, spectrum_enum_value.as_deref().unwrap_or(value)))
+            let value = spot_extent
+                .as_deref()
+                .or(spectrum_enum_value.as_deref())
+                .unwrap_or(value);
+            if let Some((prop_tag, bytes)) = encode_plasmid_property(&node.name, key, value)
+                .or_else(|| encode_property(key, value))
             {
                 write_property(out, prop_tag, &bytes);
                 written_properties.insert(prop_tag);
@@ -658,8 +952,23 @@ impl<'a> CdxWriter<'a> {
         }
 
         if node.name == "t" {
-            write_property(out, 0x0700, &encode_cdx_string(node));
+            let styled = encode_cdx_string(node);
+            write_property(out, 0x0700, &styled);
             written_properties.insert(0x0700);
+            if let Some(text) = node.attr("UTF8Text") {
+                let run_text = node
+                    .direct_children("s")
+                    .map(|run| run.full_text())
+                    .collect::<String>();
+                // Readers such as ChemDraw prefer UTF8Text. Give that mirror
+                // the styled runs when their byte offsets belong to its text.
+                if !run_text.is_empty() && run_text == text {
+                    write_property(out, 0x0709, &styled);
+                } else {
+                    write_property(out, 0x0709, &encode_plain_cdx_string(text));
+                }
+                written_properties.insert(0x0709);
+            }
         }
         if node.name == "spectrum" {
             let y_low = node
@@ -715,6 +1024,27 @@ impl<'a> CdxWriter<'a> {
                 let Some(prop_tag) = property.cdx_tag.as_deref().and_then(parse_hex_u16) else {
                     continue;
                 };
+                // Neutral atoms omit Charge. Never restore the removed
+                // charge from a previous binary export.
+                // The generated CDXML already merges partial source visibility.
+                // A missing Visible now means visible, including after Show All.
+                if prop_tag == 0x0011
+                    && matches!(
+                        node.name.as_str(),
+                        "n" | "b" | "fragment" | "group" | "graphic" | "curve" | "arrow" | "t"
+                        | "table" | "spectrum" | "embeddedobject" | "stoichiometrygrid"
+                        | "geometry" | "constraint"
+                    )
+                {
+                    continue;
+                }
+                if node.name == "n" && prop_tag == 0x0421 {
+                    continue;
+                }
+                if node.name == "tlcspot" && matches!(property.name.as_str(), "ShowRf" | "Visible")
+                {
+                    continue;
+                }
                 if written_properties.contains(&prop_tag) {
                     continue;
                 }
@@ -728,8 +1058,12 @@ impl<'a> CdxWriter<'a> {
                 }
                 let encoded = (!property.value.is_empty())
                     .then(|| {
-                        if matches!(property_schema(prop_tag).map(|s| s.kind), Some(PropertyKind::Base64Binary)) {
-                            return encode_property(&property.name, &property.value).map(|(_, bytes)| bytes);
+                        if matches!(
+                            property_schema(prop_tag).map(|s| s.kind),
+                            Some(PropertyKind::Base64Binary)
+                        ) {
+                            return encode_property(&property.name, &property.value)
+                                .map(|(_, bytes)| bytes);
                         }
                         property
                             .cdx_type
@@ -760,6 +1094,21 @@ impl<'a> CdxWriter<'a> {
                 .iter()
                 .filter(|child| !is_cdx_helper_name(&child.name))
             {
+                if matches!(
+                    (node.name.as_str(), source_child.name.as_str()),
+                    ("table", "page")
+                        | ("tlcplate", "tlclane")
+                        | ("tlclane", "tlcspot")
+                        | ("gepplate", "geplane")
+                        | ("geplane", "gepband")
+                ) {
+                    continue;
+                }
+                if node.name == "page" && source_child.id.as_ref().is_some_and(|id|
+                    self.moved.get(id).is_some_and(|m| std::ptr::eq(*m, source_child)))
+                {
+                    continue;
+                }
                 let generated_index = generated_children
                     .iter()
                     .enumerate()
@@ -774,6 +1123,7 @@ impl<'a> CdxWriter<'a> {
                             .enumerate()
                             .find(|(index, child)| {
                                 !used_generated.contains(index) && source_child.name == child.name
+                                    && !(node.name == "page" && child.attr("id").is_some_and(|id| self.moved.contains_key(id)))
                             })
                             .map(|(index, _)| index)
                     });
@@ -789,7 +1139,28 @@ impl<'a> CdxWriter<'a> {
         }
         for (index, child) in generated_children.into_iter().enumerate() {
             if !used_generated.contains(&index) {
-                self.write_object(child, None, out)?;
+                let original = if matches!(
+                    (node.name.as_str(), child.name.as_str()),
+                    ("table", "page")
+                        | ("tlcplate", "tlclane")
+                        | ("tlclane", "tlcspot")
+                        | ("gepplate", "geplane")
+                        | ("geplane", "gepband")
+                ) {
+                    source.and_then(|parent| {
+                        parent
+                            .children
+                            .iter()
+                            .find(|candidate| interchange_matches_xml(candidate, child))
+                    })
+                } else {
+                    None
+                };
+                let original = original.or_else(|| {
+                    if node.name != "page" { return None; }
+                    self.moved.get(child.attr("id")?).copied().filter(|src| src.name == child.name)
+                });
+                self.write_object(child, original, out)?;
             }
         }
         write_u16(out, 0);
@@ -824,8 +1195,12 @@ impl<'a> CdxWriter<'a> {
             };
             let bytes = (!property.value.is_empty())
                 .then(|| {
-                    if matches!(property_schema(prop_tag).map(|s| s.kind), Some(PropertyKind::Base64Binary)) {
-                        return encode_property(&property.name, &property.value).map(|(_, bytes)| bytes);
+                    if matches!(
+                        property_schema(prop_tag).map(|s| s.kind),
+                        Some(PropertyKind::Base64Binary)
+                    ) {
+                        return encode_property(&property.name, &property.value)
+                            .map(|(_, bytes)| bytes);
                     }
                     property
                         .cdx_type
@@ -1002,6 +1377,8 @@ enum PropertyKind {
     BitFlags(&'static [(i16, &'static str)]),
 }
 
+const OBJECT_TAG_TYPES: &[(i16, &str)] =
+    &[(0, "Unknown"), (1, "Double"), (2, "Long"), (3, "String")];
 const DRAWING_SPACE: &[(i16, &str)] = &[(0, "pages"), (1, "poster")];
 const PAGE_DEFINITION: &[(i16, &str)] = &[
     (0, "Undefined"),
@@ -1299,10 +1676,17 @@ mod tests {
     fn compressed_emf_cdx_import_preserves_bytes_and_exposes_a_preview() {
         let fixtures: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/embedded_object_previews.json"
-        )).unwrap();
-        let fixture = fixtures["fixtures"].as_array().unwrap().iter()
-            .find(|f| f["format"] == "CompressedEnhancedMetafile").unwrap();
-        let compressed = BASE64.decode(fixture["dataBase64"].as_str().unwrap()).unwrap();
+        ))
+        .unwrap();
+        let fixture = fixtures["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["format"] == "CompressedEnhancedMetafile")
+            .unwrap();
+        let compressed = BASE64
+            .decode(fixture["dataBase64"].as_str().unwrap())
+            .unwrap();
         let size = fixture["uncompressedSize"].as_u64().unwrap() as u32;
         for reverse_order in [false, true] {
             for invalid_size in [false, true] {
@@ -1313,36 +1697,66 @@ mod tests {
                 }
                 write_property(&mut cdx, 0x0204, &encode_rectangle("10 20 40 60").unwrap());
                 let size_bytes = (size + u32::from(invalid_size)).to_le_bytes();
-                let mut fields = [(0x0A69, compressed.as_slice()), (0x0A6D, size_bytes.as_slice())];
-                if reverse_order { fields.reverse(); }
-                for (tag, bytes) in fields { write_property(&mut cdx, tag, bytes); }
+                let mut fields = [
+                    (0x0A69, compressed.as_slice()),
+                    (0x0A6D, size_bytes.as_slice()),
+                ];
+                if reverse_order {
+                    fields.reverse();
+                }
+                for (tag, bytes) in fields {
+                    write_property(&mut cdx, tag, bytes);
+                }
                 cdx.extend_from_slice(&[0; 8]);
 
                 let document = parse_cdx_document(&cdx, None).expect("compressed image imports");
-                let resource = document.resources.values()
-                    .find_map(|resource| resource.data.as_embedded_object()).expect("image retained");
+                let resource = document
+                    .resources
+                    .values()
+                    .find_map(|resource| resource.data.as_embedded_object())
+                    .expect("image retained");
                 assert_eq!(BASE64.decode(&resource.data_base64).unwrap(), compressed);
                 if invalid_size {
-                    assert_eq!(resource.preview_status, crate::EmbeddedPreviewStatus::DecodeError);
+                    assert_eq!(
+                        resource.preview_status,
+                        crate::EmbeddedPreviewStatus::DecodeError
+                    );
                     assert!(resource.preview.is_none());
                     continue;
                 }
-                assert_eq!(resource.preview_status, crate::EmbeddedPreviewStatus::Decoded);
+                assert_eq!(
+                    resource.preview_status,
+                    crate::EmbeddedPreviewStatus::Decoded
+                );
                 let preview = resource.preview.as_ref().unwrap();
                 assert_eq!((preview.pixel_width, preview.pixel_height), (2, 3));
                 let source = &document.interchange["cdx"].root.children[0].children[0];
-                assert_eq!(source.properties["CompressedEnhancedMetafile"].value, BASE64.encode(&compressed));
+                assert_eq!(
+                    source.properties["CompressedEnhancedMetafile"].value,
+                    BASE64.encode(&compressed)
+                );
                 let exported = document_to_cdx(&document).expect("image exports");
                 let tree = CdxReader::new(&exported).read().unwrap();
                 fn check(node: &CdxNode) {
-                    assert!(!node.properties.iter().any(|p| matches!(p.tag, 0x0A69 | 0x0A6D)));
-                    for child in &node.children { check(child); }
+                    assert!(!node
+                        .properties
+                        .iter()
+                        .any(|p| matches!(p.tag, 0x0A69 | 0x0A6D)));
+                    for child in &node.children {
+                        check(child);
+                    }
                 }
                 check(&tree);
                 let reopened = parse_cdx_document(&exported, None).unwrap();
-                let restored = reopened.resources.values()
-                    .find_map(|r| r.data.as_embedded_object()).unwrap();
-                assert_eq!(restored.preview_status, crate::EmbeddedPreviewStatus::Decoded);
+                let restored = reopened
+                    .resources
+                    .values()
+                    .find_map(|r| r.data.as_embedded_object())
+                    .unwrap();
+                assert_eq!(
+                    restored.preview_status,
+                    crate::EmbeddedPreviewStatus::Decoded
+                );
                 assert_eq!(restored.format, "EnhancedMetafile");
             }
         }
@@ -1412,6 +1826,56 @@ mod tests {
             encode_property("Element", "7"),
             Some((0x0402, 7_i16.to_le_bytes().to_vec()))
         );
+    }
+
+    #[test]
+    fn object_tag_value_is_decoded_after_its_type_and_invalid_numbers_are_rejected() {
+        let input =
+            r#"<CDXML><page id="1"><objecttag id="2" TagType="Long" Value="-37"/></page></CDXML>"#;
+        let mut bytes = cdxml_to_cdx(input).unwrap();
+        let pair = [0, 13, 2, 0, 2, 0, 5, 13, 4, 0, 219, 255, 255, 255];
+        let pos = bytes.windows(pair.len()).position(|w| w == pair).unwrap();
+        bytes[pos..pos + pair.len()].rotate_left(6);
+        assert!(cdx_to_cdxml(&bytes).unwrap().contains("Value=\"-37\""));
+        assert!(decode_object_tag_value(Some("Long"), &[1, 2]).is_err());
+        assert!(decode_object_tag_value(Some("Double"), &f64::NAN.to_le_bytes()).is_err());
+        assert!(encode_object_tag_value(Some("Long"), "2147483648").is_err());
+        assert!(encode_object_tag_value(Some("Double"), "inf").is_err());
+    }
+
+    #[test]
+    fn object_tag_values_preserve_types_flags_and_bytes() {
+        for (kind, code, value, expected) in [
+            ("String", 3u16, "sample-17", b"sample-17".to_vec()),
+            ("String", 3, "实验 A", "实验 A".as_bytes().to_vec()),
+            ("Long", 2, "-2147483648", i32::MIN.to_le_bytes().to_vec()),
+            (
+                "Double",
+                1,
+                "-12.0625",
+                (-12.0625f64).to_le_bytes().to_vec(),
+            ),
+        ] {
+            let xml = format!(
+                r#"<CDXML><page id="1"><objecttag id="2" Name="sample" TagType="{kind}" Value="{value}" Persistent="no" Tracking="no"/></page></CDXML>"#
+            );
+            let bytes = cdxml_to_cdx(&xml).unwrap();
+            let decoded = cdx_to_cdxml(&bytes).unwrap();
+            for attribute in [
+                format!("TagType=\"{kind}\""),
+                format!("Value=\"{value}\""),
+                "Persistent=\"no\"".into(),
+                "Tracking=\"no\"".into(),
+            ] {
+                assert!(decoded.contains(&attribute), "{decoded}");
+            }
+            for (tag, data) in [(0x0D00u16, code.to_le_bytes().to_vec()), (0x0D05, expected)] {
+                let mut raw = tag.to_le_bytes().to_vec();
+                raw.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                raw.extend_from_slice(&data);
+                assert!(bytes.windows(raw.len()).any(|slice| slice == raw));
+            }
+        }
     }
 
     #[test]
@@ -2208,6 +2672,39 @@ mod tests {
     }
 
     #[test]
+    fn cdx_writer_keeps_styles_in_the_unicode_text_mirror() {
+        let xml = r#"<CDXML><page id="1"><t id="2" UTF8Text="α2+"><s font="3" size="11" face="1">α</s><s font="3" size="11" face="32">2</s><s font="3" size="11" face="64">+</s></t></page></CDXML>"#;
+        let bytes = cdxml_to_cdx(xml).unwrap();
+        let root = CdxReader::new(&bytes).read().unwrap();
+        let properties = &root.children[0].children[0].properties;
+        let raw = |tag| {
+            properties
+                .iter()
+                .find(|property| property.tag == tag)
+                .unwrap()
+        };
+        assert_eq!(raw(0x0709).data, raw(0x0700).data);
+        let unicode = parse_cdx_string(&raw(0x0709).data, None);
+        assert_eq!(unicode.text, "α2+");
+        assert_eq!(
+            unicode.runs.iter().map(|run| run.face).collect::<Vec<_>>(),
+            [1, 32, 64]
+        );
+
+        let different_text = xml.replace("UTF8Text=\"α2+\"", "UTF8Text=\"replacement\"");
+        let bytes = cdxml_to_cdx(&different_text).unwrap();
+        let root = CdxReader::new(&bytes).read().unwrap();
+        let mirror = root.children[0].children[0]
+            .properties
+            .iter()
+            .find(|property| property.tag == 0x0709)
+            .unwrap();
+        let unicode = parse_cdx_string(&mirror.data, None);
+        assert_eq!(unicode.text, "replacement");
+        assert!(unicode.runs.is_empty());
+    }
+
+    #[test]
     fn cdx_orbital_shading_and_fill_bits_match_chemdraw() {
         let bases = [
             "s",
@@ -2251,6 +2748,35 @@ mod tests {
     fn cdx_text_uses_utf8_when_valid_and_windows_1252_for_legacy_bytes() {
         assert_eq!(decode_text("11 °F".as_bytes(), None, None), "11 °F");
         assert_eq!(decode_text(b"11 \xB0F", None, None), "11 °F");
+    }
+
+    #[test]
+    fn cdx_tlc_spot_extents_encode_fixed_point_only_once() {
+        let xml = r#"<CDXML><page id="1" Width="120" Height="80">
+          <tlcplate id="2"><tlclane id="3">
+            <tlcspot id="4" Rf="0" Width="393216" Height="262144"/>
+            <tlcspot id="5" Rf="1" Width="8" Height="5"/>
+          </tlclane></tlcplate>
+        </page></CDXML>"#;
+        let bytes = cdxml_to_cdx(xml).unwrap();
+        let returned = cdx_to_cdxml(&bytes).unwrap();
+        let tree = crate::cdxml::parse_xml_tree(&returned).unwrap();
+        let page = tree.direct_children("page").next().unwrap();
+        assert_eq!(page.attr("Width"), Some("120"));
+        assert_eq!(page.attr("Height"), Some("80"));
+        let plate = page.direct_children("tlcplate").next().unwrap();
+        let lane = plate.direct_children("tlclane").next().unwrap();
+        let marks: Vec<_> = lane
+            .direct_children("tlcspot")
+            .map(|node| (node.attr("Rf"), node.attr("Width"), node.attr("Height")))
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                (Some("0"), Some("6"), Some("4")),
+                (Some("1"), Some("8"), Some("5"))
+            ]
+        );
     }
 
     #[test]

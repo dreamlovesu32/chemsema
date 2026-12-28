@@ -113,7 +113,19 @@ impl XmlNode {
     }
 
     pub(crate) fn full_text(&self) -> String {
-        let mut out = self.text.clone();
+        // Pretty-printed CDXML indents style runs. Keep whitespace inside
+        // each run and in unstyled text, including non-breaking spaces.
+        let indentation = self.is("t")
+            && self.direct_children("s").next().is_some()
+            && self
+                .text
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let mut out = if indentation {
+            String::new()
+        } else {
+            self.text.clone()
+        };
         for child in &self.children {
             out.push_str(&child.full_text());
         }

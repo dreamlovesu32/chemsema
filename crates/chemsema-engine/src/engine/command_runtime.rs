@@ -40,6 +40,16 @@ impl Engine {
                 Ok(self
                     .readonly_command_result(Some(command), self.selection_command_output(changed)))
             }
+            EditorCommand::SelectByType { kind } => {
+                let changed = self.select_by_type(&kind);
+                Ok(self
+                    .readonly_command_result(Some(command), self.selection_command_output(changed)))
+            }
+            EditorCommand::InvertSelection => {
+                let changed = self.invert_selection();
+                Ok(self
+                    .readonly_command_result(Some(command), self.selection_command_output(changed)))
+            }
             EditorCommand::SelectAll => {
                 let changed = self.select_all();
                 Ok(self
@@ -101,11 +111,13 @@ impl Engine {
         command: EditorCommand,
     ) -> Result<bool, String> {
         let changed = match command.clone() {
-            EditorCommand::InsertSmiles { smiles, x, y } => {
+            EditorCommand::InsertSmiles { smiles, x, y }
+            | EditorCommand::PasteSmiles { smiles, x, y } => {
+                let avoid_overlap = matches!(command, EditorCommand::PasteSmiles { .. });
                 let molecule =
                     chemsema_chemistry::parse_smiles(&smiles).map_err(|error| error.to_string())?;
                 self.with_command(command, |engine| {
-                    engine.insert_smiles_untracked(&molecule, &smiles, Point::new(x, y))
+                    engine.insert_smiles_untracked(&molecule, &smiles, Point::new(x, y), avoid_overlap)
                 })
             }
             EditorCommand::AddBond {
@@ -528,6 +540,10 @@ impl Engine {
                     variant, head_size, curve, head_style, tail_style, head, tail, bold, no_go,
                 )
             }
+            EditorCommand::SwapArrowheads { object_ids } => {
+                self.select_scene_objects_for_style(object_ids);
+                self.swap_selected_arrowheads()
+            }
             EditorCommand::ApplyArrowEndpoints {
                 object_ids,
                 head_style,
@@ -645,12 +661,15 @@ impl Engine {
             | EditorCommand::ChemicalAnalysis { .. }
             | EditorCommand::SelectTargets { .. }
             | EditorCommand::SelectAll
+            | EditorCommand::InvertSelection
+            | EditorCommand::SelectByType { .. }
             | EditorCommand::ClearSelection
             | EditorCommand::PlanBond { .. }
             | EditorCommand::PlanTemplate { .. } => {
                 unreachable!("immediate commands are dispatched before the main command match")
             }
             EditorCommand::InsertSmiles { .. }
+            | EditorCommand::PasteSmiles { .. }
             | EditorCommand::AddBond { .. }
             | EditorCommand::AddArrow { .. }
             | EditorCommand::AddShape { .. }
@@ -712,7 +731,15 @@ impl Engine {
                 })
             }
             EditorCommand::InitializeDocumentLayout => {
-                self.with_command(command.clone(), Engine::initialize_document_layout_direct)
+                self.initialize_document_layout_direct();
+                false
+            }
+            EditorCommand::StoreDocumentMagnification { percent } => {
+                if !(1.0..=999.0).contains(&percent) {
+                    return Err("document magnification must be between 1 and 999 percent".into());
+                }
+                self.state.document.document.layout.magnification_percent = percent;
+                false
             }
             EditorCommand::SetDocumentLayout { layout } => {
                 layout.validate()?;
@@ -750,6 +777,7 @@ impl Engine {
                 ));
             }
             EditorCommand::ApplyArrowStyle { .. }
+            | EditorCommand::SwapArrowheads { .. }
             | EditorCommand::ApplyArrowEndpoints { .. }
             | EditorCommand::ApplyArrowStylePatch { .. }
             | EditorCommand::ApplyShapeStyle { .. }
@@ -772,6 +800,9 @@ impl Engine {
                 changed
             }
             EditorCommand::DeleteSelection => self.delete_selection(),
+            EditorCommand::HideSelection { object_ids } => self.hide_selected_objects(object_ids),
+            EditorCommand::ShowAllObjects => self.show_all_objects(),
+            EditorCommand::UnlockAllObjects => self.unlock_all_objects(),
             EditorCommand::SetObjectsLocked { object_ids, locked } => {
                 if object_ids.is_empty() {
                     self.set_selection_locked(locked)
@@ -792,6 +823,7 @@ impl Engine {
                     FocusedDeleteSource::CommandKey => FocusedDeleteMode::CommandKey,
                 },
             ),
+            EditorCommand::DuplicateSelection => self.duplicate_selection(),
             EditorCommand::PasteClipboard => self.paste_clipboard(),
             EditorCommand::CutSelection => self.cut_selection(),
             EditorCommand::InsertTemplate {
@@ -945,12 +977,22 @@ impl Engine {
                     point_from_command(&end),
                 )
             }),
+            EditorCommand::SetChromatographyProperties {
+                object_id,
+                properties,
+            } => self.with_command(command.clone(), |engine| {
+                engine.set_chromatography_properties_direct(&object_id, properties)
+            }),
             EditorCommand::SetSpectrumData {
                 object_id,
                 spectrum,
             } => self.with_command(command.clone(), |engine| {
                 engine.set_spectrum_data_direct(&object_id, spectrum)
             }),
+            EditorCommand::SetSpectrumAxes { object_id, axes } => self
+                .with_command(command.clone(), |engine| {
+                    engine.set_spectrum_axes_direct(&object_id, axes)
+                }),
             EditorCommand::ReplaceHoveredEndpointLabel { label } => {
                 self.replace_hovered_endpoint_label(&label)
             }

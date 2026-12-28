@@ -3,11 +3,19 @@ use std::collections::BTreeMap;
 
 const MAX_CANONICAL_SEARCH_STATES: usize = 200_000;
 
-pub(crate) fn canonical_ranks(molecule: &Molecule) -> Result<Vec<usize>, ChemistryError> {
+#[cfg(test)]
+fn canonical_ranks(molecule: &Molecule) -> Result<Vec<usize>, ChemistryError> {
+    ranks_with_stereo(molecule, &crate::sanitize(molecule)?.double_bond_stereo)
+}
+
+pub(crate) fn ranks_with_stereo(
+    molecule: &Molecule,
+    stereo: &[crate::DoubleBondStereo],
+) -> Result<Vec<usize>, ChemistryError> {
     let mut components = Vec::new();
     let mut budget = MAX_CANONICAL_SEARCH_STATES;
     for atoms in molecule.components() {
-        let (code, order) = canonical_component(molecule, &atoms, &mut budget)?;
+        let (code, order) = canonical_component(molecule, stereo, &atoms, &mut budget)?;
         components.push((code, order));
     }
     components.sort_by(|left, right| left.0.cmp(&right.0));
@@ -24,6 +32,7 @@ pub(crate) fn canonical_ranks(molecule: &Molecule) -> Result<Vec<usize>, Chemist
 
 fn canonical_component(
     molecule: &Molecule,
+    stereo: &[crate::DoubleBondStereo],
     atoms: &[usize],
     budget: &mut usize,
 ) -> Result<(String, Vec<usize>), ChemistryError> {
@@ -33,7 +42,7 @@ fn canonical_component(
         .collect::<Vec<_>>();
     let colors = rank_signatures(&initial_signatures);
     let mut best = None;
-    search(molecule, atoms, colors, budget, &mut best)?;
+    search(molecule, stereo, atoms, colors, budget, &mut best)?;
     best.ok_or_else(|| ChemistryError {
         kind: ChemistryErrorKind::Unsupported,
         message: "canonical atom ranking did not produce a labeling".to_string(),
@@ -44,6 +53,7 @@ fn canonical_component(
 
 fn search(
     molecule: &Molecule,
+    stereo: &[crate::DoubleBondStereo],
     atoms: &[usize],
     colors: Vec<usize>,
     budget: &mut usize,
@@ -70,7 +80,7 @@ fn search(
     let Some((_, members)) = tied else {
         let mut order = atoms.to_vec();
         order.sort_by_key(|atom| colors[position_of(atoms, *atom)]);
-        let code = canonical_code(molecule, &order);
+        let code = component_code(molecule, &order, stereo);
         if best.as_ref().is_none_or(|(best_code, _)| code < *best_code) {
             *best = Some((code, order));
         }
@@ -81,7 +91,7 @@ fn search(
     for atom in members {
         let mut individualized = colors.clone();
         individualized[position_of(atoms, *atom)] = next_color;
-        search(molecule, atoms, individualized, budget, best)?;
+        search(molecule, stereo, atoms, individualized, budget, best)?;
     }
     Ok(())
 }
@@ -107,21 +117,15 @@ fn refine(molecule: &Molecule, atoms: &[usize], mut colors: Vec<usize>) -> Vec<u
                             .iter()
                             .position(|candidate| *candidate == neighbor)
                             .map(|neighbor_position| {
-                                format!(
-                                    "{}:{}",
-                                    bond_invariant(bond, *atom),
-                                    colors[neighbor_position]
-                                )
+                                (bond_invariant(bond, *atom), colors[neighbor_position])
                             })
                     })
                     .collect::<Vec<_>>();
                 neighbors.sort();
-                format!(
-                    "{}|{}|{}",
-                    colors[position],
-                    atom_invariant(molecule, *atom),
-                    neighbors.join(",")
-                )
+                // Refine each existing class in place. A string prefix sorts
+                // class 10 before 2 and can repeatedly relabel a stable partition.
+                // The initial classes already encode each atom's invariant.
+                (colors[position], neighbors)
             })
             .collect::<Vec<_>>();
         let refined = rank_signatures(&signatures);
@@ -132,7 +136,7 @@ fn refine(molecule: &Molecule, atoms: &[usize], mut colors: Vec<usize>) -> Vec<u
     }
 }
 
-fn rank_signatures(signatures: &[String]) -> Vec<usize> {
+fn rank_signatures<T: Ord + Clone>(signatures: &[T]) -> Vec<usize> {
     let mut unique = signatures.to_vec();
     unique.sort();
     unique.dedup();
@@ -150,7 +154,16 @@ fn color_classes(atoms: &[usize], colors: &[usize]) -> BTreeMap<usize, Vec<usize
     classes
 }
 
+#[cfg(test)]
 fn canonical_code(molecule: &Molecule, order: &[usize]) -> String {
+    component_code(molecule, order, &[])
+}
+
+fn component_code(
+    molecule: &Molecule,
+    order: &[usize],
+    stereo: &[crate::DoubleBondStereo],
+) -> String {
     let positions = order
         .iter()
         .enumerate()
@@ -176,7 +189,47 @@ fn canonical_code(molecule: &Molecule, order: &[usize]) -> String {
         })
         .collect::<Vec<_>>();
     bonds.sort();
-    format!("{atoms}|{}", bonds.join(";"))
+    let mut code = format!("{atoms}|{}", bonds.join(";"));
+    // Break constitutional ties with the configuration relative to this
+    // candidate order. Input slash orientation is traversal-dependent.
+    if !stereo.is_empty() {
+        let mut labels = Vec::new();
+        for descriptor in stereo {
+            let double = &molecule.bonds[descriptor.bond_index];
+            let Some(&left) = positions.get(&double.begin) else {
+                continue;
+            };
+            let right = positions[&double.end];
+            let swapped = |center: usize, reference: usize| {
+                let bond = &molecule.bonds[reference];
+                let neighbor = if bond.begin == center {
+                    bond.end
+                } else {
+                    bond.begin
+                };
+                molecule.bonds.iter().any(|other| {
+                    if other.kind != BondKind::Single {
+                        return false;
+                    }
+                    let atom = if other.begin == center {
+                        other.end
+                    } else if other.end == center {
+                        other.begin
+                    } else {
+                        return false;
+                    };
+                    positions[&atom] < positions[&neighbor]
+                })
+            };
+            let together = (descriptor.configuration == crate::DoubleBondConfiguration::Z)
+                ^ swapped(double.begin, descriptor.begin_reference_bond)
+                ^ swapped(double.end, descriptor.end_reference_bond);
+            labels.push((left.min(right), left.max(right), together));
+        }
+        labels.sort_unstable();
+        code.push_str(&format!("|{labels:?}"));
+    }
+    code
 }
 
 fn atom_invariant(molecule: &Molecule, atom: usize) -> String {
@@ -238,6 +291,21 @@ mod tests {
             canonical_code(&first, &order_from_ranks(&first_ranks)),
             canonical_code(&second, &order_from_ranks(&second_ranks))
         );
+    }
+
+    #[test]
+    fn two_digit_classes_keep_numeric_order_and_reach_a_fixed_point() {
+        let first = parse_smiles("CCCCCCCCCCO").unwrap();
+        let second = parse_smiles("OCCCCCCCCCC").unwrap();
+        let atoms = (0..11).collect::<Vec<_>>();
+        assert_eq!(refine(&first, &atoms, atoms.clone()), atoms);
+        let code =
+            |m: &Molecule| canonical_code(m, &order_from_ranks(&canonical_ranks(m).unwrap()));
+        assert_eq!(code(&first), code(&second));
+        for s in ["Cn1c(=O)c2c(ncn2C)n(C)c1=O", "CC(=O)Oc1ccccc1C(=O)O"] {
+            let m = parse_smiles(s).unwrap();
+            assert_eq!(canonical_ranks(&m).unwrap().len(), m.atoms.len());
+        }
     }
 
     fn order_from_ranks(ranks: &[usize]) -> Vec<usize> {

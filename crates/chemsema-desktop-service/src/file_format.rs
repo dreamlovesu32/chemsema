@@ -35,6 +35,7 @@ pub(crate) fn normalize_document_format(format: &str) -> String {
         "cdxml" => "cdxml",
         "cdx" => "cdx",
         "sdf" | "sd" => "sdf",
+        "mol" => "mol",
         "svg" => "svg",
         _ => "",
     }
@@ -54,6 +55,7 @@ pub(crate) fn document_format_for_path(path: &Path) -> String {
         "cdxml" => "cdxml",
         "cdx" => "cdx",
         "sdf" | "sd" => "sdf",
+        "mol" => "mol",
         "svg" => "svg",
         _ => "ccjz",
     }

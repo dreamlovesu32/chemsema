@@ -6,7 +6,7 @@ impl Engine {
     fn table_hit_at_point(&self, point: Point) -> Option<crate::HoverTableCell> {
         self.state
             .document
-            .scene_objects()
+            .visible_scene_objects()
             .into_iter()
             .rev()
             .filter(|object| object.visible && object.object_type == "table")
@@ -19,6 +19,69 @@ impl Engine {
                         bounds,
                     })
             })
+    }
+
+    // An unanchored stroke must not extend an unrelated molecule owned by
+    // a table. An explicit chemical endpoint continues to use its own graph.
+    pub(super) fn free_molecule_target(&mut self, point: Point) -> String {
+        let hit = self.editable_cell_hit(point);
+        Self::free_molecule_in_document(&mut self.state.document, hit)
+    }
+
+    pub(super) fn editable_cell_hit(&self, point: Point) -> Option<crate::HoverTableCell> {
+        self.table_hit_at_point(point).filter(|hit| {
+            !self.state.document.scene_object_is_effectively_locked(&hit.object_id)
+        })
+    }
+
+    pub(super) fn free_molecule_in_document(
+        document: &mut ChemSemaDocument,
+        hit: Option<crate::HoverTableCell>,
+    ) -> String {
+        if let Some(hit) = hit {
+            let id = document.create_insert_molecule();
+            Self::attach_cell_content(document, hit, id.clone());
+            return id;
+        }
+
+        let owned: BTreeSet<_> = document.scene_objects().into_iter()
+            .filter_map(|object| object.payload.table.as_ref())
+            .flat_map(|table| &table.cells)
+            .flat_map(|cell| cell.content_object_ids.iter().map(String::as_str))
+            .collect();
+        // A disconnected drawing must not acquire the data fields of an SDF
+        // record or become part of an existing salt. Anchored edits resolve
+        // the clicked object directly and do not go through this path.
+        let records = document.document.meta.pointer("/import/sdf/recordCount").is_some();
+        if let Some(id) = document.insertion_fragments()
+            .find(|entry| {
+                !owned.contains(entry.object.id.as_str())
+                    && entry.fragment.meta.pointer("/import/sdf").is_none()
+                    && entry.object.meta.get("preserveDisconnectedComponents")
+                        .and_then(serde_json::Value::as_bool) != Some(true)
+                    && (!records || entry.fragment.nodes.is_empty())
+            })
+            .map(|entry| entry.object.id.clone())
+        {
+            return id;
+        }
+        document.create_insert_molecule()
+    }
+
+    pub(super) fn attach_new_object_to_cell(&mut self, point: Point, id: String) {
+        if let Some(hit) = self.editable_cell_hit(point) {
+            Self::attach_cell_content(&mut self.state.document, hit, id);
+        }
+    }
+
+    fn attach_cell_content(document: &mut ChemSemaDocument, hit: crate::HoverTableCell, id: String) {
+        if let Some(cell) = document.find_scene_object_mut(&hit.object_id)
+            .and_then(|o| o.payload.table.as_mut())
+            .and_then(|table| table.cells.iter_mut()
+                .find(|cell| cell.row == hit.row && cell.column == hit.column))
+        {
+            cell.content_object_ids.push(id);
+        }
     }
 
     pub(super) fn table_cell_at_point(
@@ -195,9 +258,7 @@ impl Engine {
         }
         let mut removed_content_ids = Vec::new();
         let align_after = action.starts_with("align-");
-        let content_bounds = (action == "size-to-fit-contents")
-            .then(|| self.table_cell_content_bounds(&table, row, column))
-            .flatten();
+        let mut fit_offsets = BTreeMap::new();
         let changed = match action {
             "add-row-before" => insert_table_row(&mut table, object_id, row),
             "add-row-after" => insert_table_row(&mut table, object_id, row + 1),
@@ -235,11 +296,31 @@ impl Engine {
                 !removed_content_ids.is_empty()
             }
             "size-to-fit-contents" => {
-                let Some(bounds) = content_bounds else {
+                // A shared guide must leave enough room for the widest
+                // member of the column and the tallest member of the row.
+                let mut desired_width: f64 = 12.0;
+                let mut desired_height: f64 = 12.0;
+                let mut measured = Vec::new();
+                for cell in &table.cells {
+                    if cell.row != row && cell.column != column {
+                        continue;
+                    }
+                    let Some(bounds) = self.table_cell_content_bounds(cell) else {
+                        continue;
+                    };
+                    if cell.column == column {
+                        desired_width = desired_width.max(bounds[2] - bounds[0] + 8.0);
+                    }
+                    if cell.row == row {
+                        desired_height = desired_height.max(bounds[3] - bounds[1] + 8.0);
+                    }
+                    measured.push((cell, bounds));
+                }
+                if !measured.iter().any(|(c, _)| c.row == row && c.column == column) {
                     return false;
-                };
-                let desired_width = (bounds[2] - bounds[0] + 8.0).max(12.0);
-                let desired_height = (bounds[3] - bounds[1] + 8.0).max(12.0);
+                }
+                let desired_width = crate::round2(desired_width);
+                let desired_height = crate::round2(desired_height);
                 let current_width = table.column_guides[column + 1] - table.column_guides[column];
                 let current_height = table.row_guides[row + 1] - table.row_guides[row];
                 let delta_x = desired_width - current_width;
@@ -250,7 +331,26 @@ impl Engine {
                 for guide in table.row_guides.iter_mut().skip(row + 1) {
                     *guide = crate::round2(*guide + delta_y);
                 }
-                delta_x.abs() > crate::EPSILON || delta_y.abs() > crate::EPSILON
+                for (cell, bounds) in measured {
+                    let (mut dx, mut dy) = Self::cell_alignment_offset(
+                        &table, original.transform.translate, cell, bounds,
+                    );
+                    // Preserve placement on axes outside the requested row/column.
+                    if cell.column != column {
+                        dx = 0.0;
+                    }
+                    if cell.row != row {
+                        dy = 0.0;
+                    }
+                    if dx.abs() > crate::EPSILON || dy.abs() > crate::EPSILON {
+                        for id in &cell.content_object_ids {
+                            fit_offsets.insert(id.clone(), (dx, dy));
+                        }
+                    }
+                }
+                delta_x.abs() > crate::EPSILON
+                    || delta_y.abs() > crate::EPSILON
+                    || !fit_offsets.is_empty()
             }
             "align-left" | "align-center" | "align-right" => {
                 let alignment = match action {
@@ -325,10 +425,38 @@ impl Engine {
         }
         self.push_undo_snapshot();
         if !removed_content_ids.is_empty() {
-            self.state
-                .document
-                .objects
-                .retain(|object| !removed_content_ids.contains(&object.id));
+            // Remove source records too, or a later CDX/CDXML export can
+            // resurrect cleared text and molecules in a reused cell page.
+            let ids = removed_content_ids.iter().map(String::as_str).collect();
+            self.state.document.remove_scene_objects_by_id(&ids);
+        }
+        // Guides are local to the table, but cell contents use scene coordinates.
+        // Track ownership by content ID since row/column indices can change.
+        if let Some(before) = original.payload.table.as_ref() {
+            if before.column_guides != table.column_guides
+                || before.row_guides != table.row_guides
+                || !fit_offsets.is_empty()
+            {
+                let mut origins = BTreeMap::new();
+                for cell in &before.cells {
+                    for id in &cell.content_object_ids {
+                        origins.insert(id, (before.column_guides[cell.column], before.row_guides[cell.row]));
+                    }
+                }
+                for cell in &table.cells {
+                    for id in &cell.content_object_ids {
+                        let Some((x, y)) = origins.remove(id) else { continue };
+                        let (ox, oy) = fit_offsets.get(id).copied().unwrap_or_default();
+                        let dx = table.column_guides[cell.column] - x + ox;
+                        let dy = table.row_guides[cell.row] - y + oy;
+                        if dx.abs() > crate::EPSILON || dy.abs() > crate::EPSILON {
+                            if let Some(content) = self.state.document.find_scene_object_mut(id) {
+                                *content = select::translated_scene_object(content, dx, dy);
+                            }
+                        }
+                    }
+                }
+            }
         }
         let Some(object) = self.state.document.find_scene_object_mut(object_id) else {
             return false;
@@ -343,16 +471,7 @@ impl Engine {
         true
     }
 
-    fn table_cell_content_bounds(
-        &self,
-        table: &crate::TableData,
-        row: usize,
-        column: usize,
-    ) -> Option<[f64; 4]> {
-        let cell = table
-            .cells
-            .iter()
-            .find(|cell| cell.row == row && cell.column == column)?;
+    fn table_cell_content_bounds(&self, cell: &crate::TableCell) -> Option<[f64; 4]> {
         cell.content_object_ids
             .iter()
             .filter_map(|id| self.state.document.find_scene_object(id))
@@ -369,29 +488,18 @@ impl Engine {
             })
     }
 
-    fn align_table_cell_contents(&mut self, object_id: &str, row: usize, column: usize) {
-        let Some(table_object) = self.state.document.find_scene_object(object_id).cloned() else {
-            return;
-        };
-        let Some(table) = table_object.payload.table.as_ref() else {
-            return;
-        };
-        let Some(cell) = table
-            .cells
-            .iter()
-            .find(|cell| cell.row == row && cell.column == column)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(bounds) = self.table_cell_content_bounds(table, row, column) else {
-            return;
-        };
+    fn cell_alignment_offset(
+        table: &crate::TableData,
+        origin: [f64; 2],
+        cell: &crate::TableCell,
+        bounds: [f64; 4],
+    ) -> (f64, f64) {
+        let (row, column) = (cell.row, cell.column);
         let cell_bounds = [
-            table_object.transform.translate[0] + table.column_guides[column],
-            table_object.transform.translate[1] + table.row_guides[row],
-            table_object.transform.translate[0] + table.column_guides[column + 1],
-            table_object.transform.translate[1] + table.row_guides[row + 1],
+            origin[0] + table.column_guides[column],
+            origin[1] + table.row_guides[row],
+            origin[0] + table.column_guides[column + 1],
+            origin[1] + table.row_guides[row + 1],
         ];
         let content_width = bounds[2] - bounds[0];
         let content_height = bounds[3] - bounds[1];
@@ -409,8 +517,29 @@ impl Engine {
             }
             crate::TableVerticalAlignment::Bottom => cell_bounds[3] - content_height - 4.0,
         };
-        let delta_x = target_left - bounds[0];
-        let delta_y = target_top - bounds[1];
+        (crate::round2(target_left - bounds[0]), crate::round2(target_top - bounds[1]))
+    }
+
+    fn align_table_cell_contents(&mut self, object_id: &str, row: usize, column: usize) {
+        let Some(table_object) = self.state.document.find_scene_object(object_id).cloned() else {
+            return;
+        };
+        let Some(table) = table_object.payload.table.as_ref() else {
+            return;
+        };
+        let Some(cell) = table
+            .cells
+            .iter()
+            .find(|cell| cell.row == row && cell.column == column)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(bounds) = self.table_cell_content_bounds(&cell) else {
+            return;
+        };
+        let (delta_x, delta_y) =
+            Self::cell_alignment_offset(table, table_object.transform.translate, &cell, bounds);
         for id in cell.content_object_ids {
             let Some(original) = self.state.document.find_scene_object(&id).cloned() else {
                 continue;

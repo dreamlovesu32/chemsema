@@ -2,6 +2,84 @@ use super::{EditorCommand, Engine};
 use std::collections::BTreeSet;
 
 impl Engine {
+    pub(super) fn hideable_selection_ids(&self) -> BTreeSet<String> {
+        let document = &self.state.document;
+        let selection = &self.state.selection;
+        let protected = document.protected_selection_ids(selection);
+        let mut ids = super::groups::selected_scene_object_ids(document, selection);
+        ids.retain(|id| !protected.contains(id));
+        ids
+    }
+
+    pub(super) fn hide_selected_objects(&mut self, object_ids: Vec<String>) -> bool {
+        // Store concrete targets so journal replay does not depend on transient selection.
+        let ids = if object_ids.is_empty() {
+            self.hideable_selection_ids()
+        } else {
+            object_ids.into_iter().collect()
+        };
+        let targets: Vec<_> = self.state.document.visible_unlocked_scene_objects()
+            .into_iter()
+            .filter(|object| ids.contains(&object.id) && !crate::document::contains_locked_object(&object.children))
+            .map(|object| object.id.clone())
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        self.with_command(EditorCommand::HideSelection { object_ids: targets.clone() }, |engine| {
+            engine.push_undo_snapshot();
+            fn hide(objects: &mut [crate::SceneObject], targets: &BTreeSet<String>) {
+                for object in objects {
+                    if targets.contains(&object.id) {
+                        object.visible = false;
+                    } else {
+                        hide(&mut object.children, targets);
+                    }
+                }
+            }
+            hide(&mut engine.state.document.objects, &targets.into_iter().collect());
+            engine.clear_selection();
+            true
+        })
+    }
+
+    pub(super) fn can_show_hidden_objects(&self) -> bool {
+        fn has_hidden(objects: &[crate::SceneObject]) -> bool {
+            objects.iter().any(|object| {
+                !object.locked && (!object.visible || has_hidden(&object.children))
+            })
+        }
+        has_hidden(&self.state.document.objects)
+    }
+
+    pub(super) fn show_all_objects(&mut self) -> bool {
+        fn reveal(objects: &mut [crate::SceneObject]) {
+            for object in objects.iter_mut().filter(|o| !o.locked) {
+                object.visible = true;
+                reveal(&mut object.children);
+            }
+        }
+        if !self.can_show_hidden_objects() {
+            return false;
+        }
+        self.with_command(EditorCommand::ShowAllObjects, |engine| {
+            engine.push_undo_snapshot();
+            reveal(&mut engine.state.document.objects);
+            engine.clear_interaction();
+            true
+        })
+    }
+
+    pub(super) fn unlock_all_objects(&mut self) -> bool {
+        let ids: Vec<_> = self.state.document.scene_objects().into_iter()
+            .filter(|object| object.locked)
+            .map(|object| object.id.clone())
+            .collect();
+        self.with_command(EditorCommand::UnlockAllObjects, |engine| {
+            engine.set_objects_locked_direct(&ids, false)
+        })
+    }
+
     pub fn set_selection_locked(&mut self, locked: bool) -> bool {
         let object_ids = self
             .selection_lockable_object_ids()

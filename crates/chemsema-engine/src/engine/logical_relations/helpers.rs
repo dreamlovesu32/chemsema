@@ -604,10 +604,17 @@ fn axis_coordinates(point: Point, axis: &ReactionArrowAxis) -> (f64, f64) {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static CENTER_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scene_object_center(
     document: &crate::ChemSemaDocument,
     object: &crate::SceneObject,
 ) -> Option<Point> {
+    #[cfg(test)]
+    CENTER_QUERIES.with(|count| count.set(count.get() + 1));
     let [left, top, right, bottom] =
         super::select::object_selection_bounds_for_render(document, object)?;
     Some(Point::new((left + right) * 0.5, (top + bottom) * 0.5))

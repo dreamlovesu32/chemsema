@@ -288,7 +288,19 @@ pub(super) fn cdxml_fragment_bbox(
     bond_length: f64,
     node_positions: &BTreeMap<String, [f64; 2]>,
 ) -> Option<[f64; 4]> {
-    if let Some(bbox) = parse_bbox(fragment.attr("BoundingBox")) {
+    // External editors can move atoms without refreshing the cached fragment
+    // box. Keep a valid box, but rebuild stale bounds before hit testing.
+    if let Some(bbox) = parse_bbox(fragment.attr("BoundingBox")).filter(|bounds| {
+        fragment.direct_children("n").all(|node| {
+            let Some([x, y]) = node.attr("id").and_then(|id| node_positions.get(id)) else {
+                return true;
+            };
+            // A zero substituted by ChemDraw's point reader is not evidence
+            // that the fragment moved. A literal zero remains significant.
+            (*x >= bounds[0] && *x <= bounds[2] && *y >= bounds[1] && *y <= bounds[3])
+                || node.attr("p").is_some_and(|p| !has_complete_xy(p))
+        })
+    }) {
         return Some(bbox);
     }
 

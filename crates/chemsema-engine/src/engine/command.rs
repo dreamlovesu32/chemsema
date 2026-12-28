@@ -198,6 +198,11 @@ pub enum EditorCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         include: Vec<String>,
     },
+    PasteSmiles {
+        smiles: String,
+        x: f64,
+        y: f64,
+    },
     InsertSmiles {
         smiles: String,
         x: f64,
@@ -212,6 +217,10 @@ pub enum EditorCommand {
         targets: CommandTargetSet,
     },
     SelectAll,
+    InvertSelection,
+    SelectByType {
+        kind: String,
+    },
     ClearSelection,
     PlanBond {
         begin: CommandAnchor,
@@ -455,6 +464,10 @@ pub enum EditorCommand {
         no_go: ArrowNoGo,
         variant: ArrowVariant,
     },
+    SwapArrowheads {
+        #[serde(default, alias = "objectIds")]
+        object_ids: Vec<String>,
+    },
     ApplyArrowEndpoints {
         #[serde(default, alias = "objectIds")]
         object_ids: Vec<String>,
@@ -474,6 +487,12 @@ pub enum EditorCommand {
         variant: BondVariant,
     },
     DeleteSelection,
+    HideSelection {
+        #[serde(default, alias = "objectIds")]
+        object_ids: Vec<String>,
+    },
+    ShowAllObjects,
+    UnlockAllObjects,
     SetObjectsLocked {
         #[serde(default, alias = "objectIds")]
         object_ids: Vec<String>,
@@ -487,6 +506,7 @@ pub enum EditorCommand {
         y: f64,
         source: FocusedDeleteSource,
     },
+    DuplicateSelection,
     PasteClipboard,
     CutSelection,
     InsertTemplate {
@@ -754,6 +774,9 @@ pub enum EditorCommand {
         preset: String,
     },
     InitializeDocumentLayout,
+    StoreDocumentMagnification {
+        percent: f64,
+    },
     SetDocumentLayout {
         layout: crate::DocumentLayout,
     },
@@ -775,10 +798,20 @@ pub enum EditorCommand {
         begin: CommandAnchor,
         end: CommandAnchor,
     },
+    SetChromatographyProperties {
+        #[serde(alias = "objectId")]
+        object_id: String,
+        properties: Value,
+    },
     SetSpectrumData {
         #[serde(alias = "objectId")]
         object_id: String,
         spectrum: crate::SpectrumData,
+    },
+    SetSpectrumAxes {
+        #[serde(alias = "objectId")]
+        object_id: String,
+        axes: crate::SpectrumAxes,
     },
     ReplaceHoveredEndpointLabel {
         label: String,
@@ -992,6 +1025,8 @@ impl CommandTargets {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandTargetDelta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_layout_changed: bool,
     #[serde(default, skip_serializing_if = "CommandTargets::is_empty")]
     pub created: CommandTargets,
     #[serde(default, skip_serializing_if = "CommandTargets::is_empty")]
@@ -1004,6 +1039,8 @@ pub struct CommandTargetDelta {
 #[serde(rename_all = "camelCase")]
 pub struct CommandResult {
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_layout_changed: bool,
     pub revision: u64,
     pub before_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1036,6 +1073,7 @@ impl CommandResult {
     ) -> Self {
         Self {
             changed: false,
+            document_layout_changed: false,
             revision,
             before_revision: revision,
             command: None,

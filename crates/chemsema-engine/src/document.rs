@@ -6,6 +6,7 @@ use crate::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 #[path = "document/format_v02.rs"]
 mod format_v02;
@@ -127,7 +128,7 @@ impl ChemSemaDocument {
             Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: ResourceData::Fragment(MoleculeFragment::blank()),
+                data: ResourceData::fragment(MoleculeFragment::blank()),
                 meta: Value::Null,
             },
         );
@@ -278,6 +279,94 @@ impl ChemSemaDocument {
         Some(EditableFragmentMut { object, fragment })
     }
 
+    // Freehand edits must never use a hidden or locked molecule as their
+    // backing store. Read-only consumers still need the original scene order.
+    pub(crate) fn insertion_fragment(&self) -> Option<EditableFragment<'_>> {
+        self.insertion_fragments().next()
+    }
+
+    pub(crate) fn insertion_fragments(&self) -> impl Iterator<Item = EditableFragment<'_>> {
+        // A visible copy can still reference the backing data of a locked copy.
+        fn collect<'a>(
+            objects: &'a [SceneObject],
+            protected: bool,
+            excluded: &BTreeSet<&str>,
+            denied: &mut BTreeSet<&'a str>,
+            targets: &mut Vec<(&'a SceneObject, &'a str)>,
+        ) {
+            for object in objects {
+                let protected = protected
+                    || !object.visible
+                    || object.locked
+                    || excluded.contains(object.id.as_str());
+                if object.object_type == "molecule" {
+                    if let Some(id) = object.payload.resource_ref.as_deref() {
+                        if protected {
+                            denied.insert(id);
+                        } else {
+                            targets.push((object, id));
+                        }
+                    }
+                }
+                collect(&object.children, protected, excluded, denied, targets);
+            }
+        }
+        let mut denied = BTreeSet::new();
+        let mut targets = Vec::new();
+        collect(
+            &self.objects,
+            false,
+            &self.hidden_cell_contents(false),
+            &mut denied,
+            &mut targets,
+        );
+        targets.into_iter().filter_map(move |(object, id)| {
+            if denied.contains(id) {
+                return None;
+            }
+            let fragment = self.resources.get(id)?.data.as_fragment()?;
+            Some(EditableFragment { object, fragment })
+        })
+    }
+
+    pub(crate) fn insertion_fragment_mut(&mut self) -> Option<EditableFragmentMut<'_>> {
+        let id = self.insertion_fragment()?.object.id.clone();
+        self.editable_fragment_mut_for_object(&id)
+    }
+
+    // Text-only imports have no molecule. Allocate on the first chemical edit
+    // after the undo snapshot, or on a disposable preview document.
+    pub(crate) fn ensure_molecule_for_insert(&mut self) {
+        if self.insertion_fragment().is_some() {
+            return;
+        }
+        self.create_insert_molecule();
+    }
+
+    pub(crate) fn create_insert_molecule(&mut self) -> String {
+        let mut blank = Self::blank();
+        let mut object = blank.objects.remove(0);
+        let resource = blank.resources.remove("mol_editor").expect("blank molecule");
+        let mut suffix = 0;
+        let mut resource_id = "mol_editor".to_string();
+        while self.find_scene_object(&object.id).is_some()
+            || self.resources.contains_key(&resource_id)
+            || self.document.layout.splitters.iter().any(|s| s.id == object.id)
+        {
+            suffix += 1;
+            object.id = format!("obj_editor_molecule_{suffix}");
+            resource_id = format!("mol_editor_{suffix}");
+        }
+        if !self.styles.contains_key("style_molecule_default") {
+            object.style_ref = None;
+        }
+        object.payload.resource_ref = Some(resource_id.clone());
+        self.resources.insert(resource_id, resource);
+        let id = object.id.clone();
+        self.objects.push(object);
+        id
+    }
+
     pub fn editable_fragment(&self) -> Option<EditableFragment<'_>> {
         let object = first_molecule_object(&self.objects)?;
         let resource_ref = object.payload.resource_ref.as_ref()?;
@@ -286,15 +375,81 @@ impl ChemSemaDocument {
         Some(EditableFragment { object, fragment })
     }
 
+    pub(crate) fn unlocked_editable_fragments(&self) -> impl Iterator<Item = EditableFragment<'_>> {
+        self.editable_fragments()
+            .into_iter()
+            .filter(|entry| !self.scene_object_is_effectively_locked(&entry.object.id))
+    }
+
+    pub(crate) fn editable_fragment_for_bond(&self, bond_id: &str) -> Option<EditableFragment<'_>> {
+        self.unlocked_editable_fragments()
+            .find(|entry| entry.fragment.bonds.iter().any(|bond| bond.id == bond_id))
+    }
+
+    pub(crate) fn editable_fragment_for_node(&self, node_id: &str) -> Option<EditableFragment<'_>> {
+        self.unlocked_editable_fragments()
+            .find(|entry| entry.fragment.nodes.iter().any(|node| node.id == node_id))
+    }
+
+    pub(crate) fn editable_fragment_mut_for_node(
+        &mut self,
+        node_id: &str,
+    ) -> Option<EditableFragmentMut<'_>> {
+        let object_id = self.editable_fragment_for_node(node_id)?.object.id.clone();
+        self.editable_fragment_mut_for_object(&object_id)
+    }
+
     pub fn editable_fragments(&self) -> Vec<EditableFragment<'_>> {
         let mut out = Vec::new();
-        collect_editable_fragments(&self.objects, &self.resources, &mut out);
+        collect_editable_fragments(&self.objects, &self.resources, &mut out, &self.hidden_cell_contents(true));
         out
     }
 
     pub fn scene_objects(&self) -> Vec<&SceneObject> {
         let mut out = Vec::new();
         collect_scene_objects(&self.objects, &mut out);
+        out
+    }
+
+    // Cell contents are referenced by ID, not necessarily nested under the table.
+    // Keep each child's own visibility for persistence and later restoration.
+    pub(crate) fn hidden_cell_contents(&self, include_locked: bool) -> BTreeSet<&str> {
+        fn visit<'a>(
+            objects: &'a [SceneObject],
+            include_locked: bool,
+            hidden: bool,
+            ids: &mut BTreeSet<&'a str>,
+        ) {
+            for object in objects {
+                let hidden = hidden || !object.visible || (!include_locked && object.locked);
+                if hidden {
+                    if let Some(table) = &object.payload.table {
+                        for cell in &table.cells {
+                            ids.extend(cell.content_object_ids.iter().map(String::as_str));
+                        }
+                    }
+                }
+                if !object.children.is_empty() {
+                    visit(&object.children, include_locked, hidden, ids);
+                }
+            }
+        }
+        let mut ids = BTreeSet::new();
+        visit(&self.objects, include_locked, false, &mut ids);
+        ids
+    }
+
+    // Pointer targets inherit visibility from every ancestor. Keep the full
+    // scene traversal for persistence and resource ownership checks.
+    pub(crate) fn visible_scene_objects(&self) -> Vec<&SceneObject> {
+        let mut out = Vec::new();
+        collect_visible_scene_objects(&self.objects, &mut out, true, &self.hidden_cell_contents(true));
+        out
+    }
+
+    pub(crate) fn visible_unlocked_scene_objects(&self) -> Vec<&SceneObject> {
+        let mut out = Vec::new();
+        collect_visible_scene_objects(&self.objects, &mut out, false, &self.hidden_cell_contents(false));
         out
     }
 
@@ -310,6 +465,35 @@ impl ChemSemaDocument {
         find_scene_object_effective_lock(&self.objects, object_id, false).unwrap_or(false)
     }
 
+    /// Select All also lists nested molecules individually. When a selected group
+    /// is protected, those redundant entries must not bypass the group lock.
+    pub(crate) fn protected_selection_ids(
+        &self,
+        selection: &crate::SelectionState,
+    ) -> BTreeSet<String> {
+        fn visit(
+            objects: &[SceneObject],
+            selected: &BTreeSet<&str>,
+            inherited: bool,
+            protected: &mut BTreeSet<String>,
+        ) {
+            for object in objects {
+                let locked = inherited
+                    || object.locked
+                    || (selected.contains(object.id.as_str())
+                        && contains_locked_object(&object.children));
+                if locked {
+                    protected.insert(object.id.clone());
+                }
+                visit(&object.children, selected, locked, protected);
+            }
+        }
+        let selected = selection.arrow_objects.iter().map(String::as_str).collect();
+        let mut protected = BTreeSet::new();
+        visit(&self.objects, &selected, false, &mut protected);
+        protected
+    }
+
     pub fn ancestor_group_id_for_scene_object(&self, object_id: &str) -> Option<String> {
         find_ancestor_group_id(&self.objects, object_id, None)
     }
@@ -318,8 +502,11 @@ impl ChemSemaDocument {
         &mut self,
         object_ids: &std::collections::BTreeSet<&str>,
     ) -> usize {
-        let removed = remove_scene_objects_by_id(&mut self.objects, object_ids);
+        crate::cdxml::discard_deleted_scene_sources(self, object_ids);
+        let mut removed_ids = BTreeSet::new();
+        let removed = remove_scene_objects_by_id(&mut self.objects, object_ids, &mut removed_ids);
         if removed > 0 {
+            remove_deleted_table_content_references(&mut self.objects, &removed_ids);
             let referenced: BTreeSet<String> = self
                 .scene_objects()
                 .into_iter()
@@ -338,13 +525,29 @@ fn collect_scene_objects<'a>(objects: &'a [SceneObject], out: &mut Vec<&'a Scene
     }
 }
 
+fn collect_visible_scene_objects<'a>(
+    objects: &'a [SceneObject],
+    out: &mut Vec<&'a SceneObject>,
+    include_locked: bool,
+    excluded: &BTreeSet<&str>,
+) {
+    for object in objects
+        .iter()
+        .filter(|object| object.visible && !excluded.contains(object.id.as_str()) && (include_locked || !object.locked))
+    {
+        out.push(object);
+        collect_visible_scene_objects(&object.children, out, include_locked, excluded);
+    }
+}
+
 fn collect_editable_fragments<'a>(
     objects: &'a [SceneObject],
     resources: &'a BTreeMap<String, Resource>,
     out: &mut Vec<EditableFragment<'a>>,
+    excluded: &BTreeSet<&str>,
 ) {
-    for object in objects {
-        if object.object_type == "molecule" && object.visible {
+    for object in objects.iter().filter(|object| object.visible && !excluded.contains(object.id.as_str())) {
+        if object.object_type == "molecule" {
             if let Some(resource_ref) = object.payload.resource_ref.as_ref() {
                 if let Some(fragment) = resources
                     .get(resource_ref)
@@ -354,7 +557,7 @@ fn collect_editable_fragments<'a>(
                 }
             }
         }
-        collect_editable_fragments(&object.children, resources, out);
+        collect_editable_fragments(&object.children, resources, out, excluded);
     }
 }
 
@@ -385,6 +588,14 @@ fn find_scene_object_mut<'a>(
     None
 }
 
+// A whole-group edit must not carry or remove a locked descendant.
+// A direct edit of an unlocked sibling still uses only its ancestor chain.
+pub(crate) fn contains_locked_object(objects: &[SceneObject]) -> bool {
+    objects.iter().any(|object| {
+        object.locked || contains_locked_object(&object.children)
+    })
+}
+
 fn find_scene_object_effective_lock(
     objects: &[SceneObject],
     object_id: &str,
@@ -393,7 +604,7 @@ fn find_scene_object_effective_lock(
     for object in objects {
         let effectively_locked = ancestor_locked || object.locked;
         if object.id == object_id {
-            return Some(effectively_locked);
+            return Some(effectively_locked || contains_locked_object(&object.children));
         }
         if let Some(found) =
             find_scene_object_effective_lock(&object.children, object_id, effectively_locked)
@@ -452,24 +663,54 @@ fn first_molecule_object_mut(objects: &mut [SceneObject]) -> Option<&mut SceneOb
 fn remove_scene_objects_by_id(
     objects: &mut Vec<SceneObject>,
     object_ids: &std::collections::BTreeSet<&str>,
+    removed_ids: &mut BTreeSet<String>,
 ) -> usize {
     let before = objects.len();
-    objects.retain(|object| !object_ids.contains(object.id.as_str()));
+    objects.retain(|object| {
+        if !object_ids.contains(object.id.as_str()) {
+            return true;
+        }
+        removed_ids.insert(object.id.clone());
+        let mut descendants = Vec::new();
+        collect_scene_objects(&object.children, &mut descendants);
+        removed_ids.extend(descendants.into_iter().map(|child| child.id.clone()));
+        false
+    });
     let mut removed = before - objects.len();
     for object in objects {
-        removed += remove_scene_objects_by_id(&mut object.children, object_ids);
+        removed += remove_scene_objects_by_id(&mut object.children, object_ids, removed_ids);
     }
     removed
 }
 
+fn remove_deleted_table_content_references(
+    objects: &mut [SceneObject],
+    removed_ids: &BTreeSet<String>,
+) {
+    for object in objects {
+        if let Some(table) = &mut object.payload.table {
+            for cell in &mut table.cells {
+                cell.content_object_ids
+                    .retain(|id| !removed_ids.contains(id));
+            }
+        }
+        remove_deleted_table_content_references(&mut object.children, removed_ids);
+    }
+}
+
 pub fn parse_document_json(json: &str) -> Result<ChemSemaDocument, String> {
-    let value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    parse_document_json_with_origin(json).map(|(document, _)| document)
+}
+
+pub(crate) fn parse_document_json_with_origin(
+    json: &str,
+) -> Result<(ChemSemaDocument, bool), String> {
+    let mut value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
     format_v02::validate_format_header(&value)?;
-    let mut value = value;
     migrate_legacy_external_connection_points(&mut value);
-    let mut document: ChemSemaDocument =
-        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let (mut document, legacy) = format_v02::decode_document_value(value)?;
     migrate_legacy_hash_bond_styles(&mut document);
+    document.logical_objects.normalize_imported_bracket_tag_ids();
     migrate_legacy_bracket_links(&mut document);
     document.document.layout.validate()?;
     validate_scene_structure_and_references(&document)?;
@@ -488,6 +729,7 @@ pub fn parse_document_json(json: &str) -> Result<ChemSemaDocument, String> {
     validate_image_objects(&document)?;
     validate_geometry_constraint_objects(&document)?;
     validate_molecule_fragment_resources(&document)?;
+    migrate_sdf_record_ids(&mut document)?;
     split_disconnected_molecule_objects(&mut document);
     normalize_text_object_payloads(&mut document);
     normalize_shape_object_payloads(&mut document);
@@ -496,7 +738,203 @@ pub fn parse_document_json(json: &str) -> Result<ChemSemaDocument, String> {
     validate_chemical_properties(&document)?;
     validate_logical_objects(&document)?;
     validate_link_relations(&document)?;
-    Ok(document)
+    Ok((document, legacy))
+}
+
+pub(crate) fn remap_fragment_semantics(
+    fragment: &mut crate::MoleculeFragment,
+    node_replacements: &[(String, String)],
+    bond_replacements: &[(String, String)],
+) {
+    use chemsema_chemical_graph::{StereoCarrierV2, StereoElementV2, StereoReferenceV2};
+
+    let node_map = node_replacements
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    let bond_map = bond_replacements
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    let replace_node = |id: &mut String| {
+        if let Some(next) = node_map.get(id) {
+            *id = next.clone();
+        }
+    };
+    let replace_bond = |id: &mut String| {
+        if let Some(next) = bond_map.get(id) {
+            *id = next.clone();
+        }
+    };
+    let replace_carrier = |carrier: &mut StereoCarrierV2| match carrier {
+        StereoCarrierV2::Atom(atom)
+        | StereoCarrierV2::LonePair(atom)
+        | StereoCarrierV2::DuplicateAtom(atom) => replace_node(atom),
+        StereoCarrierV2::Bond(bond) => replace_bond(bond),
+        StereoCarrierV2::AtomSet(atoms) | StereoCarrierV2::Plane(atoms) => {
+            atoms.iter_mut().for_each(&replace_node)
+        }
+        StereoCarrierV2::Axis(atoms) => atoms.iter_mut().for_each(&replace_node),
+        StereoCarrierV2::Torsion(atoms) => atoms.iter_mut().for_each(&replace_node),
+        StereoCarrierV2::ConjugatedDoubleBondPair(bonds) => {
+            bonds.iter_mut().for_each(&replace_bond)
+        }
+    };
+
+    for element in &mut fragment.stereo {
+        match element {
+            StereoElementV2::Tetrahedral {
+                center, references, ..
+            } => {
+                replace_node(center);
+                for reference in references {
+                    if let StereoReferenceV2::Atom(atom) = reference {
+                        replace_node(atom);
+                    }
+                }
+            }
+            StereoElementV2::DoubleBond {
+                bond,
+                left_reference,
+                right_reference,
+                ..
+            } => {
+                replace_bond(bond);
+                replace_node(left_reference);
+                replace_node(right_reference);
+            }
+            StereoElementV2::EnhancedGroup { .. } => {}
+            StereoElementV2::Extended { carriers, .. }
+            | StereoElementV2::Conformation { carriers, .. }
+            | StereoElementV2::Unspecified { carriers, .. } => {
+                carriers.iter_mut().for_each(&replace_carrier);
+            }
+        }
+    }
+    for interaction in &mut fragment.interactions {
+        for atom in interaction
+            .centers
+            .iter_mut()
+            .flat_map(|center| center.atoms.iter_mut())
+        {
+            replace_node(atom);
+        }
+    }
+    for area in &mut fragment.colored_areas {
+        for bond in &mut area.basis_bonds {
+            replace_bond(bond);
+        }
+        area.basis_bonds.dedup();
+    }
+}
+
+// Older SDF imports restarted n1/b1 in every record. These are local graph
+// references, but editor commands resolve targets across the whole document.
+fn migrate_sdf_record_ids(document: &mut ChemSemaDocument) -> Result<(), String> {
+    let mut records: Vec<_> = document
+        .resources
+        .iter()
+        .filter_map(|(key, resource)| {
+            let index = resource.meta.pointer("/import/sdf/recordIndex")?.as_u64()?;
+            resource.data.as_fragment()?;
+            Some((index, key.clone()))
+        })
+        .collect();
+    if records.len() < 2 {
+        return Ok(());
+    }
+    records.sort();
+    let mut used = BTreeSet::new();
+    let mut duplicate = BTreeSet::new();
+    for (_, key) in &records {
+        let f = document.resources[key].data.as_fragment().unwrap();
+        for id in f
+            .nodes
+            .iter()
+            .map(|n| &n.id)
+            .chain(f.bonds.iter().map(|b| &b.id))
+        {
+            if !used.insert(id.clone()) {
+                duplicate.insert(id.clone());
+            }
+        }
+    }
+    if duplicate.is_empty() {
+        return Ok(());
+    }
+    // A relation outside a record has no local namespace. Avoid silently
+    // binding an ambiguous external reference to the first molecule.
+    fn ambiguous(value: &Value, ids: &BTreeSet<String>, reference: bool) -> bool {
+        match value {
+            Value::String(s) => reference && ids.contains(s),
+            Value::Array(items) => items.iter().any(|v| ambiguous(v, ids, reference)),
+            Value::Object(fields) => fields.iter().any(|(key, v)| {
+                !matches!(key.as_str(), "resources" | "meta" | "styles")
+                    && ambiguous(
+                        v,
+                        ids,
+                        key.ends_with("Id")
+                            || key.ends_with("Ids")
+                            || key.ends_with("Ref")
+                            || key.ends_with("Refs"),
+                    )
+            }),
+            _ => false,
+        }
+    }
+    let snapshot = serde_json::to_value(&*document).map_err(|err| err.to_string())?;
+    if ambiguous(&snapshot, &duplicate, false) {
+        return Err("Ambiguous atom or bond reference in an older multi-record SDF document. Reopen the original SDF to recover the separate structures.".into());
+    }
+    for resource in document.resources.values() {
+        if let Some(f) = resource.data.as_fragment() {
+            used.extend(f.nodes.iter().map(|n| n.id.clone()));
+            used.extend(f.bonds.iter().map(|b| b.id.clone()));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut serial = 0;
+    let mut rename = |id: &mut String, prefix: &str| {
+        if !seen.insert(id.clone()) {
+            loop {
+                serial += 1;
+                let next = format!("{prefix}{serial}");
+                if used.insert(next.clone()) {
+                    return Some((std::mem::replace(id, next.clone()), next));
+                }
+            }
+        }
+        None
+    };
+    for (_, key) in records {
+        let Some(f) = document
+            .resources
+            .get_mut(&key)
+            .and_then(|r| r.data.as_fragment_mut())
+        else {
+            continue;
+        };
+        let nodes: Vec<_> = f
+            .nodes
+            .iter_mut()
+            .filter_map(|n| rename(&mut n.id, "n"))
+            .collect();
+        let bonds: Vec<_> = f
+            .bonds
+            .iter_mut()
+            .filter_map(|b| rename(&mut b.id, "b"))
+            .collect();
+        let map: BTreeMap<_, _> = nodes.iter().cloned().collect();
+        for bond in &mut f.bonds {
+            for id in [&mut bond.begin, &mut bond.end] {
+                if let Some(next) = map.get(id) {
+                    *id = next.clone();
+                }
+            }
+        }
+        remap_fragment_semantics(f, &nodes, &bonds);
+    }
+    Ok(())
 }
 
 fn validate_scene_structure_and_references(document: &ChemSemaDocument) -> Result<(), String> {
@@ -1285,6 +1723,16 @@ fn validate_bio_shape_objects(objects: &[SceneObject]) -> Result<(), String> {
     Ok(())
 }
 
+fn reaction_step_scene_ids(step: &crate::ReactionStepData) -> impl Iterator<Item = &String> {
+    step.reactant_entity_ids
+        .iter()
+        .chain(&step.product_entity_ids)
+        .chain(&step.arrow_object_ids)
+        .chain(&step.plus_object_ids)
+        .chain(&step.objects_above_arrow)
+        .chain(&step.objects_below_arrow)
+}
+
 fn validate_stoichiometry_objects(
     document: &ChemSemaDocument,
     scene_ids: &BTreeSet<String>,
@@ -1310,15 +1758,7 @@ fn validate_stoichiometry_objects(
                     step.id
                 ));
             }
-            for entity_id in step
-                .reactant_entity_ids
-                .iter()
-                .chain(step.product_entity_ids.iter())
-                .chain(step.arrow_object_ids.iter())
-                .chain(step.plus_object_ids.iter())
-                .chain(step.objects_above_arrow.iter())
-                .chain(step.objects_below_arrow.iter())
-            {
+            for entity_id in reaction_step_scene_ids(step) {
                 if !scene_ids.contains(entity_id) {
                     return Err(format!(
                         "reaction step '{}' references missing scene object '{}'",
@@ -1557,23 +1997,81 @@ fn validate_native_rgb_color(color: &str, kind: &str, id: &str) -> Result<(), St
     }
 }
 
+fn referenced_scene_ids(document: &ChemSemaDocument) -> BTreeSet<String> {
+    let mut ids = document.logical_objects.referenced_entity_ids();
+    ids.extend(document.orders.reading.iter().cloned());
+    ids.extend(document.links.iter().flat_map(|link| {
+        link.endpoints
+            .iter()
+            .map(|endpoint| endpoint.entity_id.clone())
+    }));
+    ids.extend(
+        document
+            .reaction_schemes
+            .iter()
+            .flat_map(|scheme| &scheme.steps)
+            .flat_map(reaction_step_scene_ids)
+            .cloned(),
+    );
+    for property in &document.chemical_properties {
+        ids.extend(property.basis_entity_ids.iter().cloned());
+        ids.extend(property.display_object_id.iter().cloned());
+    }
+    for object in document.scene_objects() {
+        let payload = &object.payload;
+        if let Some(grid) = &payload.stoichiometry_grid {
+            ids.extend(
+                grid.components
+                    .iter()
+                    .filter_map(|component| component.reference_entity_id.clone()),
+            );
+        }
+        if let Some(table) = &payload.table {
+            ids.extend(
+                table
+                    .cells
+                    .iter()
+                    .flat_map(|cell| cell.content_object_ids.iter().cloned()),
+            );
+        }
+        if let Some(geometry) = &payload.geometry {
+            ids.extend(geometry.basis_entity_ids.iter().cloned());
+        }
+        if let Some(constraint) = &payload.constraint {
+            ids.extend(constraint.basis_entity_ids.iter().cloned());
+        }
+    }
+    ids
+}
+
 fn split_disconnected_molecule_objects(document: &mut ChemSemaDocument) {
     let mut next_index = next_available_molecule_index(document);
+    // Legacy aggregate fragments can be split only when no persisted relation
+    // depends on the identity of the whole scene object.
+    let referenced_ids = referenced_scene_ids(document);
     let ChemSemaDocument {
         objects, resources, ..
     } = document;
-    split_disconnected_molecule_objects_in(objects, resources, &mut next_index);
+    split_disconnected_molecule_objects_in(objects, resources, &referenced_ids, &mut next_index);
 }
 
 fn split_disconnected_molecule_objects_in(
     objects: &mut Vec<SceneObject>,
     resources: &mut BTreeMap<String, Resource>,
+    referenced_ids: &BTreeSet<String>,
     next_index: &mut usize,
 ) {
     let mut index = 0;
     while index < objects.len() {
-        split_disconnected_molecule_objects_in(&mut objects[index].children, resources, next_index);
-        if !is_disconnected_molecule_split_candidate(&objects[index]) {
+        split_disconnected_molecule_objects_in(
+            &mut objects[index].children,
+            resources,
+            referenced_ids,
+            next_index,
+        );
+        if referenced_ids.contains(&objects[index].id)
+            || !is_disconnected_molecule_split_candidate(&objects[index])
+        {
             index += 1;
             continue;
         }
@@ -1613,7 +2111,12 @@ fn is_disconnected_molecule_split_candidate(object: &SceneObject) -> bool {
         .meta
         .get("preserveDisconnectedComponents")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        // Older SDF imports also represent one record, including salts
+        // and solvates. Splitting it duplicates its identifiers and fields.
+        .unwrap_or_else(|| {
+            object.meta.get("source").and_then(Value::as_str) == Some("sdf")
+                && object.meta.get("recordIndex").is_some_and(Value::is_u64)
+        });
     object.visible
         && !preserve_disconnected_components
         && object.transform.rotate.abs() <= EPSILON
@@ -2045,7 +2548,7 @@ fn legacy_component_scene_objects(
         .map(|component| {
             let resource_id = next_available_molecule_resource_id(resources, next_index);
             let mut resource = source_resource.clone();
-            resource.data = ResourceData::Fragment(component.fragment.clone());
+            resource.data = ResourceData::fragment(component.fragment.clone());
             annotate_legacy_resource_meta(
                 &mut resource,
                 component.component_index,
@@ -2161,7 +2664,7 @@ pub(crate) fn translate_node_label_geometry(label: &mut NodeLabel, delta_x: f64,
             point[1] = round2(point[1] + delta_y);
         }
     }
-    for polygon in &mut label.glyph_clip_polygons {
+    for polygon in Arc::make_mut(&mut label.glyph_clip_polygons) {
         for point in polygon {
             point[0] = round2(point[0] + delta_x);
             point[1] = round2(point[1] + delta_y);
@@ -2696,6 +3199,8 @@ pub(crate) fn normalize_fragment_label_payloads(document: &mut ChemSemaDocument)
         .filter(|value| value.is_finite() && *value > EPSILON)
         .unwrap_or(crate::DEFAULT_BOND_STROKE);
     let glyph_clip_profile = crate::GlyphClipProfile::from_margin_width(margin_width);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let mut prepared_labels = 0_usize;
     for resource in document.resources.values_mut() {
         let Some(fragment) = resource.data.as_fragment_mut() else {
             continue;
@@ -2707,7 +3212,7 @@ pub(crate) fn normalize_fragment_label_payloads(document: &mut ChemSemaDocument)
             .map(|node| node.id.clone())
             .collect();
         for node_id in node_ids {
-            crate::engine::refresh_attached_node_label_geometry_for_node_without_implicit_hydrogen_refresh(
+            crate::engine::refresh_node_label_layout_before_polygon_rebuild(
                 fragment,
                 [0.0, 0.0],
                 &node_id,
@@ -2717,6 +3222,8 @@ pub(crate) fn normalize_fragment_label_payloads(document: &mut ChemSemaDocument)
         }
         for node in &mut fragment.nodes {
             if let Some(label) = &mut node.label {
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                crate::glyph_kernel::prepare_label_heap(&mut prepared_labels, 1);
                 normalize_node_label_payload(label, node.position, glyph_clip_profile);
             }
         }
@@ -2785,14 +3292,14 @@ fn normalize_node_label_payload(
     rebuild_node_label_glyph_polygons(label, node_position, glyph_clip_profile);
 }
 
-fn rebuild_node_label_glyph_polygons(
+pub(crate) fn rebuild_node_label_glyph_polygons(
     label: &mut NodeLabel,
     node_position: [f64; 2],
     glyph_clip_profile: crate::GlyphClipProfile,
 ) {
     if !label.has_visible_text() {
         label.glyph_polygons.clear();
-        label.glyph_clip_polygons.clear();
+        label.glyph_clip_polygons = Default::default();
         return;
     }
 
@@ -2846,7 +3353,7 @@ fn rebuild_node_label_glyph_polygons(
         glyph_clip_profile,
     );
     label.glyph_polygons = geometry.glyph_polygons;
-    label.glyph_clip_polygons = geometry.clip_polygons;
+    label.glyph_clip_polygons = geometry.clip_polygons.into();
     label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
 }
 
@@ -3974,7 +4481,7 @@ pub struct Resource {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ResourceData {
-    Fragment(MoleculeFragment),
+    Fragment(Arc<MoleculeFragment>),
     Text(String),
     Json(Value),
 }
@@ -3998,7 +4505,7 @@ impl<'de> Deserialize<'de> for ResourceData {
         });
         if is_fragment {
             if let Ok(fragment) = serde_json::from_value(value.clone()) {
-                return Ok(Self::Fragment(fragment));
+                return Ok(Self::fragment(fragment));
             }
         }
         Ok(Self::Json(value))
@@ -4017,6 +4524,10 @@ pub struct ImageResourceData {
 }
 
 impl ResourceData {
+    pub fn fragment(fragment: MoleculeFragment) -> Self {
+        Self::Fragment(Arc::new(fragment))
+    }
+
     pub fn as_fragment(&self) -> Option<&MoleculeFragment> {
         match self {
             Self::Fragment(fragment) => Some(fragment),
@@ -4026,7 +4537,7 @@ impl ResourceData {
 
     pub fn as_fragment_mut(&mut self) -> Option<&mut MoleculeFragment> {
         match self {
-            Self::Fragment(fragment) => Some(fragment),
+            Self::Fragment(fragment) => Some(Arc::make_mut(fragment)),
             _ => None,
         }
     }
@@ -4556,7 +5067,7 @@ pub struct NodeLabel {
     /// current MarginWidth whenever a document is loaded or a label edit is
     /// committed; it is deliberately not a CCJS persistence authority.
     #[serde(skip)]
-    pub glyph_clip_polygons: Vec<Vec<[f64; 2]>>,
+    pub glyph_clip_polygons: Arc<Vec<Vec<[f64; 2]>>>,
     /// Parallel ownership for `glyph_clip_polygons`. `Some(i)` identifies the
     /// visible glyph that produced the contour; `None` is a shared run-axis
     /// contact envelope. Like the polygons, this is rebuilt rather than saved.
@@ -4673,6 +5184,22 @@ pub struct Bond {
     pub line_weights: BondLineWeights,
     #[serde(default)]
     pub meta: Value,
+}
+
+impl Bond {
+    /// ChemDraw uses Wavy with BS=N. BS=N alone also occurs on ordinary bonds.
+    pub(crate) fn has_unknown_alkene_stereo(&self) -> bool {
+        self.order == 2
+            && self.stereo.is_none()
+            && !matches!(
+                self.properties.absolute_stereo,
+                BondAbsoluteStereo::E | BondAbsoluteStereo::Z
+            )
+            && (self.line_styles.main == BondLinePattern::Wavy
+                || self.meta.pointer("/import/sdf/stereo").and_then(Value::as_u64) == Some(3)
+                || self.meta.pointer("/chemistry/smiles/unspecifiedAlkene")
+                    .and_then(Value::as_bool) == Some(true))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4835,6 +5362,31 @@ fn fragment_content_bbox(nodes: &[Node]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn molecule_resource_snapshots_share_geometry_until_mutated() {
+        let mut resource = ResourceData::fragment(MoleculeFragment::blank());
+        let prior = resource.clone();
+        assert!(std::ptr::eq(
+            prior.as_fragment().unwrap(),
+            resource.as_fragment().unwrap()
+        ));
+
+        resource.as_fragment_mut().unwrap().nodes.push(Node::carbon(
+            "n_unchanged_snapshot".into(),
+            Point::new(84.0, 48.0),
+        ));
+        assert!(prior.as_fragment().unwrap().nodes.is_empty());
+        assert_eq!(resource.as_fragment().unwrap().nodes.len(), 1);
+
+        let encoded = serde_json::to_string(&resource).unwrap();
+        let decoded: ResourceData = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(resource, decoded);
+        assert_eq!(
+            decoded.as_fragment().unwrap().nodes[0].position,
+            [84.0, 48.0]
+        );
+    }
 
     #[test]
     fn canonical_arrow_head_kind_preserves_curved_variants() {
@@ -5117,7 +5669,7 @@ mod tests {
             Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: ResourceData::Fragment(MoleculeFragment {
+                data: ResourceData::fragment(MoleculeFragment {
                     schema: "chemsema.molecule.fragment2d".to_string(),
                     bbox: [0.0, 0.0, 20.0, 20.0],
                     nodes: vec![Node {
@@ -5167,7 +5719,7 @@ mod tests {
                                 [1.0, 1.0],
                                 [0.0, 1.0],
                             ]],
-                            glyph_clip_polygons: Vec::new(),
+                            glyph_clip_polygons: Default::default(),
                             glyph_clip_polygon_owners: Vec::new(),
                             box_value: Some([10.0, 2.0, 17.2, 10.0]),
                             meta: json!({
@@ -5388,54 +5940,55 @@ mod tests {
         assert_eq!(document.objects[1].transform.translate, [82.0, 14.5]);
     }
 
-    #[test]
-    fn parse_document_json_splits_unmarked_disconnected_visible_molecule() {
-        let document = parse_document_json(
-            &json!({
-                "format": { "name": "chemsema", "version": "0.1" },
-                "document": {
-                    "id": "doc_unmarked_disconnected_molecule",
-                    "title": "unmarked disconnected molecule",
-                    "page": { "width": 140.0, "height": 80.0, "background": "#ffffff" }
+    fn unmarked_disconnected_molecule_fixture() -> Value {
+        json!({
+            "format": { "name": "chemsema", "version": "0.1" },
+            "document": {
+                "id": "doc_unmarked_disconnected_molecule",
+                "title": "unmarked disconnected molecule",
+                "page": { "width": 140.0, "height": 80.0, "background": "#ffffff" }
+            },
+            "objects": [{
+                "id": "obj_molecule_001",
+                "type": "molecule",
+                "visible": true,
+                "transform": {
+                    "translate": [10.0, 10.0],
+                    "rotate": 0.0,
+                    "scale": [1.0, 1.0]
                 },
-                "objects": [{
-                    "id": "obj_molecule_001",
-                    "type": "molecule",
-                    "visible": true,
-                    "transform": {
-                        "translate": [10.0, 10.0],
-                        "rotate": 0.0,
-                        "scale": [1.0, 1.0]
-                    },
-                    "payload": {
-                        "resourceRef": "mol_001",
-                        "bbox": [0.0, 0.0, 102.0, 10.0]
-                    }
-                }],
-                "resources": {
-                    "mol_001": {
-                        "type": "molecule_fragment2d",
-                        "encoding": "chemsema.molecule.fragment2d",
-                        "data": {
-                            "schema": "chemsema.molecule.fragment2d",
-                            "bbox": [0.0, 0.0, 102.0, 10.0],
-                            "nodes": [
-                                { "id": "n1", "element": "C", "atomicNumber": 6, "position": [0.0, 5.0], "charge": 0, "numHydrogens": 0 },
-                                { "id": "n2", "element": "C", "atomicNumber": 6, "position": [30.0, 5.0], "charge": 0, "numHydrogens": 0 },
-                                { "id": "n3", "element": "C", "atomicNumber": 6, "position": [72.0, 5.0], "charge": 0, "numHydrogens": 0 },
-                                { "id": "n4", "element": "C", "atomicNumber": 6, "position": [102.0, 5.0], "charge": 0, "numHydrogens": 0 }
-                            ],
-                            "bonds": [
-                                { "id": "b1", "begin": "n1", "end": "n2", "order": 1 },
-                                { "id": "b2", "begin": "n3", "end": "n4", "order": 1 }
-                            ]
-                        }
+                "payload": {
+                    "resourceRef": "mol_001",
+                    "bbox": [0.0, 0.0, 102.0, 10.0]
+                }
+            }],
+            "resources": {
+                "mol_001": {
+                    "type": "molecule_fragment2d",
+                    "encoding": "chemsema.molecule.fragment2d",
+                    "data": {
+                        "schema": "chemsema.molecule.fragment2d",
+                        "bbox": [0.0, 0.0, 102.0, 10.0],
+                        "nodes": [
+                            { "id": "n1", "element": "C", "atomicNumber": 6, "position": [0.0, 5.0], "charge": 0, "numHydrogens": 0 },
+                            { "id": "n2", "element": "C", "atomicNumber": 6, "position": [30.0, 5.0], "charge": 0, "numHydrogens": 0 },
+                            { "id": "n3", "element": "C", "atomicNumber": 6, "position": [72.0, 5.0], "charge": 0, "numHydrogens": 0 },
+                            { "id": "n4", "element": "C", "atomicNumber": 6, "position": [102.0, 5.0], "charge": 0, "numHydrogens": 0 }
+                        ],
+                        "bonds": [
+                            { "id": "b1", "begin": "n1", "end": "n2", "order": 1 },
+                            { "id": "b2", "begin": "n3", "end": "n4", "order": 1 }
+                        ]
                     }
                 }
-            })
-            .to_string(),
-        )
-        .expect("unmarked disconnected molecule should parse");
+            }
+        })
+    }
+
+    #[test]
+    fn parse_document_json_splits_unmarked_disconnected_visible_molecule() {
+        let document = parse_document_json(&unmarked_disconnected_molecule_fixture().to_string())
+            .expect("unmarked disconnected molecule should parse");
 
         assert!(!document.resources.contains_key("mol_001"));
         assert_eq!(document.objects.len(), 2);
@@ -5448,6 +6001,47 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 1]
         );
+    }
+
+    #[test]
+    fn parse_document_json_keeps_referenced_disconnected_molecule_on_repeated_open() {
+        let mut legacy = unmarked_disconnected_molecule_fixture();
+        legacy["objects"][0]["id"] = json!("obj_reactant");
+        legacy["objects"].as_array_mut().unwrap().push(json!({
+            "id": "obj_arrow",
+            "type": "line",
+            "payload": {
+                "kind": "line", "points": [[125.0, 10.0], [160.0, 10.0]], "head": "end"
+            }
+        }));
+        let mut document: ChemSemaDocument = serde_json::from_value(legacy).unwrap();
+        document.reaction_schemes.push(crate::ReactionSchemeData {
+            id: "scheme".to_string(),
+            steps: vec![crate::ReactionStepData {
+                id: "step".to_string(),
+                reactant_entity_ids: vec!["obj_reactant".to_string()],
+                arrow_object_ids: vec!["obj_arrow".to_string()],
+                ..Default::default()
+            }],
+        });
+        let snapshot = serde_json::to_string(&document).unwrap();
+        let reopened = parse_document_json(&snapshot).unwrap();
+        let saved = serde_json::to_string(&reopened).unwrap();
+        let reopened_again = parse_document_json(&saved).unwrap();
+
+        assert_eq!(reopened.reaction_schemes, document.reaction_schemes);
+        assert_eq!(
+            reopened
+                .editable_fragments()
+                .into_iter()
+                .find(|entry| entry.object.id == "obj_reactant")
+                .unwrap()
+                .fragment
+                .bonds
+                .len(),
+            2
+        );
+        assert_eq!(serde_json::to_string(&reopened_again).unwrap(), saved);
     }
 
     #[test]
@@ -5573,7 +6167,7 @@ mod tests {
             Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: ResourceData::Fragment(MoleculeFragment {
+                data: ResourceData::fragment(MoleculeFragment {
                     schema: "chemsema.molecule.fragment2d".to_string(),
                     bbox: [0.0, 0.0, 60.0, 60.0],
                     nodes: vec![Node {
@@ -5618,7 +6212,7 @@ mod tests {
                             line_height_mode: "variable".to_string(),
                             line_advances: Vec::new(),
                             glyph_polygons: Vec::new(),
-                            glyph_clip_polygons: Vec::new(),
+                            glyph_clip_polygons: Default::default(),
                             glyph_clip_polygon_owners: Vec::new(),
                             box_value: None,
                             meta: json!({

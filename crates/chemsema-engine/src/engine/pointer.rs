@@ -125,7 +125,7 @@ impl Engine {
                 hit_test_endpoint(&self.state.document, point, endpoint_hit_radius)
             {
                 if endpoint.label_anchor.is_some() {
-                    if let Some(entry) = self.state.document.editable_fragment() {
+                    if let Some(entry) = self.state.document.editable_fragment_for_node(&endpoint.node_id) {
                         if let Some(node) = entry
                             .fragment
                             .nodes
@@ -512,9 +512,7 @@ impl Engine {
         self.arrow_edit_drag = None;
         self.tlc_spot_drag = None;
         self.orbital_drag = None;
-        self.selection_drag = None;
-        self.selection_rotate_drag = None;
-        self.selection_resize_drag = None;
+        self.cancel_selection_transform_preview();
         self.template_drag = None;
         self.shape_drag = None;
         self.shape_edit_drag = None;
@@ -634,7 +632,7 @@ impl Engine {
         &self,
         bond_id: &str,
     ) -> Option<SelectionState> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.editable_fragment_for_bond(bond_id)?;
         let bond = entry
             .fragment
             .bonds
@@ -647,7 +645,7 @@ impl Engine {
         &self,
         node_id: &str,
     ) -> Option<SelectionState> {
-        let entry = self.state.document.editable_fragment()?;
+        let entry = self.state.document.editable_fragment_for_node(node_id)?;
         if !entry.fragment.nodes.iter().any(|node| node.id == node_id) {
             return None;
         }

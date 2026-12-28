@@ -90,6 +90,7 @@ pub(super) fn apply_selection_drag_to_document(
         }
     }
 
+    let mut symbol_delta = [round2(delta_x), round2(delta_y)];
     match &drag.mode {
         SelectionMoveMode::Translate => {
             for original in &drag.node_originals {
@@ -145,8 +146,18 @@ pub(super) fn apply_selection_drag_to_document(
                         round2(target.x - object_translate[0]),
                         round2(target.y - object_translate[1]),
                     ];
+                    symbol_delta = [
+                        node.position[0] - original.position[0],
+                        node.position[1] - original.position[1],
+                    ];
                 }
             }
+        }
+    }
+    for (id, original) in &drag.attached_symbol_translations {
+        if let Some(symbol) = engine.state.document.find_scene_object_mut(id) {
+            symbol.transform.translate =
+                [original[0] + symbol_delta[0], original[1] + symbol_delta[1]];
         }
     }
     let stroke_width = engine.options.bond_stroke_world_pt().value();

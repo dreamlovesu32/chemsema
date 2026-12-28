@@ -9,12 +9,11 @@ pub fn anchor_from_point(document: &ChemSemaDocument, point: Point) -> Option<Bo
             label_anchor: hit.label_anchor,
         });
     }
-    document.editable_fragment()?;
     Some(BondAnchor {
         node_id: None,
-        object_id: document
-            .editable_fragment()
-            .map(|entry| entry.object.id.clone()),
+        // A free point identifies no molecule. Resolve the destination at
+        // commit time, after the undo snapshot, or use the snapped endpoint.
+        object_id: None,
         point,
         label_anchor: None,
     })
@@ -42,7 +41,7 @@ fn editable_fragment_for_anchor<'a>(
             return Some(entry);
         }
     }
-    document.editable_fragment()
+    document.insertion_fragment()
 }
 
 pub fn adjacent_directions(entry: &EditableFragment<'_>, node_id: &str) -> Vec<f64> {

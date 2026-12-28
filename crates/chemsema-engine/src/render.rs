@@ -6,7 +6,7 @@ use crate::{
     DEFAULT_MOLECULE_LABEL_FONT_SIZE_PT, EPSILON,
 };
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[path = "render/bond_geometry.rs"]
 mod bond_geometry;
@@ -47,8 +47,9 @@ use contact::{
 };
 use geometry_constraint_render::render_geometry_constraint_object;
 use legacy_render::render_legacy_molecule_object;
+pub(crate) use object_render::render_line_object;
 use object_render::{
-    render_bracket_object, render_curve_object, render_line_object, render_molecule_object,
+    render_bracket_object, render_curve_object, render_molecule_object,
     render_molecule_object_targets, render_shape_object, render_stoichiometry_grid_object,
     render_table_object, render_text_object,
 };
@@ -185,7 +186,7 @@ pub(crate) enum ArrowNoGoGeometry {
 pub fn render_document(document: &ChemSemaDocument) -> Vec<RenderPrimitive> {
     let mut out = Vec::new();
     let mut sequence = 0;
-    render_scene_objects_layered(&mut out, &mut sequence, document, &document.objects, None);
+    render_scene_objects_layered(&mut out, &mut sequence, document, &document.objects, None, &document.hidden_cell_contents(true));
     out.sort_by(|a, b| {
         a.z_index
             .cmp(&b.z_index)
@@ -206,6 +207,7 @@ pub fn render_document_targets(
 ) -> Vec<RenderPrimitive> {
     let mut out = Vec::new();
     let expanded_bond_ids = expand_target_bond_ids_with_document_crossings(document, bond_ids);
+    let excluded = document.hidden_cell_contents(true);
     for object in &document.objects {
         render_scene_object_targets(
             &mut out,
@@ -215,6 +217,7 @@ pub fn render_document_targets(
             &expanded_bond_ids,
             object_ids,
             false,
+            &excluded,
         );
     }
     insert_bond_margin_silhouettes(document, out)
@@ -224,33 +227,55 @@ fn insert_bond_margin_silhouettes(
     document: &ChemSemaDocument,
     primitives: Vec<RenderPrimitive>,
 ) -> Vec<RenderPrimitive> {
+    // A single bond can produce multiple primitives, but cannot cross itself.
+    let mut ids = primitives.iter().filter_map(|part| {
+        if part.role() != RenderRole::DocumentBond {
+            return None;
+        }
+        part.object_id().zip(primitive_bond_id(part))
+    });
+    let has_pair = ids.next().is_some_and(|first| ids.any(|next| next != first));
+    if !has_pair {
+        return primitives;
+    }
     let bonds = collect_document_bond_render_info(document);
     let mut rendered_bonds: Vec<&DocumentBondRenderInfo> = Vec::new();
-    let mut prepared_bond_keys = BTreeSet::new();
     let mut with_silhouettes = Vec::with_capacity(primitives.len() * 2);
+    let mut bond_slots: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for primitive in primitives {
-        if primitive.role() == RenderRole::DocumentBond {
-            if let (Some(object_id), Some(bond_id)) =
-                (primitive.object_id(), primitive_bond_id(&primitive))
-            {
-                let key = (Some(object_id.to_string()), bond_id.to_string());
-                if prepared_bond_keys.insert(key.clone()) {
-                    if let Some(info) = bonds.get(&key) {
-                        let crossing_primitives = prepare_bond_crossings(
-                            document,
-                            &mut with_silhouettes,
-                            &rendered_bonds,
-                            info,
-                        );
-                        with_silhouettes.extend(crossing_primitives);
-                        rendered_bonds.push(info);
-                    }
-                }
+        let bond = if primitive.role() == RenderRole::DocumentBond {
+            primitive
+                .object_id()
+                .zip(primitive_bond_id(&primitive))
+                .and_then(|(object_id, bond_id)| {
+                    bonds.get(&(Some(object_id.to_string()), bond_id.to_string()))
+                })
+        } else {
+            None
+        };
+        if let Some(info) = bond {
+            let key = (info.object_id.as_deref(), info.id.as_str());
+            if !bond_slots.contains_key(&key) {
+                let crossing_primitives = prepare_bond_crossings(
+                    document,
+                    &mut with_silhouettes,
+                    &bond_slots,
+                    &rendered_bonds,
+                    info,
+                );
+                with_silhouettes.extend(crossing_primitives.into_iter().map(|part| vec![part]));
+                rendered_bonds.push(info);
             }
+            bond_slots
+                .entry(key)
+                .or_default()
+                .push(with_silhouettes.len());
         }
-        with_silhouettes.push(primitive);
+        // A split may replace one primitive with two while keeping both at
+        // its original position relative to other bonds and scene objects.
+        with_silhouettes.push(vec![primitive]);
     }
-    with_silhouettes
+    with_silhouettes.into_iter().flatten().collect()
 }
 
 #[derive(Debug)]
@@ -263,6 +288,7 @@ struct DocumentBondRenderInfo {
     end_point: Point,
     margin_width: f64,
     crossing_envelope: BondCrossingEnvelope,
+    crossing_bounds: BondCrossingBounds,
     explicit_crossings: Option<BTreeSet<String>>,
     can_split_crossings: bool,
 }
@@ -279,6 +305,63 @@ struct BondCrossingEnvelope {
     silhouette_end: CrossingOffsets,
     clearance_start: CrossingOffsets,
     clearance_end: CrossingOffsets,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CrossingStripBounds {
+    min: Point,
+    max: Point,
+}
+
+impl CrossingStripBounds {
+    fn for_segment(start: Point, end: Point, padding: f64) -> Self {
+        Self {
+            min: Point::new(start.x.min(end.x) - padding, start.y.min(end.y) - padding),
+            max: Point::new(start.x.max(end.x) + padding, start.y.max(end.y) + padding),
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        !(self.max.x < other.min.x
+            || other.max.x < self.min.x
+            || self.max.y < other.min.y
+            || other.max.y < self.min.y)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BondCrossingBounds {
+    silhouette: CrossingStripBounds,
+    clearance: CrossingStripBounds,
+}
+
+impl BondCrossingBounds {
+    fn for_segment(
+        start: Point,
+        end: Point,
+        envelope: BondCrossingEnvelope,
+        margin_width: f64,
+    ) -> Self {
+        // Enclose the centerline and the finite crossing strips. Adding both
+        // margins also covers rotated offsets beyond either endpoint.
+        let maximum_offset = |first: CrossingOffsets, last: CrossingOffsets| {
+            first
+                .min
+                .abs()
+                .max(first.max.abs())
+                .max(last.min.abs())
+                .max(last.max.abs())
+        };
+        let silhouette_padding =
+            maximum_offset(envelope.silhouette_start, envelope.silhouette_end) + 0.05 + EPSILON;
+        let clearance_padding = maximum_offset(envelope.clearance_start, envelope.clearance_end)
+            + 2.0 * margin_width.abs()
+            + EPSILON;
+        Self {
+            silhouette: CrossingStripBounds::for_segment(start, end, silhouette_padding),
+            clearance: CrossingStripBounds::for_segment(start, end, clearance_padding),
+        }
+    }
 }
 
 fn collect_document_bond_render_info(
@@ -317,6 +400,7 @@ fn collect_object_bond_render_info(
                 let object_id = Some(object.id.clone());
                 let crossing_envelope =
                     document_bond_crossing_envelope(bond, start, end_point, stroke_width);
+                let margin_width = document_margin_width_for_bond(document, bond, stroke_width);
                 bonds.insert(
                     (object_id.clone(), bond.id.clone()),
                     DocumentBondRenderInfo {
@@ -326,8 +410,14 @@ fn collect_object_bond_render_info(
                         end: bond.end.clone(),
                         start,
                         end_point,
-                        margin_width: document_margin_width_for_bond(document, bond, stroke_width),
+                        margin_width,
                         crossing_envelope,
+                        crossing_bounds: BondCrossingBounds::for_segment(
+                            start,
+                            end_point,
+                            crossing_envelope,
+                            margin_width,
+                        ),
                         explicit_crossings: imported_cdxml_crossing_bonds(bond),
                         can_split_crossings: bond.order == 1
                             && bond_stereo_kind(bond).is_none()
@@ -344,13 +434,23 @@ fn collect_object_bond_render_info(
 
 fn prepare_bond_crossings(
     document: &ChemSemaDocument,
-    primitives: &mut Vec<RenderPrimitive>,
+    primitives: &mut [Vec<RenderPrimitive>],
+    bond_slots: &BTreeMap<(Option<&str>, &str), Vec<usize>>,
     rendered_bonds: &[&DocumentBondRenderInfo],
     over_bond: &DocumentBondRenderInfo,
 ) -> Vec<RenderPrimitive> {
     if over_bond.margin_width <= EPSILON {
         return Vec::new();
     }
+    let opaque_background = document
+        .document
+        .page
+        .background
+        .strip_prefix('#')
+        .is_some_and(|rgb| {
+            matches!(rgb.len(), 3 | 6) && rgb.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+    let mut painted_polygons = HashSet::new();
     rendered_bonds
         .iter()
         .filter_map(|under_bond| {
@@ -360,7 +460,12 @@ fn prepare_bond_crossings(
             if let Some(crossing) = bond_crossing_point_for_margin(under_bond, over_bond) {
                 if under_bond.can_split_crossings
                     && over_bond.can_split_crossings
-                    && split_rendered_bond_at_crossing(primitives, under_bond, over_bond, crossing)
+                    && split_rendered_bond_at_crossing(
+                        primitives,
+                        &bond_slots[&(under_bond.object_id.as_deref(), under_bond.id.as_str())],
+                        over_bond,
+                        crossing,
+                    )
                 {
                     None
                 } else {
@@ -379,27 +484,34 @@ fn prepare_bond_crossings(
                 )
             }
         })
+        .filter(|primitive| match primitive {
+            // This batch is drawn together just before the same upper bond.
+            // Repeating an identical opaque mask adds no area to the knockout.
+            RenderPrimitive::Polygon {
+                role: RenderRole::DocumentKnockout,
+                points,
+                ..
+            } if opaque_background => painted_polygons.insert(
+                points
+                    .iter()
+                    .map(|point| [point.x.to_bits(), point.y.to_bits()])
+                    .collect::<Vec<_>>(),
+            ),
+            _ => true,
+        })
         .collect()
 }
 
 fn split_rendered_bond_at_crossing(
-    primitives: &mut Vec<RenderPrimitive>,
-    under_bond: &DocumentBondRenderInfo,
+    primitives: &mut [Vec<RenderPrimitive>],
+    slots: &[usize],
     over_bond: &DocumentBondRenderInfo,
     crossing: Point,
 ) -> bool {
-    let matches_under_bond = |primitive: &RenderPrimitive| {
-        primitive.role() == RenderRole::DocumentBond
-            && primitive.object_id() == under_bond.object_id.as_deref()
-            && primitive_bond_id(primitive) == Some(under_bond.id.as_str())
-    };
-    let matching = primitives
-        .iter()
-        .filter(|primitive| matches_under_bond(primitive))
-        .collect::<Vec<_>>();
-    if matching.is_empty()
-        || matching
+    if slots.iter().all(|slot| primitives[*slot].is_empty())
+        || slots
             .iter()
+            .flat_map(|slot| &primitives[*slot])
             .any(|primitive| !matches!(primitive, RenderPrimitive::Polygon { .. }))
     {
         return false;
@@ -414,53 +526,52 @@ fn split_rendered_bond_at_crossing(
     let offsets = over_bond.clearance_offsets_at(crossing);
     let lower_boundary = offsets.min - over_bond.margin_width;
     let upper_boundary = offsets.max + over_bond.margin_width;
-    let previous = std::mem::take(primitives);
-    for primitive in previous {
-        if !matches_under_bond(&primitive) {
-            primitives.push(primitive);
-            continue;
-        }
-        let RenderPrimitive::Polygon {
-            role,
-            object_id,
-            node_id,
-            bond_id,
-            points,
-            fill,
-            stroke,
-            stroke_width,
-        } = primitive
-        else {
-            unreachable!("ordinary split crossing was prevalidated as polygon geometry");
-        };
-        let before = clip_polygon_to_crossing_half_plane(
-            &points,
-            crossing,
-            over_normal,
-            lower_boundary,
-            false,
-        );
-        let after = clip_polygon_to_crossing_half_plane(
-            &points,
-            crossing,
-            over_normal,
-            upper_boundary,
-            true,
-        );
-        for clipped in [before, after] {
-            if clipped.len() < 3 || polygon_area_signed(&clipped).abs() <= 1.0e-4 {
-                continue;
-            }
-            primitives.push(RenderPrimitive::Polygon {
+    for &slot in slots {
+        let parts = &mut primitives[slot];
+        let previous = std::mem::take(parts);
+        for primitive in previous {
+            let RenderPrimitive::Polygon {
                 role,
-                object_id: object_id.clone(),
-                node_id: node_id.clone(),
-                bond_id: bond_id.clone(),
-                points: clipped,
-                fill: fill.clone(),
-                stroke: stroke.clone(),
+                object_id,
+                node_id,
+                bond_id,
+                points,
+                fill,
+                stroke,
                 stroke_width,
-            });
+            } = primitive
+            else {
+                unreachable!("ordinary split crossing was prevalidated as polygon geometry");
+            };
+            let before = clip_polygon_to_crossing_half_plane(
+                &points,
+                crossing,
+                over_normal,
+                lower_boundary,
+                false,
+            );
+            let after = clip_polygon_to_crossing_half_plane(
+                &points,
+                crossing,
+                over_normal,
+                upper_boundary,
+                true,
+            );
+            for clipped in [before, after] {
+                if clipped.len() < 3 || polygon_area_signed(&clipped).abs() <= 1.0e-4 {
+                    continue;
+                }
+                parts.push(RenderPrimitive::Polygon {
+                    role,
+                    object_id: object_id.clone(),
+                    node_id: node_id.clone(),
+                    bond_id: bond_id.clone(),
+                    points: clipped,
+                    fill: fill.clone(),
+                    stroke: stroke.clone(),
+                    stroke_width,
+                });
+            }
         }
     }
     true
@@ -516,6 +627,13 @@ fn bonds_are_crossing_candidates(
     under_bond: &DocumentBondRenderInfo,
     over_bond: &DocumentBondRenderInfo,
 ) -> bool {
+    if !under_bond
+        .crossing_bounds
+        .silhouette
+        .overlaps(over_bond.crossing_bounds.clearance)
+    {
+        return false;
+    }
     if under_bond.object_id == over_bond.object_id
         && (under_bond.begin == over_bond.begin
             || under_bond.begin == over_bond.end
@@ -962,10 +1080,11 @@ struct TargetRenderBondSegment {
     end_point: Point,
     margin_width: f64,
     crossing_envelope: BondCrossingEnvelope,
+    crossing_bounds: BondCrossingBounds,
     explicit_crossings: Option<BTreeSet<String>>,
 }
 
-fn expand_target_bond_ids_with_document_crossings(
+pub(crate) fn expand_target_bond_ids_with_document_crossings(
     document: &ChemSemaDocument,
     bond_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
@@ -977,23 +1096,24 @@ fn expand_target_bond_ids_with_document_crossings(
         return bond_ids.clone();
     }
     let mut expanded = bond_ids.clone();
-    let target_indices: Vec<usize> = segments
+    let mut pending: Vec<usize> = segments
         .iter()
         .enumerate()
         .filter_map(|(index, segment)| bond_ids.contains(&segment.id).then_some(index))
         .collect();
-    for target_index in target_indices {
-        for other_index in 0..segments.len() {
-            if target_index == other_index {
+    if pending.len() == segments.len() {
+        return expanded;
+    }
+    while let Some(index) = pending.pop() {
+        for (other, segment) in segments.iter().enumerate() {
+            if other == index || expanded.contains(&segment.id) {
                 continue;
             }
-            let (under, over) = if target_index < other_index {
-                (&segments[target_index], &segments[other_index])
-            } else {
-                (&segments[other_index], &segments[target_index])
-            };
+            let under = &segments[index.min(other)];
+            let over = &segments[index.max(other)];
             if target_render_bond_segments_cross(under, over) {
-                expanded.insert(over.id.clone());
+                expanded.insert(segment.id.clone());
+                pending.push(other);
             }
         }
     }
@@ -1024,18 +1144,22 @@ fn collect_document_target_bond_segments(
                 continue;
             }
             let stroke_width = bond_stroke_width(document, entry.object, bond);
+            let margin_width = document_margin_width_for_bond(document, bond, stroke_width);
+            let crossing_envelope =
+                document_bond_crossing_envelope(bond, start, end_point, stroke_width);
             segments.push(TargetRenderBondSegment {
                 id: bond.id.clone(),
                 begin: bond.begin.clone(),
                 end: bond.end.clone(),
                 start,
                 end_point,
-                margin_width: document_margin_width_for_bond(document, bond, stroke_width),
-                crossing_envelope: document_bond_crossing_envelope(
-                    bond,
+                margin_width,
+                crossing_envelope,
+                crossing_bounds: BondCrossingBounds::for_segment(
                     start,
                     end_point,
-                    stroke_width,
+                    crossing_envelope,
+                    margin_width,
                 ),
                 explicit_crossings: imported_cdxml_crossing_bonds(bond),
             });
@@ -1048,6 +1172,13 @@ fn target_render_bond_segments_cross(
     first: &TargetRenderBondSegment,
     second: &TargetRenderBondSegment,
 ) -> bool {
+    if !first
+        .crossing_bounds
+        .silhouette
+        .overlaps(second.crossing_bounds.clearance)
+    {
+        return false;
+    }
     if first.begin == second.begin
         || first.begin == second.end
         || first.end == second.begin
@@ -1145,8 +1276,9 @@ fn render_scene_object_targets(
     bond_ids: &BTreeSet<String>,
     object_ids: &BTreeSet<String>,
     ancestor_targeted: bool,
+    excluded: &BTreeSet<&str>,
 ) {
-    if !object.visible {
+    if !object.visible || excluded.contains(object.id.as_str()) {
         return;
     }
     let directly_targeted = object_ids.contains(&object.id);
@@ -1167,6 +1299,7 @@ fn render_scene_object_targets(
             bond_ids,
             object_ids,
             object_targeted,
+            excluded,
         );
     }
 }
@@ -1183,13 +1316,14 @@ fn render_scene_objects_layered(
     document: &ChemSemaDocument,
     objects: &[SceneObject],
     parent_z_index: Option<i32>,
+    excluded: &BTreeSet<&str>,
 ) {
     let mut visible_objects: Vec<&SceneObject> =
-        objects.iter().filter(|object| object.visible).collect();
+        objects.iter().filter(|object| object.visible && !excluded.contains(object.id.as_str())).collect();
     visible_objects.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
 
     for object in visible_objects {
-        render_scene_object_layered(out, sequence, document, object, parent_z_index);
+        render_scene_object_layered(out, sequence, document, object, parent_z_index, excluded);
     }
 }
 
@@ -1199,6 +1333,7 @@ fn render_scene_object_layered(
     document: &ChemSemaDocument,
     object: &SceneObject,
     parent_z_index: Option<i32>,
+    excluded: &BTreeSet<&str>,
 ) {
     let object_z_index = parent_z_index.unwrap_or(object.z_index);
     if object.object_type == "group" {
@@ -1213,6 +1348,7 @@ fn render_scene_object_layered(
             document,
             &object.children,
             child_parent_z_index,
+            excluded,
         );
         return;
     }
@@ -1243,7 +1379,7 @@ fn cdxml_group_preserves_child_z(object: &SceneObject) -> bool {
             .is_some()
 }
 
-fn render_scene_object(
+pub(crate) fn render_scene_object(
     out: &mut Vec<RenderPrimitive>,
     document: &ChemSemaDocument,
     object: &SceneObject,

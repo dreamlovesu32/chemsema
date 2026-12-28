@@ -1,6 +1,13 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_textdrafthistory_free: (a: number, b: number) => void;
+export const textdrafthistory_can_redo: (a: number) => number;
+export const textdrafthistory_can_undo: (a: number) => number;
+export const textdrafthistory_new: () => number;
+export const textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
+export const textdrafthistory_redo: (a: number) => [number, number];
+export const textdrafthistory_undo: (a: number) => [number, number];
 export const __wbg_wasmengine_free: (a: number, b: number) => void;
 export const wasmengine_activeArrowEditDegrees: (a: number) => number;
 export const wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
@@ -64,6 +71,7 @@ export const wasmengine_documentCdxml: (a: number) => [number, number];
 export const wasmengine_documentColorsJson: (a: number) => [number, number, number, number];
 export const wasmengine_documentJson: (a: number) => [number, number, number, number];
 export const wasmengine_documentLayoutDialogJson: (a: number) => [number, number];
+export const wasmengine_documentMol: (a: number) => [number, number, number, number];
 export const wasmengine_documentPatchJson: (a: number) => [number, number, number, number];
 export const wasmengine_documentSdf: (a: number) => [number, number, number, number];
 export const wasmengine_documentStylePreset: (a: number) => [number, number];
@@ -105,6 +113,7 @@ export const wasmengine_pasteCdxml: (a: number, b: number, c: number) => [number
 export const wasmengine_pasteClipboard: (a: number) => number;
 export const wasmengine_pasteClipboardJson: (a: number, b: number, c: number) => [number, number, number];
 export const wasmengine_pasteDocumentJson: (a: number, b: number, c: number) => [number, number, number];
+export const wasmengine_pasteSdf: (a: number, b: number, c: number) => [number, number, number];
 export const wasmengine_pasteSelectionAnalysisCaption: (a: number, b: number) => number;
 export const wasmengine_pendingGraphicObjectId: (a: number) => [number, number];
 export const wasmengine_pointerDown: (a: number, b: number, c: number, d: number) => void;
@@ -116,6 +125,7 @@ export const wasmengine_previewTextRuns: (a: number, b: number, c: number) => [n
 export const wasmengine_redo: (a: number) => number;
 export const wasmengine_renderBoundsJson: (a: number, b: number, c: number) => [number, number];
 export const wasmengine_renderListJson: (a: number) => [number, number, number, number];
+export const wasmengine_renderListWithDocumentBoundsJson: (a: number) => [number, number, number, number];
 export const wasmengine_renderTargetsJson: (a: number, b: number, c: number) => [number, number, number, number];
 export const wasmengine_reorderLogicalObject: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
 export const wasmengine_replaceHoveredEndpointLabel: (a: number, b: number, c: number) => number;
@@ -152,6 +162,7 @@ export const wasmengine_setTool: (a: number, b: number, c: number, d: number, e:
 export const wasmengine_shapeToolIconSvg: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const wasmengine_spatialQueryJson: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const wasmengine_stateJson: (a: number) => [number, number, number, number];
+export const wasmengine_suggestChromatographyValue: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
 export const wasmengine_symbolToolIconSvg: (a: number, b: number, c: number) => [number, number];
 export const wasmengine_takePendingDialogJson: (a: number) => [number, number];
 export const wasmengine_templateLibraryLayoutDialogJson: (a: number, b: number, c: number) => [number, number, number, number];

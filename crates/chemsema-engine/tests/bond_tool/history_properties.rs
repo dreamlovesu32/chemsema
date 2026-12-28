@@ -96,6 +96,30 @@ fn select_tool_dragging_inside_combined_selection_box_moves_selection() {
 }
 
 #[test]
+fn selection_keyboard_nudge_commits_exact_points_and_preserves_history() {
+    let mut engine = Engine::new();
+    assert!(!engine.apply_selection_arrange_command("nudge-right"));
+    load_arrange_text_document(&mut engine);
+    select_all_arrange_text_objects(&mut engine);
+    let selection = engine.state().selection.clone();
+    let initial = engine.revision();
+
+    assert!(engine.apply_selection_arrange_command("nudge-right"));
+    assert_eq!(engine.revision(), initial + 1);
+    assert_eq!(text_translate(&engine, "obj_text_a"), [0.75, 0.0]);
+    assert_eq!(text_translate(&engine, "obj_text_b"), [30.75, 20.0]);
+    assert!(engine.apply_selection_arrange_command("nudge-down"));
+    assert_eq!(engine.revision(), initial + 2);
+    assert_eq!(text_translate(&engine, "obj_text_c"), [100.75, 40.75]);
+    assert_eq!(engine.state().selection, selection);
+
+    assert!(engine.undo());
+    assert_eq!(text_translate(&engine, "obj_text_c"), [100.75, 40.0]);
+    assert!(engine.redo());
+    assert_eq!(text_translate(&engine, "obj_text_c"), [100.75, 40.75]);
+}
+
+#[test]
 fn select_tool_corner_resize_is_proportional() {
     let mut engine = Engine::new();
     load_arrange_text_document(&mut engine);
@@ -351,6 +375,69 @@ fn select_toolbar_flip_horizontal_keeps_selection_center_fixed() {
     assert_eq!(text_translate(&engine, "obj_text_a")[0], 120.0);
     assert_eq!(text_translate(&engine, "obj_text_b")[0], 90.0);
     assert_eq!(text_translate(&engine, "obj_text_c")[0], 0.0);
+}
+
+#[test]
+fn select_toolbar_mirrors_all_fragments_in_one_history_entry() {
+    let mut engine = Engine::new();
+    engine
+        .load_cdxml_document(
+            r#"<CDXML LabelFont="3" LabelSize="12"><page id="1">
+              <fragment id="10">
+                <n id="11" p="40 60" Element="8" NumHydrogens="1"/>
+                <n id="12" p="70 65"/>
+                <b id="13" B="11" E="12" Order="1"/>
+              </fragment>
+              <fragment id="20">
+                <n id="21" p="170 110" Element="6" Isotope="13" NumHydrogens="3"/>
+                <n id="22" p="198 130" Element="17"/>
+                <b id="23" B="21" E="22" Order="1"/>
+              </fragment>
+              <fragment id="30">
+                <n id="31" p="300 160"/>
+                <n id="32" p="325 180"/>
+                <b id="33" B="31" E="32" Order="1"/>
+              </fragment>
+            </page></CDXML>"#,
+        )
+        .unwrap();
+    let points = |engine: &Engine| {
+        engine
+            .state()
+            .document
+            .editable_fragments()
+            .into_iter()
+            .flat_map(|entry| {
+                let translation = entry.object.transform.translate;
+                entry.fragment.nodes.iter().map(move |node| {
+                    (
+                        node.id.clone(),
+                        [
+                            node.position[0] + translation[0],
+                            node.position[1] + translation[1],
+                        ],
+                    )
+                })
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = points(&engine);
+    assert!(engine.select_all());
+    assert!(engine.apply_selection_arrange_command("flip-h"));
+    let mirrored = points(&engine);
+    let reflection = original["11"][0] + mirrored["11"][0];
+    for (id, [x, y]) in &original {
+        let [next_x, next_y] = mirrored[id];
+        assert!(
+            (next_x + x - reflection).abs() < 0.02,
+            "node {id} did not reflect"
+        );
+        assert!((next_y - y).abs() < 0.02, "node {id} moved vertically");
+    }
+    assert!(engine.undo());
+    assert_eq!(points(&engine), original);
+    assert!(engine.redo());
+    assert_eq!(points(&engine), mirrored);
 }
 
 #[test]
@@ -1594,6 +1681,266 @@ fn electron_symbol_click_on_atom_sets_radical_semantics_and_exports_it() {
 }
 
 #[test]
+fn attached_charge_symbols_and_lone_pairs_follow_atoms_after_cdxml_and_cdx_roundtrip() {
+    for (kind, charge) in [
+        (BracketKind::LonePair, 0),
+        (BracketKind::Plus, 1),
+        (BracketKind::CirclePlus, 1),
+        (BracketKind::Minus, -1),
+        (BracketKind::CircleMinus, -1),
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tool_state(bond_tool());
+        let start = Point::new(100.0, 100.0);
+        drag(&mut engine, start, Point::new(130.0, 100.0));
+        engine.set_tool_state(ToolState {
+            active_tool: Tool::Symbol,
+            symbol_kind: kind,
+            ..ToolState::default()
+        });
+        click(&mut engine, start.x, start.y);
+        click(&mut engine, 280.0, start.y);
+        let cdxml = engine.document_cdxml();
+        let cdx = engine.document_cdx().unwrap();
+        let mut xml = Engine::new();
+        xml.load_cdxml_document(&cdxml).unwrap();
+        let mut binary = Engine::new();
+        binary.load_cdx_document(&cdx).unwrap();
+        for reopened in [&mut xml, &mut binary] {
+            assert_eq!(
+                reopened.document_cdxml().matches("<represent ").count(),
+                usize::from(charge != 0),
+                "a second export must not duplicate a symbol's atom reference"
+            );
+            if charge == 0 {
+                assert!(!cdxml.contains("Radical="));
+                assert_eq!(
+                    reopened
+                        .document_cdxml()
+                        .matches("ChemSema.LonePairLink.v1")
+                        .count(),
+                    2
+                );
+            }
+            let snapshot = |e: &Engine| {
+                let doc = &e.state().document;
+                let fragment = doc.editable_fragment().unwrap().fragment;
+                let host = fragment.nodes.iter().find(|n| n.charge == charge).unwrap();
+                assert_eq!(chemsema_engine::node_radical_count(host), 0);
+                let symbols: Vec<_> = doc
+                    .scene_objects()
+                    .into_iter()
+                    .filter(|o| o.object_type == "symbol")
+                    .collect();
+                assert_eq!(symbols.len(), 2);
+                let bound = symbols
+                    .iter()
+                    .find(|o| {
+                        o.payload
+                            .extra
+                            .get("attachedAtomId")
+                            .and_then(|id| id.as_str())
+                            == Some(host.id.as_str())
+                    })
+                    .expect("missing electron symbol attachment");
+                let free = symbols
+                    .iter()
+                    .find(|o| !o.payload.extra.contains_key("attachedAtomId"))
+                    .unwrap();
+                (bound.transform.translate, free.transform.translate)
+            };
+            reopened.set_tool_state(ToolState {
+                active_tool: Tool::Select,
+                ..ToolState::default()
+            });
+            let before = snapshot(reopened);
+            let target = Point::new(80.0, 120.0);
+            assert!(reopened.begin_selection_move_at_point(start, false, true));
+            assert!(reopened.update_selection_move(target, true));
+            assert!(reopened.finish_selection_move(target, true));
+            let after = snapshot(reopened);
+            assert!((after.0[0] - before.0[0] + 20.0).abs() < 1e-6);
+            assert!((after.0[1] - before.0[1] - 20.0).abs() < 1e-6);
+            assert_eq!(before.1, after.1);
+        }
+        assert_eq!(
+            cdxml.matches("<represent attribute=\"Charge\"").count(),
+            usize::from(charge != 0)
+        );
+    }
+}
+
+#[test]
+fn incomplete_or_ambiguous_lone_pair_links_do_not_attach_by_distance() {
+    for (visible, second, duplicate) in [("yes", "a", false), ("no", "b", false), ("no", "a", true)]
+    {
+        let another = if duplicate {
+            r#"<objecttag id="8" Name="ChemSema.LonePairLink.v1" TagType="String" Value="a" Visible="no"/>"#
+        } else {
+            ""
+        };
+        let xml = format!(
+            r#"<CDXML><page id="1"><fragment id="2">
+          <n id="3" p="100 100"><objecttag id="6" Name="ChemSema.LonePairLink.v1" TagType="String" Value="a" Visible="no"/></n>
+          <n id="4" p="130 100">{another}</n><b id="9" B="3" E="4"/></fragment>
+          <graphic id="5" GraphicType="Symbol" SymbolType="LonePair" BoundingBox="95 100 91 100">
+            <objecttag id="7" Name="ChemSema.LonePairLink.v1" TagType="String" Value="{second}" Visible="{visible}"/>
+          </graphic></page></CDXML>"#
+        );
+        let mut e = Engine::new();
+        e.load_cdxml_document(&xml).unwrap();
+        let doc = &e.state().document;
+        assert_eq!(
+            doc.logical_objects.object_tags.len(),
+            2 + usize::from(duplicate)
+        );
+        let sign = doc
+            .scene_objects()
+            .into_iter()
+            .find(|o| o.object_type == "symbol")
+            .unwrap();
+        assert!(!sign.payload.extra.contains_key("attachedAtomId"));
+    }
+}
+
+#[test]
+fn attached_radical_ions_keep_charge_and_radical_in_cdxml_and_cdx() {
+    for (kind, expected_charge, exported_symbol) in [
+        (BracketKind::RadicalCation, 1, "RadicalCation"),
+        (BracketKind::RadicalAnion, -1, "RadicalAnion"),
+    ] {
+        let mut engine = Engine::new();
+        engine.set_tool_state(bond_tool());
+        drag(
+            &mut engine,
+            Point::new(100.0, 100.0),
+            Point::new(130.0, 100.0),
+        );
+        engine.set_tool_state(ToolState {
+            active_tool: Tool::Symbol,
+            symbol_kind: kind,
+            ..ToolState::default()
+        });
+        click(&mut engine, 100.0, 100.0);
+        click(&mut engine, 280.0, 100.0);
+
+        let cdxml = engine.document_cdxml();
+        assert_eq!(
+            cdxml
+                .matches(&format!("SymbolType=\"{exported_symbol}\""))
+                .count(),
+            2
+        );
+        assert_eq!(cdxml.matches("<represent attribute=\"Radical\"").count(), 1);
+        let cdx = engine.document_cdx().expect("export radical ion CDX");
+
+        let mut from_xml = Engine::new();
+        from_xml.load_cdxml_document(&cdxml).expect("reopen CDXML");
+        let mut from_cdx = Engine::new();
+        from_cdx.load_cdx_document(&cdx).expect("reopen CDX");
+        for reopened in [&from_xml, &from_cdx] {
+            assert_eq!(
+                reopened.document_cdxml().matches("<represent ").count(),
+                1,
+                "a second export must not duplicate a symbol's atom reference"
+            );
+            let document = &reopened.state().document;
+            let fragment = document.editable_fragment().unwrap().fragment;
+            let radicals: Vec<_> = fragment
+                .nodes
+                .iter()
+                .filter(|node| chemsema_engine::node_radical_count(node) != 0)
+                .collect();
+            let [radical] = radicals.as_slice() else {
+                panic!("exactly one node should remain radical");
+            };
+            assert_eq!(radical.charge, expected_charge);
+            assert_eq!(chemsema_engine::node_radical_count(radical), 1);
+            assert_eq!(
+                chemsema_engine::node_attached_electron_symbols(radical).len(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn moving_a_charged_atom_preserves_its_symbol_and_charge() {
+    let mut engine = Engine::new();
+    engine.set_tool_state(bond_tool());
+    let start = Point::new(100.0, 100.0);
+    drag(&mut engine, start, Point::new(130.0, 100.0));
+    engine.set_tool_state(ToolState {
+        active_tool: Tool::Symbol,
+        symbol_kind: BracketKind::Plus,
+        ..ToolState::default()
+    });
+    click(&mut engine, start.x, start.y);
+    click(&mut engine, start.x + 150.0, start.y);
+
+    let snapshot = |engine: &Engine| {
+        let document = &engine.state().document;
+        let symbols: Vec<_> = document
+            .scene_objects()
+            .into_iter()
+            .filter(|object| object.object_type == "symbol")
+            .collect();
+        assert_eq!(symbols.len(), 2);
+        let attached = symbols[0];
+        let free = symbols[1];
+        let node_id = attached
+            .payload
+            .extra
+            .get("attachedAtomId")
+            .and_then(|id| id.as_str())
+            .expect("the plus symbol should remain attached to the moved atom");
+        let node = document
+            .editable_fragment()
+            .unwrap()
+            .fragment
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .unwrap();
+        assert_eq!(node.charge, 1);
+        assert!(!free.payload.extra.contains_key("attachedAtomId"));
+        (
+            node.position,
+            attached.transform.translate,
+            free.transform.translate,
+        )
+    };
+
+    let before = snapshot(&engine);
+    engine.set_tool_state(ToolState {
+        active_tool: Tool::Select,
+        ..ToolState::default()
+    });
+    let target = Point::new(start.x - 20.0, start.y + 20.0);
+    assert!(engine.begin_selection_move_at_point(start, false, true));
+    assert!(engine.update_selection_move(target, true));
+    assert!(engine.finish_selection_move(target, true));
+    let after = snapshot(&engine);
+    assert_eq!(after.0, [target.x, target.y]);
+    assert_eq!(after.1, [before.1[0] - 20.0, before.1[1] + 20.0]);
+    assert_eq!(after.2, before.2);
+    assert!(engine.undo());
+    assert_eq!(snapshot(&engine), before);
+    assert!(engine.redo());
+    assert_eq!(snapshot(&engine), after);
+
+    engine.select_at_point(target, false);
+    for _ in 0..32 {
+        assert!(engine.apply_selection_arrange_command("nudge-left"));
+    }
+    let nudged = snapshot(&engine);
+    assert_eq!(nudged.0, [after.0[0] - 24.0, after.0[1]]);
+    assert!((nudged.1[0] - (after.1[0] - 24.0)).abs() < 1e-9);
+    assert_eq!(nudged.1[1], after.1[1]);
+    assert_eq!(nudged.2, before.2);
+}
+
+#[test]
 fn symbol_tools_focus_endpoints_and_label_glyphs_but_not_bonds() {
     let symbol_kinds = [
         BracketKind::CirclePlus,
@@ -1924,5 +2271,232 @@ fn ordinary_charge_or_radical_on_four_connected_carbon_is_invalid_but_radical_io
             None,
             "{symbol_kind:?} should be allowed on four-connected carbon"
         );
+    }
+}
+
+#[test]
+fn cancelled_selection_move_restores_document_and_preserves_redo_history() {
+    let mut engine = Engine::new();
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, px(300.0), px(260.0));
+    engine.set_tool_state(select_tool());
+    let start = Point::new(FIRST_CENTER_X, FIRST_CENTER_Y);
+    let end = Point::new(FIRST_CENTER_X + px(24.0), FIRST_CENTER_Y + px(18.0));
+    engine.select_at_point(start, false);
+    assert!(engine.begin_selection_move_at_point(start, false, false));
+    assert!(engine.finish_selection_move(end, false));
+    let moved = node_world_point(&engine, "n_1");
+    assert!(engine.undo());
+
+    engine.select_at_point(start, false);
+    let before = engine.document_json().unwrap();
+    let revision = engine.revision();
+    let history = engine.history_json().unwrap();
+    let selection = engine.state().selection.clone();
+    assert!(engine.begin_selection_move_at_point(start, false, false));
+    assert!(engine.update_selection_move(end, false));
+    assert_ne!(engine.document_json().unwrap(), before);
+    assert_eq!(engine.revision(), revision);
+    assert_eq!(engine.history_json().unwrap(), history);
+    assert!(engine.can_redo());
+
+    engine.clear_interaction();
+    assert_eq!(engine.document_json().unwrap(), before);
+    assert_eq!(engine.state().selection, selection);
+    assert_eq!(engine.revision(), revision);
+    assert!(!engine.finish_selection_move(end, false));
+    assert!(engine.redo());
+    assert_eq!(node_world_point(&engine, "n_1"), moved);
+}
+
+#[test]
+fn detached_lone_pair_warning_overrides_stale_tags_through_reopen() {
+    for (warning, attached) in [
+        ("Chemical symbol is not associated with an atom.", false),
+        ("", true),
+        ("Unrelated warning", true),
+    ] {
+        let mut xml = format!(
+            r#"<CDXML><page id="1"><fragment id="2">
+            <n id="3" p="100 100"><objecttag id="6" Name="ChemSema.LonePairLink.v1" TagType="String" Value="a" Visible="no"/></n>
+            <n id="4" p="130 100"/><b id="9" B="3" E="4"/>
+            <graphic id="5" GraphicType="Symbol" SymbolType="LonePair" BoundingBox="95 100 91 100" Warning="{warning}">
+            <objecttag id="7" Name="ChemSema.LonePairLink.v1" TagType="String" Value="a" Visible="no"/>
+            </graphic></fragment></page></CDXML>"#
+        );
+        for _ in 0..3 {
+            let mut engine = Engine::new();
+            engine.load_cdxml_document(&xml).unwrap();
+            let sign = engine
+                .state()
+                .document
+                .scene_objects()
+                .into_iter()
+                .find(|o| o.object_type == "symbol")
+                .unwrap();
+            assert_eq!(sign.payload.extra.contains_key("attachedAtomId"), attached);
+            xml = engine.document_cdxml();
+            assert_eq!(
+                xml.matches("ChemSema.LonePairLink.v1").count(),
+                if attached { 2 } else { 0 }
+            );
+        }
+    }
+}
+#[test]
+fn deleting_reopened_symbol_restores_automatic_host_chemistry() {
+    check_reopened_symbol(false);
+}
+
+#[test]
+fn deleting_reopened_symbol_preserves_lone_pair() {
+    check_reopened_symbol(true);
+}
+
+fn check_reopened_symbol(with_pair: bool) {
+    for (kind, element, number, neutral_h) in [
+        (BracketKind::CirclePlus, "N", 7, 2),
+        (BracketKind::Minus, "O", 8, 1),
+        (BracketKind::CircleMinus, "O", 8, 1),
+        (BracketKind::Plus, "N", 7, 2),
+        (BracketKind::Electron, "N", 7, 2),
+    ] {
+        let mut e = Engine::new();
+        e.set_tool_state(bond_tool());
+        drag(&mut e, Point::new(100., 100.), Point::new(130., 100.));
+        e.set_tool_state(ToolState {
+            active_tool: Tool::Element,
+            element_symbol: element.into(),
+            element_atomic_number: number,
+            ..ToolState::default()
+        });
+        hover(&mut e, 130., 100.);
+        click(&mut e, 130., 100.);
+        if with_pair {
+            e.set_tool_state(ToolState {
+                active_tool: Tool::Symbol,
+                symbol_kind: BracketKind::LonePair,
+                ..ToolState::default()
+            });
+            click(&mut e, 130., 100.);
+        }
+        e.set_tool_state(ToolState {
+            active_tool: Tool::Symbol,
+            symbol_kind: kind,
+            ..ToolState::default()
+        });
+        click(&mut e, 130., 100.);
+        let host = |e: &Engine| {
+            let n = e
+                .state()
+                .document
+                .editable_fragment()
+                .unwrap()
+                .fragment
+                .nodes
+                .iter()
+                .find(|n| n.element == element)
+                .unwrap();
+            (
+                n.charge,
+                n.num_hydrogens,
+                chemsema_engine::node_radical_count(n),
+            )
+        };
+        let attached = host(&e);
+        assert_ne!(attached, (0, neutral_h, 0));
+        let mut xml = Engine::new();
+        xml.load_cdxml_document(&e.document_cdxml()).unwrap();
+        let mut bin = Engine::new();
+        bin.load_cdx_document(&e.document_cdx().unwrap()).unwrap();
+        for doc in [&mut e, &mut xml, &mut bin] {
+            assert_eq!(host(doc), attached);
+            let obj = doc
+                .state()
+                .document
+                .scene_objects()
+                .into_iter()
+                .find(|o| {
+                    o.object_type == "symbol"
+                        && o.payload.extra.get("kind").and_then(|v| v.as_str()) != Some("lone-pair")
+                })
+                .unwrap();
+            let bbox = obj.payload.bbox.unwrap();
+            let pos = obj.transform.translate;
+            let p = Point::new(
+                pos[0] + bbox[2] / 2.,
+                pos[1] + bbox[3] / 2.,
+            );
+            doc.select_at_point(p, false);
+            assert!(doc.delete_selection());
+            assert_eq!(host(doc), (0, neutral_h, 0), "{kind:?}");
+            let formula = if element == "O" { "OH" } else { "NH2" };
+            let assert_neutral = |engine: &Engine| {
+                let node = engine.state().document.editable_fragment().unwrap().fragment
+                    .nodes.iter().find(|n| n.element == element).unwrap();
+                assert_eq!(node.label.as_ref().unwrap().text, formula, "{kind:?}");
+                assert_eq!(host(engine), (0, neutral_h, 0));
+            };
+            assert_neutral(doc);
+            let saved = doc.document_cdxml();
+            assert_eq!(saved.matches("SymbolType=\"LonePair\"").count(), usize::from(with_pair));
+            assert_eq!(saved.matches("ChemSema.LonePairLink.v1").count(), if with_pair { 2 } else { 0 });
+            assert!(!saved.contains(" Charge="), "{saved}");
+            assert!(!saved.contains("ChemSema.SymbolEffect.v1"), "{saved}");
+            let mut reopened = Engine::new();
+            reopened.load_cdxml_document(&saved).unwrap();
+            assert_neutral(&reopened);
+            reopened.load_cdx_document(&doc.document_cdx().unwrap()).unwrap();
+            assert_neutral(&reopened);
+            assert!(doc.undo());
+            assert_eq!(host(doc), attached);
+            assert!(doc.redo());
+            assert_eq!(host(doc), (0, neutral_h, 0));
+        }
+    }
+}
+
+#[test]
+fn foreign_and_stale_symbol_tags_do_not_own_an_explicit_charge() {
+    for tag in [
+        "",
+        r#"<objecttag id="8" Name="ChemSema.SymbolEffect.v1" TagType="String" Visible="no" Value="3:plus:7:3:1"/>"#,
+        r#"<objecttag id="8" Name="ChemSema.SymbolEffect.v1" TagType="String" Visible="yes" Value="3:minus:8:0:1"/>"#,
+        r#"<objecttag id="8" Name="ChemSema.SymbolEffect.v1" TagType="String" Visible="no" Value="3:minus:8:0:1"/><objecttag id="9" Name="ChemSema.SymbolEffect.v1" TagType="String" Visible="no" Value="3:minus:8:0:1"/>"#,
+    ] {
+        let xml = format!(
+            r#"<CDXML><page id="1"><fragment id="2">
+        <n id="3" p="100 100" Element="8" Charge="-1" NumHydrogens="0"><t id="6" p="100 100"><s face="96">O</s></t></n>
+        <n id="4" p="130 100"/><b id="5" B="3" E="4"/></fragment>
+        <graphic id="7" GraphicType="Symbol" SymbolType="Minus" BoundingBox="94 100 94 107.5">
+        <represent object="3" attribute="Charge"/>{tag}</graphic></page></CDXML>"#
+        );
+        let mut e = Engine::new();
+        e.load_cdxml_document(&xml).unwrap();
+        let obj = e
+            .state()
+            .document
+            .scene_objects()
+            .into_iter()
+            .find(|o| o.object_type == "symbol")
+            .unwrap();
+        let b = obj.payload.bbox.unwrap();
+        let pos = obj.transform.translate;
+        e.select_at_point(Point::new(pos[0] + b[2] / 2., pos[1] + b[3] / 2.), false);
+        assert!(e.delete_selection());
+        let doc = &e.state().document;
+        assert!(!doc
+            .scene_objects()
+            .iter()
+            .any(|o| o.object_type == "symbol"));
+        let n = doc
+            .editable_fragment()
+            .unwrap()
+            .fragment
+            .nodes
+            .iter()
+            .find(|n| n.element == "O")
+            .unwrap();
+        assert_eq!((n.charge, n.num_hydrogens), (-1, 0));
     }
 }

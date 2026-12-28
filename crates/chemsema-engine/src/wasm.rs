@@ -1,12 +1,39 @@
 use crate::{
     ArrowCurve, ArrowEndpointStyle, ArrowHeadSize, ArrowNoGo, ArrowStylePatch, ArrowVariant,
     BioDrawKind, BioShapeFillType, BioShapeLineType, BondVariant, BracketKind, Engine,
-    OrbitalPhase, OrbitalStyle, OrbitalTemplate, Point, PointerEvent, RenderBoundsScope, ShapeKind,
-    ShapeStyle, Tool, ToolState, WorldPoint, WorldPt,
+    OrbitalPhase, OrbitalStyle, OrbitalTemplate, Point, PointerEvent, RenderBoundsScope,
+    RenderPrimitive, ShapeKind, ShapeStyle, Tool, ToolState, WorldPoint, WorldPt,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderBoundsJson {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl From<[f64; 4]> for RenderBoundsJson {
+    fn from([min_x, min_y, max_x, max_y]: [f64; 4]) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RenderListWithBounds {
+    primitives: Vec<RenderPrimitive>,
+    document_bounds: Option<RenderBoundsJson>,
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -510,6 +537,17 @@ impl WasmEngine {
         self.inner.select_all()
     }
 
+    #[wasm_bindgen(js_name = suggestChromatographyValue)]
+    pub fn suggest_chromatography_value(
+        &self,
+        kind: &str,
+        draft: &str,
+        lane_index: usize,
+    ) -> Option<f64> {
+        let data = serde_json::from_str(draft).ok()?;
+        Engine::suggest_chromatography_value(kind, &data, lane_index)
+    }
+
     #[wasm_bindgen(js_name = beginTlcSpotDragJson)]
     pub fn begin_tlc_spot_drag_json(&mut self, x: f64, y: f64) -> Result<Option<String>, JsValue> {
         let hit = self
@@ -1009,6 +1047,17 @@ impl WasmEngine {
 
     #[wasm_bindgen(js_name = loadDocumentJson)]
     pub fn load_document_json(&mut self, json: &str) -> Result<(), JsValue> {
+        // Large CCJS trees contain many small allocations. Give the WASM
+        // allocator a reusable span up front to avoid repeated memory.grow
+        // and JS garbage collection while the previous drawing is still live.
+        // Drop it before parsing and keep the normal path on reserve failure.
+        if json.len() >= 1024 * 1024 {
+            let bytes = json.len().saturating_mul(4).min(128 * 1024 * 1024);
+            let mut reusable = Vec::<u8>::new();
+            if reusable.try_reserve_exact(bytes).is_ok() {
+                std::hint::black_box(reusable);
+            }
+        }
         self.inner
             .load_document_json(json)
             .map_err(|error| JsValue::from_str(&error))
@@ -1125,6 +1174,13 @@ impl WasmEngine {
     pub fn paste_cdxml(&mut self, cdxml: &str) -> Result<bool, JsValue> {
         self.inner
             .paste_cdxml(cdxml)
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
+    #[wasm_bindgen(js_name = pasteSdf)]
+    pub fn paste_sdf(&mut self, sdf: &str) -> Result<bool, JsValue> {
+        self.inner
+            .paste_sdf(sdf)
             .map_err(|error| JsValue::from_str(&error))
     }
 
@@ -1271,6 +1327,13 @@ impl WasmEngine {
             .map_err(|error| JsValue::from_str(&error))
     }
 
+    #[wasm_bindgen(js_name = documentMol)]
+    pub fn document_mol(&self) -> Result<String, JsValue> {
+        self.inner
+            .document_mol()
+            .map_err(|error| JsValue::from_str(&error))
+    }
+
     #[wasm_bindgen(js_name = documentSvg)]
     pub fn document_svg(&self) -> String {
         self.inner.document_svg()
@@ -1286,6 +1349,19 @@ impl WasmEngine {
     pub fn render_list_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.inner.render_list())
             .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = renderListWithDocumentBoundsJson)]
+    pub fn render_list_with_document_bounds_json(&self) -> Result<String, JsValue> {
+        let primitives = self.inner.render_list();
+        let document_bounds =
+            Engine::render_bounds_for_primitives(&primitives, RenderBoundsScope::Document)
+                .map(RenderBoundsJson::from);
+        serde_json::to_string(&RenderListWithBounds {
+            primitives,
+            document_bounds,
+        })
+        .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     #[wasm_bindgen(js_name = interactionRenderListJson)]
@@ -1319,16 +1395,8 @@ impl WasmEngine {
             "selection" => RenderBoundsScope::Selection,
             _ => RenderBoundsScope::All,
         };
-        match self.inner.render_bounds(scope) {
-            Some([min_x, min_y, max_x, max_y]) => serde_json::json!({
-                "minX": min_x,
-                "minY": min_y,
-                "maxX": max_x,
-                "maxY": max_y,
-            })
-            .to_string(),
-            None => "null".to_string(),
-        }
+        serde_json::to_string(&self.inner.render_bounds(scope).map(RenderBoundsJson::from))
+            .unwrap_or_else(|_| "null".to_owned())
     }
 
     #[wasm_bindgen(js_name = selectionBoundsJson)]

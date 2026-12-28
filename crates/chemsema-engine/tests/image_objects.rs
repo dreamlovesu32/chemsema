@@ -51,6 +51,49 @@ fn test_png(width: u32, height: u32) -> String {
 }
 
 #[test]
+fn importing_and_cropping_an_image_each_add_one_undo_step() {
+    let mut engine = Engine::new();
+    let empty = engine.document_json().unwrap();
+    let imported = execute(
+        &mut engine,
+        json!({
+            "type": "add-image",
+            "mimeType": "image/png",
+            "dataBase64": test_png(4, 3),
+            "pixelWidth": 4,
+            "pixelHeight": 3,
+            "position": { "x": 100.0, "y": 120.0 },
+            "width": 80.0,
+            "height": 60.0,
+        }),
+    );
+    assert_eq!(imported["changed"], true);
+    assert!(engine.can_undo(), "image insertion must be undoable");
+    let uncropped = engine.document_json().unwrap();
+    let object_id = engine.state().selection.arrow_objects[0].clone();
+    let crop = json!({
+        "type": "set-image-crop",
+        "objectId": object_id,
+        "crop": { "x": 1, "y": 1, "width": 2, "height": 1 },
+    });
+    assert_eq!(execute(&mut engine, crop.clone())["changed"], true);
+    let cropped = engine.document_json().unwrap();
+    let revision = engine.revision();
+    assert_eq!(execute(&mut engine, crop)["changed"], false);
+    assert_eq!(engine.revision(), revision);
+
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), uncropped);
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), empty);
+    assert!(!engine.can_undo());
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), uncropped);
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), cropped);
+}
+
+#[test]
 fn native_image_supports_selection_resize_rotation_copy_paste_and_undo() {
     let mut engine = Engine::new();
     add_test_image(&mut engine);

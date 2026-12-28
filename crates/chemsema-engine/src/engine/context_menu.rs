@@ -229,6 +229,10 @@ impl Engine {
             ]);
         }
 
+        if !self.hideable_selection_ids().is_empty() {
+            items.push(item("Hide Selection", "hide-selection", ""));
+        }
+
         if single_object_type.as_deref() == Some("table") {
             items.extend(self.table_cell_context_menu_items(hit));
             return items;
@@ -257,12 +261,26 @@ impl Engine {
 
     fn canvas_context_menu_items(&self, has_paste: bool) -> Vec<JsonValue> {
         let mut items = self.clipboard_items(true, has_paste);
+        if self.can_show_hidden_objects() {
+            items.push(item("Show All Unlocked Objects", "show-all-objects", ""));
+        }
+        if self.state.document.scene_objects().iter().any(|object| object.locked) {
+            items.push(item("Unlock All Objects", "unlock-all-objects", ""));
+        }
         if self.selection_is_complete_molecule() {
             items.extend([
                 separator(),
                 nmr_prediction_submenu(),
                 chemical_analysis_submenu(),
                 item("Chemical Property...", "chemical-property-dialog", ""),
+            ]);
+        } else if self.selection_supports_component_smiles() {
+            items.extend([
+                separator(),
+                submenu(
+                    "Chemical Analysis",
+                    vec![item("SMILES", "chemical-copy", "smiles")],
+                ),
             ]);
         }
         items.extend([
@@ -282,6 +300,14 @@ impl Engine {
                 nmr_prediction_submenu(),
                 chemical_analysis_submenu(),
                 item("Chemical Property...", "chemical-property-dialog", ""),
+            ]);
+        } else if self.selection_supports_component_smiles() {
+            items.extend([
+                separator(),
+                submenu(
+                    "Chemical Analysis",
+                    vec![item("SMILES", "chemical-copy", "smiles")],
+                ),
             ]);
         }
         if self.selection_has_chemical_property() {
@@ -337,6 +363,31 @@ impl Engine {
         items: &mut Vec<JsonValue>,
         single_object_type: Option<&str>,
     ) {
+        if let [object] = self.selected_scene_objects().as_slice() {
+            let dialog = self.chromatography_dialog_spec(object)
+                .map(|spec| {
+                    (
+                        "Chromatography Properties...",
+                        "chromatography-properties-dialog",
+                        spec,
+                    )
+                })
+                .or_else(|| {
+                    Self::spectrum_axes_dialog_spec(object)
+                        .map(|spec| ("Spectrum Axes...", "spectrum-axes-dialog", spec))
+                });
+            if let Some((label, command, spec)) = dialog {
+                if self
+                    .state
+                    .document
+                    .visible_unlocked_scene_objects()
+                    .iter()
+                    .any(|target| target.id == object.id)
+                {
+                    items.extend([separator(), item(label, command, &spec.to_string())]);
+                }
+            }
+        }
         if let Some(object) = self.selected_single_plasmid_map() {
             items.extend([
                 separator(),
@@ -503,6 +554,7 @@ impl Engine {
                 self.arrow_curve_menu(),
                 self.arrow_no_go_menu(),
                 self.arrowheads_menu(),
+                json!({"label":"Swap Arrowheads","command":"swap-arrowheads","disabled":!self.can_swap_arrowheads()}),
             ]);
         } else if selected_types.len() == 1 && selected_types.contains("curve") {
             items.extend([separator(), self.line_style_menu()]);
@@ -610,6 +662,7 @@ impl Engine {
                     self.arrow_curve_menu(),
                     self.arrow_no_go_menu(),
                     self.arrowheads_menu(),
+                    json!({"label":"Swap Arrowheads","command":"swap-arrowheads","disabled":!self.can_swap_arrowheads()}),
                     separator(),
                     order_subitems_flat(),
                     separator(),
@@ -809,6 +862,9 @@ impl Engine {
                         "label": cell.get("label").and_then(JsonValue::as_str).unwrap_or("Value"),
                         "value": cell.get("value").and_then(JsonValue::as_str).unwrap_or(""),
                         "unit": cell.get("unit").and_then(JsonValue::as_str).unwrap_or(""),
+                        "units": cell.get("units"),
+                        "unitValues": cell.get("unitValues"),
+                        "preservePrecision": true,
                         "allowEmpty": true,
                         "inputMode": if cell.get("dataType").and_then(JsonValue::as_str) == Some("Number") {
                             "decimal"
@@ -955,13 +1011,32 @@ impl Engine {
         let mut items = vec![
             json!({"label": "Cut", "command": "cut", "shortcut": "Ctrl+X", "disabled": !has_selection}),
             json!({"label": "Copy", "command": "copy", "shortcut": "Ctrl+C", "disabled": !has_selection}),
+            json!({"label": "Duplicate", "command": "duplicate-selection", "shortcut": "Ctrl+D", "disabled": !has_selection}),
             json!({"label": "Paste", "command": "paste", "shortcut": "Ctrl+V", "disabled": !has_paste}),
+            submenu("Paste Special", vec![
+                json!({"label": "SMILES", "command": "paste-smiles", "shortcut": "Ctrl+Alt+P"}),
+                json!({"label": "MOL/CDXML Text", "command": "paste-structure-text", "shortcut": "Ctrl+Alt+Shift+P"}),
+            ]),
         ];
         if include_select_all {
+            let available: std::collections::BTreeSet<_> = self.state.document.objects.iter()
+                .filter_map(|object| self.selectable_type(object)).collect();
+            let choices = [
+                ("Molecules", "molecule"), ("Arrows and Lines", "line"), ("Text", "text"),
+                ("Curves", "curve"), ("Brackets", "bracket"), ("Symbols", "symbol"),
+                ("Shapes", "shape"), ("Images", "image"), ("Tables", "table"),
+                ("Stoichiometry Grids", "stoichiometry-grid"), ("Spectra", "spectrum"),
+                ("Geometry", "geometry"), ("Constraints", "constraint"), ("Groups", "group"),
+            ].into_iter().filter(|(_, kind)| available.contains(kind))
+                .map(|(label, kind)| item(label, "select-by-type", kind)).collect::<Vec<_>>();
+            if !choices.is_empty() {
+                items.push(submenu("Select by Type", choices));
+            }
             items.push(json!({"label": "Select All", "command": "select-all", "shortcut": "Ctrl+A", "disabled": !self.document_has_selectable_content()}));
         } else {
             items.push(json!({"label": "Delete", "command": "delete", "disabled": !has_selection}));
         }
+        items.push(json!({"label": "Invert Selection", "command": "invert-selection", "shortcut": "Ctrl+Shift+I", "disabled": !self.document_has_selectable_content()}));
         items
     }
 
@@ -1062,48 +1137,19 @@ impl Engine {
     }
 
     fn selected_can_expand_label(&self) -> bool {
-        let selected: BTreeSet<&str> = self
-            .state
-            .selection
-            .nodes
-            .iter()
-            .chain(self.state.selection.label_nodes.iter())
-            .map(String::as_str)
-            .collect();
-        self.state
-            .document
-            .editable_fragment()
-            .is_some_and(|entry| {
-                entry.fragment.nodes.iter().any(|node| {
-                    selected.contains(node.id.as_str())
-                        && label_recognition_status(node) == Some("recognized")
-                        && label_recognition_expansion_complete(node) != Some(false)
-                })
-            })
+        self.selected_label_nodes().into_iter().any(|node| {
+            label_recognition_status(node) == Some("recognized")
+                && label_recognition_expansion_complete(node) != Some(false)
+        })
     }
 
     fn selected_interpret_chemically_enabled(&self) -> bool {
-        let selected: BTreeSet<&str> = self
-            .state
-            .selection
-            .nodes
-            .iter()
-            .chain(self.state.selection.label_nodes.iter())
-            .map(String::as_str)
-            .collect();
-        self.state.document.editable_fragment().is_none_or(|entry| {
-            entry
-                .fragment
-                .nodes
-                .iter()
-                .filter(|node| selected.contains(node.id.as_str()))
-                .all(|node| {
-                    node.label
-                        .as_ref()
-                        .and_then(|label| label.meta.get("defaultChemical"))
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(true)
-                })
+        self.selected_label_nodes().into_iter().all(|node| {
+            node.label
+                .as_ref()
+                .and_then(|label| label.meta.get("defaultChemical"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true)
         })
     }
 
@@ -1718,16 +1764,10 @@ impl Engine {
             .collect();
         self.state
             .document
-            .editable_fragment()
-            .map(|entry| {
-                entry
-                    .fragment
-                    .bonds
-                    .iter()
-                    .filter(|bond| selected.contains(bond.id.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .unlocked_editable_fragments()
+            .flat_map(|entry| &entry.fragment.bonds)
+            .filter(|bond| selected.contains(bond.id.as_str()))
+            .collect()
     }
 
     fn selected_label_nodes(&self) -> Vec<&Node> {
@@ -1741,16 +1781,10 @@ impl Engine {
             .collect();
         self.state
             .document
-            .editable_fragment()
-            .map(|entry| {
-                entry
-                    .fragment
-                    .nodes
-                    .iter()
-                    .filter(|node| selected.contains(node.id.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .unlocked_editable_fragments()
+            .flat_map(|entry| &entry.fragment.nodes)
+            .filter(|node| selected.contains(node.id.as_str()))
+            .collect()
     }
 
     fn selected_text_objects(&self) -> Vec<&SceneObject> {

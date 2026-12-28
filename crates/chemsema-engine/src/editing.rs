@@ -31,6 +31,7 @@ pub use self::arrows::{
 pub use self::geometry::bond_center_focus_length;
 pub(crate) use self::geometry::node_label_glyph_anchor_point_with_anchor_y;
 use self::geometry::*;
+pub(crate) use self::hit_testing::hit_test_rendered_line;
 pub use self::hit_testing::{
     hit_test_arrow_center, hit_test_bond, hit_test_bond_center, hit_test_endpoint,
     hit_test_endpoint_excluding, select_at,
@@ -91,6 +92,7 @@ pub enum BondVariant {
     Triple,
     Dashed,
     DashedDouble,
+    CrossedDouble,
     Bold,
     BoldDashed,
     Wavy,

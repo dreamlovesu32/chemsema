@@ -1,5 +1,39 @@
 use super::*;
 
+#[cfg(test)]
+mod caption_interchange_tests {
+    use super::*;
+
+    #[test]
+    fn unbound_caption_exports_as_literal_unless_explicitly_chemical() {
+        let xml = r#"<CDXML InterpretChemically="yes"><page id="1"><group id="30">
+  <t id="31" p="40 60"><s face="0">H</s><s face="32">2</s><s face="0">O</s><s face="64">+</s></t>
+  <t id="32" p="40 80" InterpretChemically="yes"><s>NaCl</s></t>
+  <t id="33" p="40 100" InterpretChemically="no"><s>NH4+</s></t>
+</group></page></CDXML>"#;
+        let document = crate::parse_cdxml_document(xml, None).expect("import standalone captions");
+        let written = crate::document_to_cdxml(&document);
+        let cdx = crate::cdxml_to_cdx(&written).expect("export the captions as CDX");
+        let reread_cdx = crate::cdx_to_cdxml(&cdx).expect("read the CDX caption flags");
+        for text in [&written, &reread_cdx] {
+            let tree = parse_xml_tree(text).expect("parse the emitted XML");
+            let captions = descendants(&tree)
+                .into_iter()
+                .filter(|item| item.is("t"))
+                .map(|item| {
+                    (
+                        item.attr("id").unwrap_or_default(),
+                        item.attr("InterpretChemically"),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(captions.get("31").copied().flatten(), Some("no"));
+            assert_eq!(captions.get("32").copied().flatten(), Some("yes"));
+            assert_eq!(captions.get("33").copied().flatten(), Some("no"));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cdxml) fn append_text_objects(
     root: &XmlNode,
@@ -613,7 +647,9 @@ pub(in crate::cdxml) fn append_text_objects_recursive(
         // example a reaction '+'); those must remain scene text objects.
         let child_skip_text = next_skip_text
             || (node.is("fragment")
-                && node.attr("id").is_some_and(|id| display_fragment_ids.contains(id))
+                && node
+                    .attr("id")
+                    .is_some_and(|id| display_fragment_ids.contains(id))
                 && child.is("n"));
         append_text_objects_recursive(
             child,
@@ -911,6 +947,7 @@ pub(super) fn text_object(
                 "cdxml": {
                     "captionJustification": node.attr("CaptionJustification"),
                     "justification": node.attr("Justification"),
+                    "interpretChemically": node.attr("InterpretChemically"),
                     "lineHeight": node.attr("LineHeight"),
                     "captionLineHeight": node.attr("CaptionLineHeight"),
                     "wordWrapWidth": node.attr("WordWrapWidth"),

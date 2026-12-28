@@ -24,10 +24,9 @@ fn element_tool_places_selected_element_with_chemdraw_hydrogens() {
     assert_eq!(node.element, "Se");
     assert_eq!(node.atomic_number, 34);
     assert_eq!(node.num_hydrogens, 2);
-    assert_eq!(
-        node.label.as_ref().map(|label| label.text.as_str()),
-        Some("SeH2")
-    );
+    let label = node.label.as_ref().unwrap();
+    assert_eq!(label.source_text.as_deref(), Some("SeH2"));
+    assert_eq!(label.text, "H2Se");
 
     tool.element_symbol = "Au".to_string();
     tool.element_atomic_number = 79;
@@ -2489,4 +2488,69 @@ fn select_tool_bracket_side_hit_testing_ignores_interior_space() {
         engine.state().selection.arrow_objects,
         vec!["obj_right_bracket".to_string()]
     );
+}
+
+#[test]
+fn swap_arrowheads_preserves_curve_and_ignores_locked_lines() {
+    let mut engine = Engine::new();
+    assert!(!engine.swap_selected_arrowheads());
+    engine.set_tool_state(ToolState {
+        active_tool: Tool::Arrow,
+        ..ToolState::default()
+    });
+    drag(&mut engine, Point::new(10.0, 20.0), Point::new(90.0, 20.0));
+    engine.set_tool_state(select_tool());
+    engine.select_all();
+    assert_eq!(engine.state().selection.arrow_objects.len(), 1);
+    assert!(engine.set_selection_locked(true));
+    assert!(!engine.swap_selected_arrowheads());
+    engine.set_tool_state(ToolState {
+        active_tool: Tool::Arrow,
+        arrow_variant: ArrowVariant::CurvedMirror,
+        arrow_curve: ArrowCurve::Arc120,
+        ..ToolState::default()
+    });
+    drag(
+        &mut engine,
+        Point::new(10.0, 100.0),
+        Point::new(90.0, 100.0),
+    );
+    engine.set_tool_state(select_tool());
+    engine.select_all();
+    assert_eq!(engine.state().selection.arrow_objects.len(), 2);
+    assert!(engine.apply_arrow_endpoints_to_selection(
+        Some(ArrowEndpointStyle::Left),
+        Some(ArrowEndpointStyle::Right)
+    ));
+    let before = engine.state().document.objects.clone();
+    let revision = engine.revision();
+    engine
+        .execute_command_json(r#"{"type":"swap-arrowheads"}"#)
+        .unwrap();
+    let mut expected = before.clone();
+    let extra = &mut expected
+        .iter_mut()
+        .find(|object| object.id == "obj_line_2")
+        .unwrap()
+        .payload
+        .extra;
+    extra.get_mut("arrowHead").unwrap()["head"] = "half-right".into();
+    extra.get_mut("arrowHead").unwrap()["tail"] = "half-left".into();
+    assert_eq!(engine.state().document.objects, expected);
+    assert_eq!(engine.revision(), revision + 1);
+    assert!(engine.undo());
+    assert_eq!(engine.state().document.objects, before);
+    assert!(engine.redo());
+    assert_eq!(engine.state().document.objects, expected);
+    engine.select_all();
+    assert_eq!(engine.state().selection.arrow_objects.len(), 2);
+    assert!(engine.swap_selected_arrowheads());
+    assert_eq!(engine.state().document.objects, before);
+    assert!(engine.apply_arrow_endpoints_to_selection(
+        Some(ArrowEndpointStyle::Full),
+        Some(ArrowEndpointStyle::Full)
+    ));
+    let revision = engine.revision();
+    assert!(!engine.swap_selected_arrowheads());
+    assert_eq!(engine.revision(), revision);
 }

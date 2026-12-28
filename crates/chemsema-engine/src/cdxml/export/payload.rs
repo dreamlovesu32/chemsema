@@ -262,9 +262,6 @@ pub(super) fn collect_cdxml_bond_export_keys(
     keys: &mut Vec<(String, String)>,
 ) {
     for object in objects {
-        if !object.visible {
-            continue;
-        }
         if object.object_type == "molecule" {
             if let Some(fragment) = object
                 .payload

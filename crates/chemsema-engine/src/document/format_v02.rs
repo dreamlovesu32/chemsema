@@ -164,8 +164,25 @@ impl Serialize for ChemSemaDocument {
     where
         S: Serializer,
     {
-        let (scene, hierarchy) = flatten_scene(&self.objects).map_err(S::Error::custom)?;
-        DocumentV02 {
+        self.snapshot_with_resources(&self.resources)
+            .map_err(S::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl ChemSemaDocument {
+    pub(crate) fn snapshot_without_resources(&self) -> Result<Value, String> {
+        let empty = BTreeMap::new();
+        let snapshot = self.snapshot_with_resources(&empty);
+        serde_json::to_value(snapshot?).map_err(|error| error.to_string())
+    }
+
+    fn snapshot_with_resources<'a>(
+        &'a self,
+        resources: &'a BTreeMap<String, Resource>,
+    ) -> Result<DocumentV02<'a>, String> {
+        let (scene, hierarchy) = flatten_scene(&self.objects)?;
+        Ok(DocumentV02 {
             format: FormatV02 {
                 name: FORMAT_NAME,
                 version: CURRENT_VERSION,
@@ -182,10 +199,9 @@ impl Serialize for ChemSemaDocument {
             logical_objects: &self.logical_objects,
             reaction_schemes: &self.reaction_schemes,
             chemical_properties: &self.chemical_properties,
-            resources: &self.resources,
+            resources,
             interchange: &self.interchange,
-        }
-        .serialize(serializer)
+        })
     }
 }
 
@@ -195,25 +211,27 @@ impl<'de> Deserialize<'de> for ChemSemaDocument {
         D: Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        validate_format_header(&value).map_err(D::Error::custom)?;
-        let version = value
-            .pointer("/format/version")
-            .and_then(Value::as_str)
-            .ok_or_else(|| D::Error::custom("CCJS format.version must be a string"))?;
-        match version {
-            CURRENT_VERSION => {
-                let wire: DocumentV02Owned =
-                    serde_json::from_value(value).map_err(D::Error::custom)?;
-                wire.into_document().map_err(D::Error::custom)
-            }
-            LEGACY_VERSION => {
-                let wire: DocumentV01Owned =
-                    serde_json::from_value(value).map_err(D::Error::custom)?;
-                Ok(wire.into_document())
-            }
-            _ => Err(D::Error::custom("unsupported CCJS version")),
-        }
+        decode_document_value(value)
+            .map(|(document, _)| document)
+            .map_err(D::Error::custom)
     }
+}
+
+// Consume the existing JSON tree directly. Deserializing it as another
+// Value would allocate a second copy of every glyph vertex and property.
+pub(super) fn decode_document_value(value: Value) -> Result<(ChemSemaDocument, bool), String> {
+    validate_format_header(&value)?;
+    let legacy = value["format"]["version"].as_str() == Some(LEGACY_VERSION);
+    let document = if legacy {
+        let wire: DocumentV01Owned =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        wire.into_document()
+    } else {
+        let wire: DocumentV02Owned =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        wire.into_document()?
+    };
+    Ok((document, legacy))
 }
 
 impl DocumentV01Owned {
@@ -504,8 +522,15 @@ mod tests {
         root.remove("hierarchy");
         root.remove("orders");
 
-        let migrated = crate::parse_document_json(&value.to_string()).expect("v0.1 migrates");
+        let (migrated, legacy) =
+            crate::document::parse_document_json_with_origin(&value.to_string()).expect("v0.1 migrates");
+        assert!(legacy);
         let canonical = serde_json::to_value(&migrated).expect("migrated document serializes");
+        let (_, legacy) = crate::document::parse_document_json_with_origin(&canonical.to_string())
+            .expect("migrated document reopens");
+        assert!(!legacy);
+        value["format"]["version"] = Value::String("invalid".to_string());
+        assert!(crate::document::parse_document_json_with_origin(&value.to_string()).is_err());
         assert_eq!(
             canonical.pointer("/format/version").and_then(Value::as_str),
             Some("0.2")

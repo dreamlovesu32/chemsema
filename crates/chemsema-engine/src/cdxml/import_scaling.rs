@@ -51,7 +51,7 @@ pub(super) fn scale_cdxml_document_for_editing(document: &mut ChemSemaDocument) 
     }
     scale_scene_objects_for_editing(&mut document.objects, factor);
     for resource in document.resources.values_mut() {
-        if let ResourceData::Fragment(fragment) = &mut resource.data {
+        if let Some(fragment) = resource.data.as_fragment_mut() {
             scale_fragment_for_editing(fragment, factor);
         }
     }
@@ -100,14 +100,18 @@ pub(super) fn scale_fragment_for_editing(fragment: &mut MoleculeFragment, factor
             if let Some(font_size) = &mut label.font_size {
                 *font_size = round2(*font_size * factor);
             }
-            for polygon in &mut label.glyph_polygons {
-                for point in polygon {
-                    scale_point_array_for_editing(point, factor);
-                }
-            }
-            for polygon in &mut label.glyph_clip_polygons {
-                for point in polygon {
-                    scale_point_array_for_editing(point, factor);
+            // Derived glyph outlines must retain the precision used when
+            // rebuilding clips from CCJS. Even a unit scale used to round
+            // every vertex and change the intersection with a bond.
+            if factor != 1.0 {
+                for point in label
+                    .glyph_polygons
+                    .iter_mut()
+                    .chain(std::sync::Arc::make_mut(&mut label.glyph_clip_polygons))
+                    .flatten()
+                {
+                    point[0] *= factor;
+                    point[1] *= factor;
                 }
             }
             scale_label_runs_for_editing(&mut label.runs, factor);

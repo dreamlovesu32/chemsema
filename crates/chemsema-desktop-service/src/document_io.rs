@@ -83,6 +83,30 @@ impl DesktopDocumentService {
         Ok(opened)
     }
 
+    pub fn write_document_file_for_save_path<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        content: &str,
+        format: Option<&str>,
+    ) -> Result<DesktopSavedDocument, String> {
+        let path = normalize_path(path)?;
+        if let Some(extension) = path.extension() {
+            let extension = extension.to_string_lossy();
+            let path_format = normalize_document_format(&extension);
+            if path_format.is_empty() {
+                return Err(format!(
+                    "Unsupported document extension '.{extension}'. Choose CCJZ, CCJS, CDXML, CDX, SDF, or SVG."
+                ));
+            }
+            if format.is_some_and(|format| normalize_document_format(format) != path_format) {
+                return Err(format!(
+                    "The selected format does not match extension '.{extension}'. Choose a matching Save As format."
+                ));
+            }
+        }
+        self.write_document_file(path, content, format)
+    }
+
     pub fn write_document_file<P: AsRef<Path>>(
         &mut self,
         path: P,

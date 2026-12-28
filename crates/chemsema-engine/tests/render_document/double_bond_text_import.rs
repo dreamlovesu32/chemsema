@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn imported_cdxml_without_paper_extent_uses_default_physical_sheet() {
+    let contents = r#"
+      <fragment id="10">
+        <n id="11" p="74 77" Element="8" NumHydrogens="1"/>
+        <n id="12" p="103 88"/>
+        <n id="13" p="131 74"/>
+        <b id="14" B="11" E="12" Order="1"/>
+        <b id="15" B="12" E="13" Order="1"/>
+      </fragment>"#;
+    for (attributes, width_pages, height_pages) in
+        [("", 1, 1), (r#"WidthPages="2" HeightPages="3""#, 2, 3)]
+    {
+        let cdxml = format!("<CDXML><page {attributes}>{contents}</page></CDXML>");
+        let document = parse_cdxml_document(&cdxml, None).expect("CDXML without physical extents");
+        let layout = document.document.layout;
+        let default = chemsema_engine::PaperSize::default();
+        assert!(
+            (layout.paper.width - default.width).abs() < 0.01,
+            "{layout:?}"
+        );
+        assert!(
+            (layout.paper.height - default.height).abs() < 0.01,
+            "{layout:?}"
+        );
+        assert_eq!(
+            (layout.width_pages, layout.height_pages),
+            (width_pages, height_pages)
+        );
+    }
+
+    let explicit = format!(
+        r#"<CDXML><page Width="780" Height="515" WidthPages="2" BoundingBox="10 20 790 535">{contents}</page></CDXML>"#,
+    );
+    let layout = parse_cdxml_document(&explicit, None)
+        .expect("explicit custom paper")
+        .document
+        .layout;
+    assert_eq!((layout.paper.width, layout.paper.height), (390.0, 515.0));
+    assert_eq!(layout.page_origin, Some([10.0, 20.0]));
+}
+
+#[test]
 fn parse_cdxml_unspecified_alkene_double_bond_uses_automatic_side_placement() {
     let cdxml = r#"<?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
@@ -498,6 +540,41 @@ fn parse_cdxml_node_label_keeps_face_style_independent_of_nonchemical_semantics(
         "{exported}"
     );
     assert!(exported.contains("BoundingBox="), "{exported}");
+}
+
+#[test]
+fn isotope_methyl_label_keeps_the_mass_with_the_attached_carbon() {
+    let source = r#"<CDXML LabelSize="12"><page>
+        <fragment id="1"><n id="11" p="77 137" Element="6" Isotope="13" NumHydrogens="3"/>
+            <n id="12" p="107 151"/><n id="13" p="132 138" Element="17"/>
+            <b id="14" B="11" E="12"/><b id="15" B="12" E="13"/></fragment>
+        <fragment id="2"><n id="21" p="277 137" Element="6" Isotope="13" NumHydrogens="3"/>
+            <n id="22" p="247 151"/><n id="23" p="222 138" Element="17"/>
+            <b id="24" B="21" E="22"/><b id="25" B="22" E="23"/></fragment>
+        </page></CDXML>"#;
+    let analyzed = parse_cdxml_document(source, None).unwrap();
+    for (id, display) in [("11", "H313C"), ("21", "13CH3")] {
+        let node = analyzed
+            .editable_fragments()
+            .into_iter()
+            .flat_map(|entry| entry.fragment.nodes.iter())
+            .find(|node| node.id == id)
+            .unwrap();
+        let label = node.label.as_ref().unwrap();
+        assert_eq!(label.text, display);
+        assert_eq!(label.source_text.as_deref(), Some("13CH3"));
+        assert_eq!(node.atom_properties.isotope_mass, Some(13));
+        assert_eq!(node.num_hydrogens, 3);
+        assert!(node.meta.get("labelRecognition").is_none());
+        assert!(label.meta.get("labelRecognition").is_none());
+        let runs = &label.runs;
+        assert!(runs
+            .iter()
+            .any(|run| { run.text == "13" && run.script.as_deref() == Some("superscript") }));
+        assert!(runs
+            .iter()
+            .any(|run| { run.text == "3" && run.script.as_deref() == Some("subscript") }));
+    }
 }
 
 #[test]
@@ -2237,4 +2314,41 @@ fn cdxml_caption_fields_override_obsolete_text_fields_and_roundtrip() {
     let exported_again = document_to_cdxml(&reopened);
     assert!(exported_again.contains("LineStarts=\"6 10\""));
     assert!(!exported_again.contains("LineStarts=\"6 12\""));
+}
+
+#[test]
+fn attached_aryl_placeholder_keeps_recognition_across_native_reopen() {
+    let original = include_str!("../../../../fixtures/cdxml/synthetic-stacking.cdxml");
+    for (input, placeholder) in [
+        (original.to_owned(), true),
+        (
+            original.replace("NodeType=\"GenericNickname\"", "Element=\"18\""),
+            false,
+        ),
+    ] {
+        let mut editor = Engine::new();
+        editor.load_cdxml_document(&input).unwrap();
+        for _ in 0..2 {
+            let node = editor
+                .state()
+                .document
+                .resources
+                .values()
+                .filter_map(|resource| resource.data.as_fragment())
+                .flat_map(|fragment| &fragment.nodes)
+                .find(|n| n.id == "11")
+                .unwrap();
+            let recognition = &node.meta["labelRecognition"];
+            assert_eq!(node.is_placeholder, placeholder);
+            if placeholder {
+                assert_eq!(recognition["canonicalLabel"], "Ar", "{recognition}");
+                assert_ne!(recognition["status"], "invalid");
+            } else {
+                assert_eq!(node.atomic_number, 18);
+                assert_ne!(recognition["canonicalLabel"], "Ar");
+            }
+            let saved = editor.document_json().unwrap();
+            editor.load_document_json(&saved).unwrap();
+        }
+    }
 }

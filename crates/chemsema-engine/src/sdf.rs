@@ -1,3 +1,4 @@
+mod v3000;
 use crate::{
     Bond, BondStereo, ChemSemaDocument, DocumentInfo, DocumentLayout, DocumentStyleInfo,
     DoubleBond, DoubleBondPlacement, FormatInfo, MoleculeFragment, Node, ObjectPayload, Page,
@@ -22,6 +23,8 @@ struct MolAtom {
     y: f64,
     symbol: String,
     charge: i32,
+    properties: crate::AtomProperties,
+    valence: Option<i16>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +37,7 @@ struct MolBond {
 
 #[derive(Debug, Clone)]
 struct Molfile {
+    chiral_flag: Option<u8>,
     title: String,
     atoms: Vec<MolAtom>,
     bonds: Vec<MolBond>,
@@ -52,10 +56,15 @@ pub fn parse_sdf_document(sdf: &str, title: Option<&str>) -> Result<ChemSemaDocu
     let mut row_height: f64 = 0.0;
     let max_row_width = 720.0;
 
+    // Editor targets are document-wide, whereas a mol block numbers atoms locally.
+    let (mut node_offset, mut bond_offset) = (0, 0);
     for (index, record) in records.iter().enumerate() {
-        let molfile = parse_v2000_molfile(&record.molblock)
+        let molfile = parse_molfile(&record.molblock)
             .map_err(|error| format!("Record {}: {error}", index + 1))?;
-        let (fragment, width, height) = molfile_to_fragment(&molfile, record);
+        let (fragment, width, height) =
+            molfile_to_fragment(&molfile, record, node_offset, bond_offset);
+        node_offset += fragment.nodes.len();
+        bond_offset += fragment.bonds.len();
         let resource_id = format!("sdf_mol_{:03}", index + 1);
         if cursor_x > 36.0 && cursor_x + width > max_row_width {
             cursor_x = 36.0;
@@ -68,7 +77,7 @@ pub fn parse_sdf_document(sdf: &str, title: Option<&str>) -> Result<ChemSemaDocu
             Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: ResourceData::Fragment(fragment),
+                data: ResourceData::fragment(fragment),
                 meta: json!({
                     "import": {
                         "sdf": {
@@ -101,6 +110,7 @@ pub fn parse_sdf_document(sdf: &str, title: Option<&str>) -> Result<ChemSemaDocu
             meta: json!({
                 "source": "sdf",
                 "recordIndex": index + 1,
+                "preserveDisconnectedComponents": true,
             }),
             payload: ObjectPayload {
                 resource_ref: Some(resource_id),
@@ -162,6 +172,34 @@ pub fn parse_sdf_document(sdf: &str, title: Option<&str>) -> Result<ChemSemaDocu
     })
 }
 
+/// MOL holds one connection table, with no SDfile data fields or separator.
+pub fn document_to_mol(document: &ChemSemaDocument) -> Result<String, String> {
+    let mut selected = None;
+    for object in flatten_visible_objects(&document.objects) {
+        if object.object_type != "molecule" {
+            continue;
+        }
+        let Some(resource) = object.payload.resource_ref.as_ref().and_then(|id| document.resources.get(id)) else {
+            return Err("Missing MOL structure resource.".into());
+        };
+        let Some(fragment) = resource.data.as_fragment() else {
+            return Err("Invalid MOL structure resource.".into());
+        };
+        if fragment.nodes.is_empty() {
+            continue;
+        }
+        if selected.is_some() {
+            return Err("MOL holds one structure. Use SDF to save multiple records.".into());
+        }
+        selected = Some((object, resource, fragment));
+    }
+    let (object, resource, fragment) = selected.ok_or("No molecule available for MOL export.")?;
+    let mut block = fragment_to_sdf_record(document, object, resource, fragment)?;
+    let end = block.find("\nM  END\n").ok_or("Missing MOL terminator.")?;
+    block.truncate(end + "\nM  END\n".len());
+    Ok(block)
+}
+
 pub fn document_to_sdf(document: &ChemSemaDocument) -> Result<String, String> {
     let mut records = Vec::new();
     for object in flatten_visible_objects(&document.objects) {
@@ -204,12 +242,21 @@ pub fn document_to_sdf(document: &ChemSemaDocument) -> Result<String, String> {
 fn parse_sdf_records(sdf: &str) -> Result<Vec<SdfRecord>, String> {
     let normalized = sdf.replace("\r\n", "\n").replace('\r', "\n");
     let mut records = Vec::new();
-    for raw_record in normalized.split(SDF_RECORD_SEPARATOR) {
-        let trimmed = raw_record.trim_matches('\n');
-        if trimmed.trim().is_empty() {
-            continue;
+    // A blank title is a header line. Only a standalone separator ends a record.
+    let mut record = String::new();
+    for line in normalized.trim_start_matches('\u{feff}').lines() {
+        if line.trim_end() == SDF_RECORD_SEPARATOR {
+            if !record.trim().is_empty() {
+                records.push(parse_sdf_record(&record)?);
+            }
+            record.clear();
+        } else {
+            record.push_str(line);
+            record.push('\n');
         }
-        records.push(parse_sdf_record(trimmed)?);
+    }
+    if !record.trim().is_empty() {
+        records.push(parse_sdf_record(&record)?);
     }
     Ok(records)
 }
@@ -225,7 +272,7 @@ fn parse_sdf_record(record: &str) -> Result<SdfRecord, String> {
                 .then_some(record.len())
         })
         .ok_or_else(|| "SDF record is missing M  END.".to_string())?;
-    let molblock = record[..end].trim_matches('\n').to_string();
+    let molblock = record[..end].to_string();
     let data_block = record[end..].trim_matches('\n');
     Ok(SdfRecord {
         molblock,
@@ -272,7 +319,7 @@ fn trim_trailing_empty_lines(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
+fn parse_molfile(molblock: &str) -> Result<Molfile, String> {
     let normalized = molblock.replace('\r', "");
     let lines: Vec<&str> = normalized.lines().collect();
     if lines.len() < 4 {
@@ -280,7 +327,7 @@ fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
     }
     let counts_line = lines[3];
     if counts_line.contains("V3000") {
-        return Err("V3000 molfile is not supported yet.".to_string());
+        return v3000::parse(&lines);
     }
     let atom_count = parse_usize(slice_ascii(counts_line, 0, 3))
         .ok_or_else(|| "Invalid atom count in V2000 counts line.".to_string())?;
@@ -290,10 +337,27 @@ fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
         return Err("Molfile ended before atom and bond blocks completed.".to_string());
     }
 
+    let properties = &lines[4 + atom_count + bond_count..];
+    let has_charge_records = properties.iter().any(|l| l.starts_with("M  CHG") || l.starts_with("M  RAD"));
     let mut atoms = Vec::with_capacity(atom_count);
     for index in 0..atom_count {
         let line = lines[4 + index];
         let symbol = slice_ascii(line, 31, 34).trim();
+        let code = if has_charge_records {
+            0
+        } else {
+            parse_u8(slice_ascii(line, 36, 39)).unwrap_or(0)
+        };
+        let mut atom_properties = crate::AtomProperties::default();
+        let charge = match code {
+            0 => 0,
+            4 => {
+                atom_properties.radical = crate::AtomRadical::Doublet;
+                0
+            }
+            1..=3 | 5..=7 => 4 - i32::from(code),
+            _ => return Err("Invalid V2000 charge code.".into()),
+        };
         atoms.push(MolAtom {
             x: parse_f64(slice_ascii(line, 0, 10)).unwrap_or(0.0),
             y: parse_f64(slice_ascii(line, 10, 20)).unwrap_or(0.0),
@@ -302,7 +366,9 @@ fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
             } else {
                 normalize_element_symbol(symbol)
             },
-            charge: 0,
+            charge,
+            properties: atom_properties,
+            valence: None,
         });
     }
 
@@ -326,26 +392,30 @@ fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
         });
     }
 
-    for line in lines.iter().skip(4 + atom_count + bond_count) {
-        if line.starts_with("M  CHG") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let pair_count = parts
-                .get(2)
-                .and_then(|value| parse_usize(value))
-                .unwrap_or(0);
-            for pair_index in 0..pair_count {
-                let atom_index = parts
-                    .get(3 + pair_index * 2)
-                    .and_then(|value| parse_usize(value))
-                    .unwrap_or(1)
-                    .saturating_sub(1);
-                let charge = parts
-                    .get(4 + pair_index * 2)
-                    .and_then(|value| value.parse::<i32>().ok())
-                    .unwrap_or(0);
-                if let Some(atom) = atoms.get_mut(atom_index) {
-                    atom.charge = charge;
-                }
+    for line in properties {
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        let ["M", key @ ("CHG" | "ISO" | "RAD"), count, pairs @ ..] = parts.as_slice() else {
+            continue;
+        };
+        let count = parse_usize(count).filter(|n| (1..=8).contains(n))
+            .ok_or_else(|| format!("Invalid V2000 {key} count."))?;
+        if pairs.len() != 2 * count {
+            return Err(format!("Incomplete V2000 {key} properties."));
+        }
+        for pair in pairs.chunks_exact(2) {
+            let atom = parse_usize(pair[0]).and_then(|i| i.checked_sub(1))
+                .and_then(|i| atoms.get_mut(i))
+                .ok_or_else(|| format!("Invalid V2000 {key} atom index."))?;
+            let value = pair[1].parse::<i16>().map_err(|_| format!("Invalid V2000 {key} value."))?;
+            match (*key, value) {
+                ("CHG", -15..=15) => atom.charge = value.into(),
+                ("ISO", 1..=999) => atom.properties.isotope_mass = Some(value),
+                ("ISO", 0) => atom.properties.isotope_mass = None,
+                ("RAD", 0) => atom.properties.radical = crate::AtomRadical::None,
+                ("RAD", 1) => atom.properties.radical = crate::AtomRadical::Singlet,
+                ("RAD", 2) => atom.properties.radical = crate::AtomRadical::Doublet,
+                ("RAD", 3) => atom.properties.radical = crate::AtomRadical::Triplet,
+                _ => return Err(format!("Unsupported V2000 {key} value: {value}")),
             }
         }
     }
@@ -355,13 +425,19 @@ fn parse_v2000_molfile(molblock: &str) -> Result<Molfile, String> {
     }
 
     Ok(Molfile {
+        chiral_flag: None,
         title: lines[0].trim().to_string(),
         atoms,
         bonds,
     })
 }
 
-fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragment, f64, f64) {
+fn molfile_to_fragment(
+    molfile: &Molfile,
+    record: &SdfRecord,
+    node_offset: usize,
+    bond_offset: usize,
+) -> (MoleculeFragment, f64, f64) {
     let min_x = molfile
         .atoms
         .iter()
@@ -388,11 +464,23 @@ fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragme
     let width = ((max_x - min_x).abs() * scale + padding * 2.0).max(72.0);
     let height = ((max_y - min_y).abs() * scale + padding * 2.0).max(72.0);
 
+    let mut bond_orders = vec![0u32; molfile.atoms.len()];
+    for bond in &molfile.bonds {
+        bond_orders[bond.begin] += u32::from(bond.order);
+        bond_orders[bond.end] += u32::from(bond.order);
+    }
     let mut nodes = Vec::with_capacity(molfile.atoms.len());
     for (index, atom) in molfile.atoms.iter().enumerate() {
         let atomic_number = atomic_number_for_symbol(&atom.symbol);
+        let mut source = json!({"atomIndex": index + 1});
+        if let Some(valence) = atom.valence {
+            source["valence"] = json!(valence);
+            source["valenceContext"] = json!([
+                atom.symbol, atom.charge, atom.properties.radical, bond_orders[index]
+            ]);
+        }
         nodes.push(Node {
-            id: format!("n{}", index + 1),
+            id: format!("n{}", node_offset + index + 1),
             element: atom.symbol.clone(),
             atomic_number,
             position: [
@@ -405,13 +493,11 @@ fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragme
             external_connection: None,
             is_placeholder: atomic_number == 0,
             label: None,
-            atom_properties: crate::AtomProperties::default(),
+            atom_properties: atom.properties.clone(),
             nmr_assignments: Vec::new(),
             meta: json!({
                 "import": {
-                    "sdf": {
-                        "atomIndex": index + 1,
-                    }
+                    "sdf": source
                 }
             }),
         });
@@ -427,9 +513,9 @@ fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragme
                 _ => 1,
             };
             Bond {
-                id: format!("b{}", index + 1),
-                begin: format!("n{}", bond.begin + 1),
-                end: format!("n{}", bond.end + 1),
+                id: format!("b{}", bond_offset + index + 1),
+                begin: format!("n{}", node_offset + bond.begin + 1),
+                end: format!("n{}", node_offset + bond.end + 1),
                 order,
                 highlight_color: None,
                 properties: Default::default(),
@@ -462,7 +548,14 @@ fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragme
         })
         .collect();
 
-    let fragment = MoleculeFragment {
+    let mut source = json!({
+        "title": empty_string_as_null(&molfile.title),
+        "data": record.data,
+    });
+    if let Some(flag) = molfile.chiral_flag {
+        source["v3000Chiral"] = json!(flag);
+    }
+    let mut fragment = MoleculeFragment {
         schema: "chemsema.molecule.fragment2d".to_string(),
         bbox: [0.0, 0.0, round2(width), round2(height)],
         nodes,
@@ -472,13 +565,11 @@ fn molfile_to_fragment(molfile: &Molfile, record: &SdfRecord) -> (MoleculeFragme
         interactions: Vec::new(),
         meta: json!({
             "import": {
-                "sdf": {
-                    "title": empty_string_as_null(&molfile.title),
-                    "data": record.data,
-                }
+                "sdf": source
             }
         }),
     };
+    crate::engine::materialize_structure_labels(&mut fragment);
     (fragment, width, height)
 }
 
@@ -525,15 +616,28 @@ fn fragment_to_sdf_record(
     let options = crate::engine::editor_options_from_document(document);
     crate::engine::expand_complete_labels_in_fragment(&mut export_fragment, &options);
     let fragment = &export_fragment;
-    if fragment.nodes.len() > 999 || fragment.bonds.len() > 999 {
-        return Err(
-            "V2000 SDF export supports at most 999 atoms and 999 bonds per molecule.".to_string(),
-        );
-    }
     let mut out = String::new();
     writeln!(out, "{title}").unwrap();
     writeln!(out, "  ChemSema").unwrap();
     writeln!(out).unwrap();
+    if v3000::needed(fragment) {
+        v3000::write(&mut out, fragment, object)?;
+    } else {
+        write_v2000(&mut out, fragment, object)?;
+    }
+    out.push_str("M  END\n");
+
+    for (name, values) in export_sdf_data_fields(resource, fragment) {
+        writeln!(out, ">  <{}>", sanitize_sdf_field_name(&name)).unwrap();
+        for line in values {
+            writeln!(out, "{line}").unwrap();
+        }
+        writeln!(out).unwrap();
+    }
+    Ok(out)
+}
+
+fn write_v2000(out: &mut String, fragment: &MoleculeFragment, object: &SceneObject) -> Result<(), String> {
     writeln!(
         out,
         "{:>3}{:>3}  0  0  0  0            999 V2000",
@@ -597,16 +701,7 @@ fn fragment_to_sdf_record(
         }
         out.push('\n');
     }
-    out.push_str("M  END\n");
-
-    for (name, values) in export_sdf_data_fields(resource, fragment) {
-        writeln!(out, ">  <{}>", sanitize_sdf_field_name(&name)).unwrap();
-        for line in values {
-            writeln!(out, "{line}").unwrap();
-        }
-        writeln!(out).unwrap();
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn export_record_title(
@@ -686,6 +781,9 @@ fn export_node_symbol(node: &Node) -> String {
 }
 
 fn export_bond_direction(bond: &Bond, begin: usize, end: usize) -> (usize, usize, u8) {
+    if bond.has_unknown_alkene_stereo() {
+        return (begin, end, 3);
+    }
     let Some(stereo) = bond.stereo.as_ref() else {
         return (begin, end, 0);
     };

@@ -139,7 +139,7 @@ impl Engine {
     }
 }
 
-fn selected_scene_object_ids(
+pub(super) fn selected_scene_object_ids(
     document: &ChemSemaDocument,
     selection: &SelectionState,
 ) -> BTreeSet<String> {
@@ -152,6 +152,7 @@ fn selected_scene_object_ids(
         .collect::<BTreeSet<_>>();
     let mut canonical = BTreeSet::new();
     collect_outermost_selected_ids(&document.objects, &selected, &mut canonical);
+    canonical.retain(|id| !document.scene_object_is_effectively_locked(id));
     canonical
 }
 

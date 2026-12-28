@@ -25,6 +25,7 @@ pub(in crate::cdxml) fn append_bracket_objects(
                     .and_then(|id| repeat_counts.get(id).copied())
                     .or_else(|| bracket_usage_count(node));
                 brackets.push(PendingCdxmlBracket {
+                    visible: cdxml_object_visible(node),
                     kind: match node.attr("BracketType").unwrap_or("") {
                         "Square" => "square",
                         "Curly" => "curly",
@@ -103,7 +104,7 @@ pub(in crate::cdxml) fn append_bracket_objects(
                     id: format!("obj_symbol_{symbol_index:03}"),
                     object_type: "symbol".to_string(),
                     name: format!("symbol {symbol_index}"),
-                    visible: true,
+                    visible: cdxml_object_visible(node),
                     locked: false,
                     z_index: parse_i32(node.attr("Z")).unwrap_or(15),
                     transform: Transform {
@@ -245,11 +246,18 @@ pub(in crate::cdxml) fn append_bracket_objects(
             right_bracket,
             pair_width,
         );
+        // CDXML stores two independent graphics. When both are hidden,
+        // hide their synthetic parent so showing it restores the pair.
+        let (mut left_child, mut right_child) = (left_child, right_child);
+        if !left_child.visible && !right_child.visible {
+            left_child.visible = true;
+            right_child.visible = true;
+        }
         objects.push(SceneObject {
             id: group_id,
             object_type: "group".to_string(),
             name: "bracket-group".to_string(),
-            visible: true,
+            visible: left_bracket.visible || right_bracket.visible,
             locked: false,
             z_index: left.z_index.min(right.z_index),
             transform: Transform::identity(),
@@ -352,7 +360,7 @@ pub(super) fn cdxml_bracket_side_scene_object(
         id: object_id,
         object_type: "bracket".to_string(),
         name: format!("bracket-{side}"),
-        visible: true,
+        visible: bracket.visible,
         locked: false,
         z_index: bracket.z_index,
         transform: Transform {
@@ -577,7 +585,7 @@ fn append_stereo_badge_symbol(
         id: format!("obj_symbol_{symbol_index:03}"),
         object_type: "symbol".to_string(),
         name: format!("symbol {symbol_index}"),
-        visible: true,
+        visible: cdxml_object_visible(node),
         locked: false,
         z_index: parse_i32(node.attr("Z")).unwrap_or(15),
         transform: Transform {

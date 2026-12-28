@@ -1974,3 +1974,319 @@ fn switching_to_select_selects_latest_changed_graphic_or_molecule_component() {
     assert_eq!(bond_engine.state().selection.nodes.len(), 2);
     assert_eq!(bond_engine.state().selection.bonds.len(), 1);
 }
+#[test]
+fn arrow_creation_commits_the_pointer_release_position() {
+    let make_arrow = |previous_move| {
+        let mut engine = Engine::new();
+        engine.set_tool_state(ToolState {
+            active_tool: Tool::Arrow,
+            ..ToolState::default()
+        });
+        engine.pointer_down(PointerEvent {
+            x: 20.0,
+            y: 20.0,
+            button: Some(0),
+            alt_key: false,
+        });
+        if previous_move {
+            engine.pointer_move(PointerEvent {
+                x: 142.25,
+                y: 20.0,
+                button: None,
+                alt_key: false,
+            });
+        }
+        engine.pointer_up(PointerEvent {
+            x: 177.5,
+            y: 20.0,
+            button: Some(0),
+            alt_key: false,
+        });
+        engine
+    };
+
+    for previous_move in [true, false] {
+        let mut engine = make_arrow(previous_move);
+        let expected = json!([[20.0, 20.0], [177.5, 20.0]]);
+        let arrow = engine
+            .state()
+            .document
+            .objects
+            .iter()
+            .find(|object| object.object_type == "line")
+            .expect("the final drag must create the arrow");
+        assert_eq!(arrow.payload.extra["points"], expected);
+        assert!(engine.state().overlay.preview.is_none());
+        assert!(engine.undo());
+        assert!(!engine
+            .state()
+            .document
+            .objects
+            .iter()
+            .any(|object| object.object_type == "line"));
+        assert!(engine.redo());
+        let arrow = engine
+            .state()
+            .document
+            .objects
+            .iter()
+            .find(|object| object.object_type == "line")
+            .expect("redo must restore the arrow");
+        assert_eq!(arrow.payload.extra["points"], expected);
+    }
+}
+
+#[test]
+fn duplicate_selection_keeps_clipboard_and_single_step_history() {
+    let all_counts = |engine: &Engine| {
+        engine.state().document.editable_fragments().iter().fold(
+            (0, 0),
+            |(nodes, bonds), entry| {
+                (nodes + entry.fragment.nodes.len(), bonds + entry.fragment.bonds.len())
+            },
+        )
+    };
+    let mut engine = Engine::new();
+    let revision = engine.revision();
+    assert!(!engine.duplicate_selection());
+    assert_eq!(engine.revision(), revision);
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, px(300.0), px(260.0));
+    engine.set_tool_state(select_tool());
+    engine.select_at_point(Point::new(FIRST_CENTER_X, FIRST_CENTER_Y), false);
+    let revision = engine.revision();
+    let result = engine
+        .execute_command_json(r#"{"type":"duplicate-selection"}"#)
+        .unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&result).unwrap()["changed"] == true);
+    assert_eq!(engine.revision(), revision + 1);
+    assert!(!engine.has_clipboard());
+    assert_eq!(all_counts(&engine), (4, 2));
+    assert_eq!(engine.state().selection.bonds.len(), 1);
+    assert!(engine.undo());
+    assert_eq!(all_counts(&engine), (2, 1));
+    assert!(engine.redo());
+    assert_eq!(all_counts(&engine), (4, 2));
+    assert!(engine.select_all());
+    assert!(engine.copy_selection());
+    assert!(engine.duplicate_selection());
+    assert_eq!(all_counts(&engine), (8, 4));
+    engine.select_at_point(Point::new(FIRST_CENTER_X, FIRST_CENTER_Y), false);
+    assert!(engine.duplicate_selection());
+    assert_eq!(all_counts(&engine), (10, 5));
+    assert!(engine.paste_clipboard());
+    assert_eq!(all_counts(&engine), (14, 7));
+}
+
+#[test]
+fn first_bond_in_text_only_document_is_one_reversible_edit() {
+    let mut engine = Engine::new();
+    engine
+        .load_cdxml_document(
+            r#"<CDXML><page id="1"><t id="2" p="80 80"><s>NaCl</s></t></page></CDXML>"#,
+        )
+        .unwrap();
+    engine.set_tool_state(bond_tool());
+    let before = engine.document_json().unwrap();
+    assert!(engine.state().document.editable_fragment().is_none());
+    let revision = engine.revision();
+    let event = |x, button| PointerEvent {
+        x,
+        y: 125.0,
+        button,
+        alt_key: false,
+    };
+    engine.pointer_down(event(100.0, Some(0)));
+    engine.pointer_move(event(150.0, None));
+    assert_eq!(before, engine.document_json().unwrap());
+    assert_eq!(revision, engine.revision());
+    engine.pointer_up(event(150.0, Some(0)));
+    let after = engine.document_json().unwrap();
+    let entry = engine.state().document.editable_fragment().unwrap();
+    assert_eq!(entry.fragment.nodes.len(), 2);
+    assert_eq!(entry.fragment.bonds.len(), 1);
+    assert_eq!(engine.revision(), revision + 1);
+    assert!(engine.undo());
+    assert_eq!(before, engine.document_json().unwrap());
+    assert!(engine.redo());
+    assert_eq!(after, engine.document_json().unwrap());
+}
+
+#[test]
+fn first_bond_in_text_only_document_cancel_leaves_no_resource() {
+    let mut engine = Engine::new();
+    engine
+        .load_cdxml_document(
+            r#"<CDXML><page id="1"><t id="2" p="80 80"><s>NaCl</s></t></page></CDXML>"#,
+        )
+        .unwrap();
+    engine.set_tool_state(bond_tool());
+    let before = engine.document_json().unwrap();
+    let revision = engine.revision();
+    engine.pointer_down(PointerEvent {
+        x: 120.0,
+        y: 100.0,
+        button: Some(0),
+        alt_key: false,
+    });
+    engine.pointer_move(PointerEvent {
+        x: 155.0,
+        y: 100.0,
+        button: None,
+        alt_key: false,
+    });
+    assert!(engine.state().overlay.preview.is_some());
+    assert!(!engine.interaction_render_list().is_empty());
+    engine.clear_interaction();
+    assert!(engine.state().overlay.preview.is_none());
+    assert_eq!(engine.document_json().unwrap(), before);
+    assert_eq!(engine.revision(), revision);
+    assert!(!engine.undo());
+}
+
+#[test]
+fn first_bond_in_text_only_document_other_insertion_paths() {
+    let mut source = Engine::new();
+    source.set_tool_state(bond_tool());
+    click(&mut source, 10.0, 20.0);
+    source.select_all();
+    let clipboard = source.clipboard_selection_json().unwrap().unwrap();
+    for (kind, nodes, bonds) in [("ring-6", 6, 6), ("paste", 2, 1), ("element", 1, 0)] {
+        let mut engine = Engine::new();
+        engine
+            .load_cdxml_document(
+                r#"<CDXML><page id="1"><t id="2" p="80 80"><s>NaCl</s></t></page></CDXML>"#,
+            )
+            .unwrap();
+        let before = engine.document_json().unwrap();
+        let revision = engine.revision();
+        if kind == "paste" {
+            assert!(engine.paste_clipboard_json(&clipboard).unwrap());
+        } else {
+            let tool = if kind == "element" {
+                ToolState {
+                    active_tool: Tool::Element,
+                    element_symbol: "Se".into(),
+                    element_atomic_number: 34,
+                    ..ToolState::default()
+                }
+            } else {
+                templates_tool(kind)
+            };
+            engine.set_tool_state(tool);
+            click(&mut engine, 200.0, 200.0);
+        }
+        let after = engine.document_json().unwrap();
+        let entry = engine.state().document.editable_fragment().expect(kind);
+        assert_eq!(entry.fragment.nodes.len(), nodes, "{kind}");
+        assert_eq!(entry.fragment.bonds.len(), bonds, "{kind}");
+        assert_eq!(engine.revision(), revision + 1, "{kind}");
+        assert!(engine.undo());
+        assert_eq!(engine.document_json().unwrap(), before, "{kind}");
+        assert!(engine.redo());
+        assert_eq!(engine.document_json().unwrap(), after, "{kind}");
+    }
+}
+
+#[test]
+fn protected_first_molecule_insertion() {
+    let mut source = Engine::new();
+    source.set_tool_state(bond_tool());
+    click(&mut source, 10.0, 20.0);
+    source.select_all();
+    let clipboard = source.clipboard_selection_json().unwrap().unwrap();
+    for (kind, nodes, bonds) in [("bond", 2, 1), ("ring-6", 6, 6), ("paste", 2, 1), ("element", 1, 0)] {
+        let mut engine = Engine::new();
+        let mut doc: serde_json::Value = serde_json::from_str(&source.document_json().unwrap()).unwrap();
+        doc["entities"]["scene"][0]["locked"] = true.into();
+        engine.load_document_json(&doc.to_string()).unwrap();
+        let original = engine.state().document.resources["mol_editor"].clone();
+        let before = engine.document_json().unwrap();
+        let revision = engine.revision();
+        if kind == "paste" {
+            assert!(engine.paste_clipboard_json(&clipboard).unwrap());
+        } else {
+            let tool = if kind == "bond" {
+                bond_tool()
+            } else if kind == "element" {
+                ToolState {
+                    active_tool: Tool::Element,
+                    element_symbol: "Se".into(),
+                    element_atomic_number: 34,
+                    ..ToolState::default()
+                }
+            } else {
+                templates_tool(kind)
+            };
+            engine.set_tool_state(tool);
+            click(&mut engine, 200.0, 200.0);
+        }
+        let after = engine.document_json().unwrap();
+        let document = &engine.state().document;
+        assert_eq!(document.resources["mol_editor"], original, "{kind}");
+        let entry = document.editable_fragments().into_iter().find(|e| !e.object.locked).expect(kind);
+        assert_eq!(entry.fragment.nodes.len(), nodes, "{kind}");
+        assert_eq!(entry.fragment.bonds.len(), bonds, "{kind}");
+        assert_eq!(engine.revision(), revision + 1, "{kind}");
+        assert!(engine.undo());
+        assert_eq!(engine.document_json().unwrap(), before, "{kind}");
+        assert!(engine.redo());
+        assert_eq!(engine.document_json().unwrap(), after, "{kind}");
+    }
+}
+
+#[test]
+fn protected_first_molecule_hidden_ids_survive_reopen() {
+    let mut engine = Engine::new();
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, 40.0, 50.0);
+    let mut doc: serde_json::Value = serde_json::from_str(&engine.document_json().unwrap()).unwrap();
+    doc["entities"]["scene"][0]["visible"] = false.into();
+    engine.load_document_json(&doc.to_string()).unwrap();
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, 200.0, 200.0);
+    let saved = engine.document_json().unwrap();
+    engine.load_document_json(&saved).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for resource in engine.state().document.resources.values() {
+        if let Some(fragment) = resource.data.as_fragment() {
+            for node in &fragment.nodes {
+                assert!(ids.insert(&node.id), "duplicate atom {}", node.id);
+            }
+            for bond in &fragment.bonds {
+                assert!(ids.insert(&bond.id), "duplicate bond {}", bond.id);
+            }
+        }
+    }
+    assert_eq!(ids.len(), 6);
+}
+
+#[test]
+fn protected_first_molecule_hidden_ancestor_does_not_intercept_bond_clicks() {
+    let mut engine = Engine::new();
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, 40.0, 50.0);
+    let mut doc: serde_json::Value = serde_json::from_str(&engine.document_json().unwrap()).unwrap();
+    let molecule = doc["entities"]["scene"][0]["id"].clone();
+    let mut group = doc["entities"]["scene"][0].clone();
+    group["id"] = "group_hidden".into();
+    group["type"] = "group".into();
+    group["payload"] = serde_json::json!({});
+    group["visible"] = false.into();
+    doc["entities"]["scene"].as_array_mut().unwrap().push(group);
+    doc["hierarchy"] = serde_json::json!({
+        "roots": ["group_hidden"],
+        "children": { "group_hidden": [molecule] }
+    });
+    engine.load_document_json(&doc.to_string()).unwrap();
+    engine.set_tool_state(bond_tool());
+    let initial = engine.document_json().unwrap();
+    let original = engine.state().document.resources["mol_editor"].clone();
+    click(&mut engine, 40.0, 50.0);
+    let document = &engine.state().document;
+    assert_eq!(document.resources["mol_editor"], original);
+    assert_eq!(document.resources.len(), 2);
+    assert_eq!(document.editable_fragments().len(), 1);
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), initial);
+}

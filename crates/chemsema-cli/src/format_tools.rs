@@ -229,7 +229,7 @@ pub(crate) fn validate_command(args: &[String]) -> CliResult<()> {
             .expect("roundtrip validation loaded an engine");
         if target_formats.is_empty() {
             target_formats.push(match opened.format.as_str() {
-                "ccjz" | "cdxml" | "cdx" | "sdf" => opened.format.clone(),
+                "ccjz" | "cdxml" | "cdx" | "sdf" | "mol" => opened.format.clone(),
                 _ => "ccjs".to_string(),
             });
         }
@@ -373,8 +373,8 @@ fn structural_issue(message: &str) -> Value {
 }
 
 fn validate_target_roundtrip(engine: &Engine, format: &str) -> Result<Value, Value> {
-    let include_visual = format != "sdf";
-    if format == "sdf" {
+    let include_visual = !matches!(format, "sdf" | "mol");
+    if !include_visual {
         let document: Value = serde_json::from_str(&document_json(engine).map_err(|message| {
             roundtrip_issue("ROUNDTRIP_BASELINE_FAILED", format, "possible", message)
         })?)
@@ -401,7 +401,7 @@ fn validate_target_roundtrip(engine: &Engine, format: &str) -> Result<Value, Val
                 "ROUNDTRIP_INFORMATION_LOSS",
                 format,
                 "confirmed",
-                "SDF cannot preserve non-molecule scene entities or document relations.",
+                "SDF/MOL cannot preserve non-molecule scene entities or document relations.",
             ));
         }
     }
@@ -421,6 +421,9 @@ fn validate_target_roundtrip(engine: &Engine, format: &str) -> Result<Value, Val
         "cdx" => engine
             .document_cdx()
             .and_then(|bytes| reopened.load_cdx_document(&bytes)),
+        "mol" => engine
+            .document_mol()
+            .and_then(|text| reopened.load_sdf_document(&text)),
         "sdf" => engine
             .document_sdf()
             .and_then(|text| reopened.load_sdf_document(&text)),
@@ -946,7 +949,7 @@ $$$$
                 r#"{"type":"add-bond","begin":{"x":80.0,"y":80.0},"end":{"x":128.0,"y":80.0},"order":1,"variant":"single"}"#,
             )
             .expect("valid molecule is created");
-        for format in ["ccjs", "ccjz", "cdxml", "cdx", "sdf"] {
+        for format in ["ccjs", "ccjz", "cdxml", "cdx", "sdf", "mol"] {
             let check = validate_target_roundtrip(&engine, format)
                 .unwrap_or_else(|issue| panic!("{format} roundtrip failed: {issue}"));
             assert_eq!(check["ok"], true, "{format}");

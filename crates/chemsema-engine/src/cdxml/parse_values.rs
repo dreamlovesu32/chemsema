@@ -34,21 +34,26 @@ pub(super) fn page_from_objects(objects: &[SceneObject], background: &str) -> Pa
 pub(super) fn parse_xy(value: Option<&str>) -> Option<[f64; 2]> {
     let mut remaining = value?;
     Some([
-        parse_chemdraw_coordinate_component(&mut remaining),
-        parse_chemdraw_coordinate_component(&mut remaining),
+        parse_chemdraw_coordinate_component(&mut remaining).unwrap_or_default(),
+        parse_chemdraw_coordinate_component(&mut remaining).unwrap_or_default(),
     ])
 }
 
-fn parse_chemdraw_coordinate_component(remaining: &mut &str) -> f64 {
+pub(super) fn has_complete_xy(mut remaining: &str) -> bool {
+    parse_chemdraw_coordinate_component(&mut remaining).is_some()
+        && parse_chemdraw_coordinate_component(&mut remaining).is_some()
+}
+
+fn parse_chemdraw_coordinate_component(remaining: &mut &str) -> Option<f64> {
     *remaining = remaining.trim_start_matches([' ', '\t', '\r', '\n']);
     let Some((consumed, value)) = chemdraw_coordinate_number_prefix(remaining) else {
         // ChemDraw's CDXPoint2D reader leaves the scanner at an invalid token
         // and returns zero. Consequently, if the first component is invalid,
         // the second component sees the same token and is also zero.
-        return 0.0;
+        return None;
     };
     *remaining = &remaining[consumed..];
-    value
+    Some(value)
 }
 
 fn chemdraw_coordinate_number_prefix(value: &str) -> Option<(usize, f64)> {
@@ -207,6 +212,12 @@ pub(super) fn parse_scaled_100(value: Option<&str>) -> Option<f64> {
 
 pub(super) fn round2(value: f64) -> f64 {
     crate::round2(value)
+}
+
+pub(super) fn cdxml_object_visible(node: &XmlNode) -> bool {
+    !node.attr("Visible").is_some_and(|value| {
+        value == "0" || value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false")
+    })
 }
 
 pub(super) fn has_arrow_attrs(node: &XmlNode) -> bool {

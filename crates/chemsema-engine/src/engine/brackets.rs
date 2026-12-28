@@ -234,11 +234,24 @@ impl Engine {
         let mut changed = refresh(&mut self.state.document);
         if changed {
             if let Some(mut entry) = self.state.document.editable_fragment_mut() {
-                refresh_attached_node_label_geometry_for_all_nodes(
+                let profile = crate::GlyphClipProfile::from_margin_width(self.options.margin_width);
+                refresh_attached_node_label_geometry_for_all_nodes_with_profile(
                     entry.fragment,
                     entry.object.transform.translate,
                     self.options.bond_stroke_world_pt().value(),
+                    Some(profile),
+                    true,
                 );
+                // Rebuild from final local anchors as on native reopen.
+                for node in &mut entry.fragment.nodes {
+                    if let Some(label) = &mut node.label {
+                        crate::document::rebuild_node_label_glyph_polygons(
+                            label,
+                            node.position,
+                            profile,
+                        );
+                    }
+                }
                 entry.update_bounds();
             }
             changed |= refresh(&mut self.state.document);

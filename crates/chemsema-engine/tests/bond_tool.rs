@@ -96,7 +96,7 @@ fn label_clip_bounds(label: &chemsema_engine::NodeLabel) -> [f64; 4] {
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
     ];
-    for polygon in &label.glyph_clip_polygons {
+    for polygon in label.glyph_clip_polygons.iter() {
         for [x, y] in polygon {
             bounds[0] = bounds[0].min(*x);
             bounds[1] = bounds[1].min(*y);

@@ -204,7 +204,30 @@ fn append_stoichiometry_grids(
                         });
                         row_id
                     });
-                let display = datum_node.attr("SGDataValue").unwrap_or("").to_string();
+                let raw = datum_node.attr("SGDataValue").unwrap_or("");
+                let mut tokens = raw.split_whitespace();
+                let mut canonical = numeric_prefix(raw).unwrap_or_default();
+                let (display, unit) = match (tokens.next(), tokens.next(), tokens.next()) {
+                    (Some(number), Some(unit), None)
+                        if data_type.eq_ignore_ascii_case("Number")
+                            && number.parse::<f64>().is_ok_and(f64::is_finite)
+                            && crate::stoichiometry::unit_allowed_for_property(
+                                &property_type,
+                                unit,
+                            ) =>
+                    {
+                        (number.to_string(), Some(unit.to_string()))
+                    }
+                    _ => {
+                        // An unrecognized suffix cannot safely be treated as a base unit.
+                        if data_type.eq_ignore_ascii_case("Number")
+                            && raw.split_whitespace().count() > 1
+                        {
+                            canonical.clear();
+                        }
+                        (raw.to_string(), None)
+                    }
+                };
                 data.push(crate::StoichiometryDatum {
                     id: datum_node
                         .attr("id")
@@ -220,9 +243,9 @@ fn append_stoichiometry_grids(
                     component_id: component_id.clone(),
                     row_id,
                     value: crate::StoichiometryValue {
-                        canonical: numeric_prefix(&display).unwrap_or_default(),
+                        canonical,
                         display,
-                        unit: None,
+                        unit,
                     },
                     origin: if parse_bool(datum_node.attr("IsEdited"), false) {
                         crate::StoichiometryValueOrigin::Authored

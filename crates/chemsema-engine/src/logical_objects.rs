@@ -104,6 +104,26 @@ pub struct BracketedGroupData {
     pub binding_origin: LogicalBindingOrigin,
 }
 
+impl BracketedGroupData {
+    // ChemDraw can save standalone paired brackets with a repeat count
+    // and two graphic attachments but no enclosed chemical entity.
+    pub(crate) fn is_imported_graphic_pair(&self) -> bool {
+        self.binding_origin == LogicalBindingOrigin::Imported
+            && self.bracketed_entity_ids.is_empty()
+            && self.unresolved_bracketed_source_ids.is_empty()
+            && self.unresolved_bracket_source_ids.is_empty()
+            && self.bracket_object_ids.len() == 2
+            && self.attachments.len() == 2
+            && self.bracket_object_ids.iter().all(|id| {
+                self.attachments.iter().any(|a| {
+                    a.bracket_object_id.as_ref() == Some(id)
+                        && a.unresolved_bracket_source_id.is_none()
+                        && a.crossing_bonds.is_empty()
+                })
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BracketAttachmentData {
@@ -395,6 +415,45 @@ fn default_true() -> bool {
 }
 
 impl LogicalObjectData {
+    pub(crate) fn referenced_entity_ids(&self) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for group in &self.alternative_groups {
+            ids.extend(group.member_entity_ids.iter().cloned());
+            ids.extend(group.superseded_by_id.iter().cloned());
+        }
+        for group in &self.bracketed_groups {
+            ids.extend(group.bracket_object_ids.iter().cloned());
+            ids.extend(group.bracketed_entity_ids.iter().cloned());
+            ids.extend(
+                group
+                    .attachments
+                    .iter()
+                    .filter_map(|attachment| attachment.bracket_object_id.clone()),
+            );
+        }
+        for sequence in &self.sequences {
+            ids.extend(sequence.text_object_ids.iter().cloned());
+        }
+        for reference in &self.cross_references {
+            ids.extend(reference.text_object_ids.iter().cloned());
+        }
+        for tag in &self.object_tags {
+            ids.extend(tag.owner_entity_id.iter().cloned());
+            ids.extend(tag.display_object_ids.iter().cloned());
+        }
+        for annotation in &self.annotations {
+            ids.extend(annotation.owner_entity_id.iter().cloned());
+        }
+        for number in &self.registry_numbers {
+            ids.extend(number.owner_entity_id.iter().cloned());
+        }
+        for representation in &self.representations {
+            ids.extend(representation.owner_entity_id.iter().cloned());
+            ids.extend(representation.target_entity_id.iter().cloned());
+        }
+        ids
+    }
+
     pub fn is_empty(&self) -> bool {
         self.alternative_groups.is_empty()
             && self.bracketed_groups.is_empty()
@@ -404,6 +463,40 @@ impl LogicalObjectData {
             && self.annotations.is_empty()
             && self.registry_numbers.is_empty()
             && self.representations.is_empty()
+    }
+
+    // ChemDraw numbers bracket display tags locally on each graphic.
+    // CCJS requires unique logical IDs, including in older imported files.
+    pub(crate) fn normalize_imported_bracket_tag_ids(&mut self) {
+        if self.object_tags.len() < 2 || self.bracketed_groups.is_empty() {
+            return;
+        }
+        let graphics: BTreeSet<_> = self.bracketed_groups.iter()
+            .flat_map(|group| &group.bracket_object_ids)
+            .collect();
+        let mut used: BTreeSet<String> = self.all_ids().into_iter().map(str::to_owned).collect();
+        let mut owners = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut serial = 0;
+        for tag in &mut self.object_tags {
+            let Some(owner) = &tag.owner_entity_id else { continue };
+            if tag.binding_origin != LogicalBindingOrigin::Imported
+                || !graphics.contains(owner)
+                || tag.id.is_empty()
+                || !owners.insert((owner, tag.id.clone()))
+                || seen.insert(tag.id.clone())
+            {
+                continue;
+            }
+            loop {
+                serial += 1;
+                let candidate = format!("bracket_tag_{serial}");
+                if used.insert(candidate.clone()) {
+                    tag.id = candidate;
+                    break;
+                }
+            }
+        }
     }
 
     pub fn all_ids(&self) -> Vec<&str> {
@@ -683,7 +776,8 @@ impl LogicalObjectData {
             context.register("bracketed group", &group.id)?;
             if group.attachments.is_empty()
                 || (group.bracketed_entity_ids.is_empty()
-                    && group.unresolved_bracketed_source_ids.is_empty())
+                    && group.unresolved_bracketed_source_ids.is_empty()
+                    && !group.is_imported_graphic_pair())
             {
                 return Err(format!(
                     "bracketed group '{}' has no attachment or bracketed object",

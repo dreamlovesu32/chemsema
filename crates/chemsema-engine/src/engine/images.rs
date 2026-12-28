@@ -156,12 +156,18 @@ impl Engine {
         let object = self
             .state
             .document
-            .find_scene_object_mut(object_id)
+            .find_scene_object(object_id)
             .expect("image object was checked above");
         if object.payload.image_crop().ok().flatten() == crop {
             return false;
         }
-        object.payload.set_image_crop(crop);
+        self.push_undo_snapshot();
+        self.state
+            .document
+            .find_scene_object_mut(object_id)
+            .expect("image object was checked above")
+            .payload
+            .set_image_crop(crop);
         true
     }
 
@@ -215,6 +221,7 @@ impl Engine {
         let Ok(data) = serde_json::to_value(&image) else {
             return false;
         };
+        self.push_undo_snapshot();
         self.state.document.resources.insert(
             resource_id.clone(),
             Resource {

@@ -9,7 +9,9 @@ mod brackets;
 mod chemical_graph;
 mod chemical_properties;
 mod chemistry;
+mod chromatography_properties;
 mod clipboard;
+pub(crate) use clipboard::translate_document_objects;
 mod command;
 mod command_runtime;
 mod context_menu;
@@ -45,7 +47,9 @@ mod templates;
 mod text_edit;
 mod tlc;
 
-pub(crate) use self::context_styles::expand_complete_labels_in_fragment;
+pub(crate) use self::context_styles::{
+    collapsed_terminal_label_fragment, expand_complete_labels_in_fragment,
+};
 
 pub use self::command::{
     AnnotationPropertiesPatch, ArrowStylePatch, ChemicalAnalysisFormat, CommandAnchor,
@@ -59,14 +63,15 @@ pub use self::spatial_index::SpatialQueryResult;
 pub(crate) use self::text_edit::{
     carbon_valence_hydrogen_count_for_node, element_symbol_info, formula_hydrogen_count_for_node,
     implicit_hydrogen_label_text_for_count, make_periodic_element_node_label,
+    mark_shortcut_implicit_hydrogen_label, materialize_structure_labels,
     refresh_attached_node_label_geometry_for_all_nodes,
     refresh_attached_node_label_geometry_for_all_nodes_with_profile,
     refresh_attached_node_label_geometry_for_node,
-    refresh_attached_node_label_geometry_for_node_without_implicit_hydrogen_refresh,
+    refresh_node_label_layout_before_polygon_rebuild,
     refresh_implicit_hydrogens, refresh_label_recognition_for_node,
 };
 use self::text_edit::{
-    endpoint_label_world_bounds, mark_shortcut_implicit_hydrogen_label,
+    endpoint_label_world_bounds,
     refresh_element_valence_recognition_for_all_nodes, standalone_element_hydrogen_count,
 };
 pub use self::text_edit::{
@@ -363,9 +368,7 @@ pub struct TlcSpotHit {
 #[derive(Debug, Clone)]
 struct TlcSpotDragState {
     hit: TlcSpotHit,
-    initial_rf: f64,
-    changed: bool,
-    undo_pushed: bool,
+    preview: Option<SceneObject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -805,6 +808,7 @@ fn document_target_delta_with_scope(
     };
 
     CommandTargetDelta {
+        document_layout_changed: before.document.layout != after.document.layout,
         created: CommandTargets {
             nodes: created_nodes,
             bonds: created_bonds,
@@ -1028,15 +1032,6 @@ fn expand_updated_nodes_with_changed_bond_endpoints(
     *updated_nodes = nodes.into_iter().collect();
 }
 
-#[derive(Debug, Clone)]
-struct TargetBondSegment {
-    id: String,
-    begin: String,
-    end: String,
-    start: Point,
-    end_point: Point,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn expand_updated_bonds_with_visual_dependencies(
     updated_bonds: &mut Vec<String>,
@@ -1062,139 +1057,34 @@ fn expand_updated_bonds_with_visual_dependencies(
     {
         return;
     }
-    let after_bonds: BTreeSet<String> = after
-        .editable_fragments()
-        .into_iter()
-        .flat_map(|entry| entry.fragment.bonds.iter().map(|bond| bond.id.clone()))
-        .collect();
-    let mut affected_bonds: BTreeSet<String> = updated_bonds
+    let changed_bonds: BTreeSet<_> = updated_bonds
         .iter()
         .chain(&created_bonds)
         .chain(deleted_bonds)
-        .cloned()
         .collect();
-    let mut visual_bonds: BTreeSet<String> = updated_bonds.iter().cloned().collect();
-
-    for segments in collect_target_bond_segments(before)
-        .into_iter()
-        .chain(collect_target_bond_segments(after))
-    {
-        for segment in &segments {
-            if changed_nodes.contains(&segment.begin) || changed_nodes.contains(&segment.end) {
-                affected_bonds.insert(segment.id.clone());
-                if after_bonds.contains(&segment.id) && !created_bonds.contains(&segment.id) {
-                    visual_bonds.insert(segment.id.clone());
-                }
-            }
-        }
-
-        let affected_indices: Vec<usize> = segments
-            .iter()
-            .enumerate()
-            .filter_map(|(index, segment)| affected_bonds.contains(&segment.id).then_some(index))
-            .collect();
-        for affected_index in affected_indices {
-            for other_index in 0..segments.len() {
-                if affected_index == other_index {
-                    continue;
-                }
-                let (under, over) = if affected_index < other_index {
-                    (&segments[affected_index], &segments[other_index])
-                } else {
-                    (&segments[other_index], &segments[affected_index])
-                };
-                if target_bond_segments_cross(under, over)
-                    && after_bonds.contains(&over.id)
-                    && !created_bonds.contains(&over.id)
+    let mut visual: BTreeSet<String> = updated_bonds.iter().cloned().collect();
+    // A crossing can split the lower stroke or add a knockout to the upper
+    // stroke. Both the old and new neighbours must be repainted.
+    for document in [before, after] {
+        let mut affected = BTreeSet::new();
+        for entry in document.editable_fragments() {
+            for bond in &entry.fragment.bonds {
+                if changed_nodes.contains(&bond.begin)
+                    || changed_nodes.contains(&bond.end)
+                    || changed_bonds.contains(&bond.id)
                 {
-                    visual_bonds.insert(over.id.clone());
+                    affected.insert(bond.id.clone());
                 }
             }
         }
+        visual.extend(crate::render::expand_target_bond_ids_with_document_crossings(
+            document, &affected,
+        ));
     }
-
-    *updated_bonds = visual_bonds.into_iter().collect();
-}
-
-fn collect_target_bond_segments(document: &ChemSemaDocument) -> Vec<Vec<TargetBondSegment>> {
-    let mut segments = Vec::new();
-    for entry in document.editable_fragments() {
-        let node_map: BTreeMap<&str, &Node> = entry
-            .fragment
-            .nodes
-            .iter()
-            .map(|node| (node.id.as_str(), node))
-            .collect();
-        for bond in &entry.fragment.bonds {
-            let (Some(begin), Some(end)) = (
-                node_map.get(bond.begin.as_str()),
-                node_map.get(bond.end.as_str()),
-            ) else {
-                continue;
-            };
-            let start = entry.world_point_for_node(begin);
-            let end_point = entry.world_point_for_node(end);
-            if start.distance(end_point) <= crate::EPSILON {
-                continue;
-            }
-            segments.push(TargetBondSegment {
-                id: bond.id.clone(),
-                begin: bond.begin.clone(),
-                end: bond.end.clone(),
-                start,
-                end_point,
-            });
-        }
+    for id in created_bonds.iter().chain(deleted_bonds) {
+        visual.remove(id);
     }
-    vec![segments]
-}
-
-fn target_bond_segments_cross(first: &TargetBondSegment, second: &TargetBondSegment) -> bool {
-    if first.begin == second.begin
-        || first.begin == second.end
-        || first.end == second.begin
-        || first.end == second.end
-    {
-        return false;
-    }
-    let first_vector = Vector::new(
-        first.end_point.x - first.start.x,
-        first.end_point.y - first.start.y,
-    );
-    let second_vector = Vector::new(
-        second.end_point.x - second.start.x,
-        second.end_point.y - second.start.y,
-    );
-    if first_vector.length() <= crate::EPSILON || second_vector.length() <= crate::EPSILON {
-        return false;
-    }
-    let crossing_sin =
-        target_vector_cross(first_vector.normalized(), second_vector.normalized()).abs();
-    if crossing_sin <= 0.1 {
-        return false;
-    }
-    target_segment_intersection(first.start, first.end_point, second.start, second.end_point)
-        .is_some()
-}
-
-fn target_segment_intersection(a1: Point, a2: Point, b1: Point, b2: Point) -> Option<Point> {
-    let a = Vector::new(a2.x - a1.x, a2.y - a1.y);
-    let b = Vector::new(b2.x - b1.x, b2.y - b1.y);
-    let denom = target_vector_cross(a, b);
-    if denom.abs() <= crate::EPSILON {
-        return None;
-    }
-    let offset = Vector::new(b1.x - a1.x, b1.y - a1.y);
-    let t = target_vector_cross(offset, b) / denom;
-    let u = target_vector_cross(offset, a) / denom;
-    if t <= 1.0e-6 || t >= 1.0 - 1.0e-6 || u <= 1.0e-6 || u >= 1.0 - 1.0e-6 {
-        return None;
-    }
-    Some(Point::new(a1.x + a.x * t, a1.y + a.y * t))
-}
-
-fn target_vector_cross(first: Vector, second: Vector) -> f64 {
-    first.x * second.y - first.y * second.x
+    *updated_bonds = visual.into_iter().collect();
 }
 
 fn diff_target_map<T: PartialEq>(
@@ -1252,7 +1142,10 @@ fn scene_object_needs_repeating_unit_refresh(object: &SceneObject) -> bool {
 }
 
 fn command_target_delta_is_empty(delta: &CommandTargetDelta) -> bool {
-    delta.created.is_empty() && delta.updated.is_empty() && delta.deleted.is_empty()
+    !delta.document_layout_changed
+        && delta.created.is_empty()
+        && delta.updated.is_empty()
+        && delta.deleted.is_empty()
 }
 
 fn command_targets_union(delta: &CommandTargetDelta) -> CommandTargets {
@@ -1329,7 +1222,7 @@ mod tests {
         Resource {
             resource_type: "molecule_fragment2d".to_string(),
             encoding: "chemsema.molecule.fragment2d".to_string(),
-            data: ResourceData::Fragment(MoleculeFragment {
+            data: ResourceData::fragment(MoleculeFragment {
                 schema: "chemsema.molecule.fragment2d".to_string(),
                 bbox: [0.0, 0.0, 80.0, 80.0],
                 nodes: vec![node],
@@ -1624,6 +1517,77 @@ mod tests {
     }
 
     #[test]
+    fn nested_lock_blocks_whole_group_edits_but_not_independent_siblings() {
+        let mut engine = Engine::new();
+        let ids = [20.0, 40.0, 60.0, 80.0].map(|y| {
+            engine.add_arrow_between(Point::new(10.0, y), Point::new(40.0, y)).unwrap()
+        });
+        let select = |engine: &mut Engine, ids: Vec<String>| {
+            engine.state.selection = SelectionState {
+                arrow_objects: ids,
+                ..SelectionState::default()
+            };
+        };
+        select(&mut engine, ids[..2].to_vec());
+        assert!(engine.group_selection());
+        let inner = engine.state.selection.arrow_objects[0].clone();
+        select(&mut engine, vec![inner.clone(), ids[2].clone()]);
+        assert!(engine.group_selection());
+        let outer = engine.state.selection.arrow_objects[0].clone();
+        engine.state.document.find_scene_object_mut(&inner).unwrap().locked = true;
+        select(&mut engine, vec![outer.clone(), ids[2].clone()]);
+        let before = engine.state.document.clone();
+        let history = engine.undo_stack.len();
+        assert!(!engine.delete_selection());
+        assert!(!engine.ungroup_selection());
+        assert!(!engine.apply_color_to_selection("#d30000"));
+        assert_eq!(engine.state.document, before);
+        assert_eq!(engine.undo_stack.len(), history);
+        assert!(!engine.state.document.scene_object_is_effectively_locked(&ids[2]));
+        select(&mut engine, vec![outer.clone(), ids[3].clone()]);
+        assert!(engine.delete_selection());
+        assert!(engine.state.document.find_scene_object(&ids[3]).is_none());
+        assert_eq!(engine.state.document.find_scene_object(&outer), before.find_scene_object(&outer));
+        assert!(engine.undo());
+        assert_eq!(engine.state.document, before);
+    }
+
+    #[test]
+    fn select_by_type_respects_groups_visibility_and_locks() {
+        let mut engine = Engine::new();
+        let first_id = engine
+            .add_arrow_between(Point::new(10.0, 20.0), Point::new(40.0, 20.0))
+            .expect("first grouped arrow is created");
+        let second_id = engine
+            .add_arrow_between(Point::new(10.0, 40.0), Point::new(40.0, 40.0))
+            .expect("second grouped arrow is created");
+        engine.state.selection = SelectionState {
+            arrow_objects: vec![first_id.clone(), second_id.clone()],
+            ..SelectionState::default()
+        };
+        assert!(engine.group_selection());
+        let group_id = engine.state.selection.arrow_objects[0].clone();
+        assert!(engine.set_selection_locked(true));
+
+        let editable_id = engine
+            .add_arrow_between(Point::new(70.0, 60.0), Point::new(100.0, 60.0))
+            .expect("editable root arrow is created");
+        engine.clear_selection();
+        assert!(!engine.select_by_type("group"));
+        assert!(engine.select_by_type("line"));
+        assert_eq!(engine.state.selection.arrow_objects, vec![editable_id.clone()]);
+        engine.state.document.find_scene_object_mut(&group_id).unwrap().locked = false;
+        assert!(engine.select_by_type("group"));
+        assert_eq!(engine.state.selection.arrow_objects, vec![group_id]);
+        engine.state.document.find_scene_object_mut(&editable_id).unwrap().visible = false;
+        assert!(!engine.select_by_type("line"));
+        engine.state.document = two_molecule_document();
+        engine.state.document.find_scene_object_mut("obj_mol_a").unwrap().locked = true;
+        assert!(engine.select_by_type("molecule"));
+        assert_eq!(engine.state.selection.molecule_objects, vec!["obj_mol_b"]);
+    }
+
+    #[test]
     fn locked_group_ancestor_blocks_descendant_motion_in_mixed_pointer_drag() {
         let mut engine = Engine::new();
         let first_id = engine
@@ -1817,6 +1781,46 @@ mod tests {
     }
 
     #[test]
+    fn deleting_the_selected_molecule_also_deletes_its_distance_constraint() {
+        let mut engine = distance_annotation_engine();
+        let original = engine.document_json().expect("original document");
+        let fragment = engine.state.document.editable_fragment().expect("molecule");
+        engine.state.selection = SelectionState {
+            molecule_objects: vec![fragment.object.id.clone()],
+            nodes: fragment
+                .fragment
+                .nodes
+                .iter()
+                .map(|node| node.id.clone())
+                .collect(),
+            bonds: fragment
+                .fragment
+                .bonds
+                .iter()
+                .map(|bond| bond.id.clone())
+                .collect(),
+            ..SelectionState::default()
+        };
+
+        assert!(engine.delete_selection());
+        assert!(engine.state.document.editable_fragment().is_none());
+        assert!(engine
+            .state
+            .document
+            .scene_objects()
+            .iter()
+            .all(|object| object.kind() != crate::SceneObjectKind::Constraint));
+        assert!(engine.state.document.links.is_empty());
+        assert!(engine.state.selection.is_empty());
+        let after = engine.document_json().expect("deleted document");
+
+        assert!(engine.undo());
+        assert_eq!(engine.document_json().expect("undone document"), original);
+        assert!(engine.redo());
+        assert_eq!(engine.document_json().expect("redone document"), after);
+    }
+
+    #[test]
     fn copying_annotation_with_all_basis_entities_remaps_strong_references() {
         let mut engine = distance_annotation_engine();
         let node_ids = engine
@@ -1931,6 +1935,76 @@ mod tests {
         .expect("constraint has moved visual bounds");
         assert!((bounds_after[0] - bounds_before[0] - 30.0).abs() < 0.05);
         assert!((bounds_after[1] - bounds_before[1] - 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn mixed_clipboard_keeps_a_selected_bond_from_the_second_molecule() {
+        let mut engine = Engine::new();
+        engine
+            .load_cdxml_document(
+                r#"<CDXML><page>
+                <fragment><n id="1" p="20 20"/><n id="2" p="50 20"/>
+                <b id="3" B="1" E="2" Order="1"/></fragment>
+                <fragment><n id="4" p="120 20"/><n id="5" p="150 20"/>
+                <b id="6" B="4" E="5" Order="2"/></fragment>
+                <arrow id="7" Tail3D="110 70 0" Head3D="170 70 0" ArrowheadHead="Full"/>
+                </page></CDXML>"#,
+            )
+            .unwrap();
+        let entries = engine.state.document.editable_fragments();
+        assert_eq!(entries.len(), 2);
+        let selected_bond = entries[1].fragment.bonds[0].id.clone();
+        let selected_arrow = engine
+            .state
+            .document
+            .objects
+            .iter()
+            .find(|object| object.object_type == "line")
+            .expect("arrow fixture")
+            .id
+            .clone();
+        engine.state.selection = SelectionState {
+            bonds: vec![selected_bond.clone()],
+            arrow_objects: vec![selected_arrow.clone()],
+            ..SelectionState::default()
+        };
+
+        let json = engine.clipboard_document_json().unwrap().unwrap();
+        let document = crate::parse_document_json(&json).unwrap();
+        let fragments = document.editable_fragments();
+        assert_eq!(
+            fragments.len(),
+            1,
+            "only the selected molecule belongs in the clipboard"
+        );
+        assert_eq!(fragments[0].fragment.bonds[0].id, selected_bond);
+        assert_eq!(fragments[0].fragment.bonds[0].order, 2);
+        assert_eq!(document.resources.len(), 1);
+        assert!(document.find_scene_object(&selected_arrow).is_some());
+
+        let fragment_json = engine.clipboard_selection_json().unwrap().unwrap();
+        let mut pasted = Engine::new();
+        assert!(pasted.paste_clipboard_json(&fragment_json).unwrap());
+        let clipboard_bonds = pasted
+            .state
+            .document
+            .editable_fragments()
+            .into_iter()
+            .flat_map(|entry| entry.fragment.bonds.iter().map(|bond| bond.order))
+            .collect::<Vec<_>>();
+        assert_eq!(clipboard_bonds, vec![2]);
+
+        let cdxml = engine.clipboard_cdxml().unwrap();
+        let mut pasted = Engine::new();
+        assert!(pasted.paste_cdxml(&cdxml).unwrap());
+        let cdxml_bonds = pasted
+            .state
+            .document
+            .editable_fragments()
+            .into_iter()
+            .flat_map(|entry| entry.fragment.bonds.iter().map(|bond| bond.order))
+            .collect::<Vec<_>>();
+        assert_eq!(cdxml_bonds, vec![2], "{cdxml}");
     }
 
     #[test]
@@ -2168,6 +2242,7 @@ fn editor_command_is_creation(command: &EditorCommand) -> bool {
     matches!(
         command,
         EditorCommand::InsertSmiles { .. }
+            | EditorCommand::PasteSmiles { .. }
             | EditorCommand::AddBond { .. }
             | EditorCommand::AddArrow { .. }
             | EditorCommand::AddShape { .. }
@@ -2192,6 +2267,8 @@ fn editor_command_is_immediate(command: &EditorCommand) -> bool {
             | EditorCommand::ChemicalAnalysis { .. }
             | EditorCommand::SelectTargets { .. }
             | EditorCommand::SelectAll
+            | EditorCommand::InvertSelection
+            | EditorCommand::SelectByType { .. }
             | EditorCommand::ClearSelection
             | EditorCommand::PlanBond { .. }
             | EditorCommand::PlanTemplate { .. }
@@ -2241,6 +2318,7 @@ fn editor_command_is_style(command: &EditorCommand) -> bool {
     matches!(
         command,
         EditorCommand::ApplyArrowStyle { .. }
+            | EditorCommand::SwapArrowheads { .. }
             | EditorCommand::ApplyArrowEndpoints { .. }
             | EditorCommand::ApplyArrowStylePatch { .. }
             | EditorCommand::ApplyShapeStyle { .. }
@@ -2265,9 +2343,12 @@ fn editor_command_type_name(command: &EditorCommand) -> &'static str {
         EditorCommand::ConvertDocument { .. } => "convert-document",
         EditorCommand::InspectDocument { .. } => "inspect-document",
         EditorCommand::InsertSmiles { .. } => "insert-smiles",
+        EditorCommand::PasteSmiles { .. } => "paste-smiles",
         EditorCommand::ChemicalAnalysis { .. } => "chemical-analysis",
         EditorCommand::SelectTargets { .. } => "select-targets",
         EditorCommand::SelectAll => "select-all",
+        EditorCommand::InvertSelection => "invert-selection",
+        EditorCommand::SelectByType { .. } => "select-by-type",
         EditorCommand::ClearSelection => "clear-selection",
         EditorCommand::PlanBond { .. } => "plan-bond",
         EditorCommand::PlanTemplate { .. } => "plan-template",
@@ -2292,13 +2373,18 @@ fn editor_command_type_name(command: &EditorCommand) -> &'static str {
         EditorCommand::ReplaceNodeLabel { .. } => "replace-node-label",
         EditorCommand::MoveChromatographyMark { .. } => "move-chromatography-mark",
         EditorCommand::ApplyArrowStyle { .. } => "apply-arrow-style",
+        EditorCommand::SwapArrowheads { .. } => "swap-arrowheads",
         EditorCommand::ApplyArrowEndpoints { .. } => "apply-arrow-endpoints",
         EditorCommand::ApplyArrowStylePatch { .. } => "apply-arrow-style-patch",
         EditorCommand::CycleBondStyle { .. } => "cycle-bond-style",
         EditorCommand::DeleteSelection => "delete-selection",
+        EditorCommand::HideSelection { .. } => "hide-selection",
+        EditorCommand::ShowAllObjects => "show-all-objects",
+        EditorCommand::UnlockAllObjects => "unlock-all-objects",
         EditorCommand::SetObjectsLocked { .. } => "set-objects-locked",
         EditorCommand::DeleteTargets { .. } => "delete-targets",
         EditorCommand::DeleteFocusedAtPoint { .. } => "delete-focused-at-point",
+        EditorCommand::DuplicateSelection => "duplicate-selection",
         EditorCommand::PasteClipboard => "paste-clipboard",
         EditorCommand::CutSelection => "cut-selection",
         EditorCommand::InsertTemplate { .. } => "insert-template",
@@ -2361,10 +2447,13 @@ fn editor_command_type_name(command: &EditorCommand) -> &'static str {
         }
         EditorCommand::ApplyDocumentStyle { .. } => "apply-document-style",
         EditorCommand::InitializeDocumentLayout => "initialize-document-layout",
+        EditorCommand::StoreDocumentMagnification { .. } => "store-document-magnification",
         EditorCommand::SetDocumentLayout { .. } => "set-document-layout",
         EditorCommand::SetArrowGeometry { .. } => "set-arrow-geometry",
         EditorCommand::SetShapeGeometry { .. } => "set-shape-geometry",
+        EditorCommand::SetChromatographyProperties { .. } => "set-chromatography-properties",
         EditorCommand::SetSpectrumData { .. } => "set-spectrum-data",
+        EditorCommand::SetSpectrumAxes { .. } => "set-spectrum-axes",
         EditorCommand::ReplaceHoveredEndpointLabel { .. } => "replace-hovered-endpoint-label",
         EditorCommand::AddOrbital { .. } => "add-orbital",
     }
@@ -2380,7 +2469,7 @@ struct TlcPlateGeometry {
     solvent_y: f64,
     spot_radius: f64,
     lane_centers: Vec<f64>,
-    spots: Vec<Vec<f64>>,
+    spots: Vec<Option<Vec<Option<f64>>>>,
 }
 
 fn tlc_plate_geometry(object: &SceneObject) -> Option<TlcPlateGeometry> {
@@ -2422,15 +2511,29 @@ fn tlc_plate_geometry(object: &SceneObject) -> Option<TlcPlateGeometry> {
                 .and_then(JsonValue::as_f64)
                 .unwrap_or(0.5);
             let spots = lane
-                .get("spots")
-                .and_then(JsonValue::as_array)
-                .map(|spots| {
-                    spots
-                        .iter()
-                        .map(|spot| spot.get("rf").and_then(JsonValue::as_f64).unwrap_or(0.15))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                .get("visible")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true)
+                .then(|| {
+                    lane.get("spots")
+                        .and_then(JsonValue::as_array)
+                        .map(|spots| {
+                            spots
+                                .iter()
+                                .map(|spot| {
+                                    spot.get("visible")
+                                        .and_then(JsonValue::as_bool)
+                                        .unwrap_or(true)
+                                        .then(|| {
+                                            spot.get("rf")
+                                                .and_then(JsonValue::as_f64)
+                                                .unwrap_or(0.15)
+                                        })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
             (tx + width * offset, spots)
         })
         .collect::<Vec<_>>();
@@ -2477,11 +2580,48 @@ fn tlc_lane_guide_points(geometry: &TlcPlateGeometry, lane_index: usize) -> Vec<
 fn collect_document_colors(document: &ChemSemaDocument) -> Vec<String> {
     let mut colors = Vec::new();
     push_normalized_color(&document.document.page.background, &mut colors);
-    let Ok(value) = serde_json::to_value(document) else {
+    // Preserve the original JSON traversal order without materializing all
+    // resources (including every glyph polygon) in a second tree at once.
+    let Ok(JsonValue::Object(snapshot)) = document.snapshot_without_resources() else {
         return colors;
     };
-    visit_document_colors(&value, false, &mut colors);
+    let background_count = colors.len();
+    for (key, value) in &snapshot {
+        if key == "resources" {
+            for (id, resource) in &document.resources {
+                let Ok(resource) = serde_json::to_value(resource) else {
+                    colors.truncate(background_count);
+                    return colors;
+                };
+                visit_document_colors(&resource, key_contains_color(id), &mut colors);
+            }
+        } else {
+            visit_document_colors(value, key_contains_color(key), &mut colors);
+        }
+    }
     colors
+}
+
+#[test]
+fn batched_document_colors_match_full_snapshot_order_and_deduplication() {
+    let mut document = crate::parse_cdxml_document(
+        r#"<CDXML><page><fragment id="1"><n id="2" p="0 0"/></fragment></page></CDXML>"#,
+        None,
+    )
+    .unwrap();
+    let mut resource = document.resources.values().next().unwrap().clone();
+    resource.meta = serde_json::json!({"colors": ["#A21", "#002244"], "note": "#ffee00"});
+    document.resources.insert("a".into(), resource.clone());
+    document.resources.insert("fill-resource".into(), resource);
+    document.styles.insert(
+        "additional".into(),
+        serde_json::json!({"stroke": "#445566", "fill": "#aa2211"}),
+    );
+    let mut expected = Vec::new();
+    push_normalized_color(&document.document.page.background, &mut expected);
+    visit_document_colors(&serde_json::to_value(&document).unwrap(), false, &mut expected);
+    assert!(expected.iter().any(|value| value == "#ffee00"));
+    assert_eq!(collect_document_colors(&document), expected);
 }
 
 fn visit_document_colors(value: &JsonValue, accepts_string: bool, colors: &mut Vec<String>) {

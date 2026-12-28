@@ -55,6 +55,7 @@ impl Engine {
         if self.state.document.document.layout == layout {
             return false;
         }
+        self.push_undo_snapshot();
         self.state.document.document.layout = layout;
         true
     }
@@ -73,6 +74,67 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_layout_commits_and_patches_apply_undo_and_redo() {
+        let mut engine = Engine::new();
+        let original = engine.state.document.document.layout.clone();
+        let mut edited = original.clone();
+        edited.margins[0] += 9.0;
+        edited.header = "&lResearch notes".into();
+        edited.page_origin = Some([20.0, 30.0]);
+        let initial_revision = engine.revision();
+
+        for (index, (command, expected)) in [
+            (
+                EditorCommand::SetDocumentLayout {
+                    layout: edited.clone(),
+                },
+                &edited,
+            ),
+            (EditorCommand::Undo, &original),
+            (EditorCommand::Redo, &edited),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = engine.execute_command(command).unwrap();
+            assert!(result.changed && result.document_layout_changed);
+            assert_eq!(result.before_revision, initial_revision + index as u64);
+            assert_eq!(result.revision, result.before_revision + 1);
+            assert_eq!(&engine.state.document.document.layout, expected);
+            let patch = engine.current_document_patch().unwrap();
+            assert_eq!(patch.document_layout.as_ref(), Some(expected));
+            assert!(patch.upsert_entities.is_empty());
+        }
+
+        let no_op = engine
+            .execute_command(EditorCommand::SetDocumentLayout { layout: edited })
+            .unwrap();
+        assert!(!no_op.changed);
+        assert_eq!(no_op.revision, initial_revision + 3);
+        assert_eq!(no_op.undo_depth, 1);
+        assert!(engine.current_document_patch().is_none());
+    }
+
+    #[test]
+    fn paper_view_initialization_and_saved_view_zoom_stay_transient() {
+        let mut engine = Engine::new();
+        let revision = engine.revision();
+        for command in [
+            EditorCommand::InitializeDocumentLayout,
+            EditorCommand::StoreDocumentMagnification { percent: 135.0 },
+        ] {
+            let result = engine.execute_command(command).unwrap();
+            assert!(!result.changed);
+            assert_eq!(result.revision, revision);
+            assert!(!result.can_undo);
+            assert!(engine.current_document_patch().is_none());
+        }
+        let layout = &engine.state.document.document.layout;
+        assert!(layout.page_origin.is_some());
+        assert_eq!(layout.magnification_percent, 135.0);
+    }
 
     #[test]
     fn first_layout_initialization_records_centered_page_origin() {

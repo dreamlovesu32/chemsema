@@ -1,7 +1,8 @@
 use std::fmt::Write;
 
 use crate::{
-    render_document, rotate_point_around, ChemSemaDocument, LabelRun, Point, RenderPrimitive,
+    render_document, rotate_point_around, world_pt, ChemSemaDocument, LabelRun, Point,
+    RenderPrimitive,
 };
 
 const EXPORT_MARGIN: f64 = 8.0;
@@ -32,12 +33,13 @@ pub fn primitives_to_svg(
     let width = (bounds[2] - bounds[0] + EXPORT_MARGIN * 2.0).max(1.0);
     let height = (bounds[3] - bounds[1] + EXPORT_MARGIN * 2.0).max(1.0);
 
+    // Numeric root dimensions are CSS pixels; the viewBox stays in document points.
     let mut svg = String::new();
     writeln!(
         svg,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="{} {} {} {}">"#,
-        fmt_num(width),
-        fmt_num(height),
+        fmt_num(world_pt(width).to_css_px().value()),
+        fmt_num(world_pt(height).to_css_px().value()),
         fmt_num(min_x),
         fmt_num(min_y),
         fmt_num(width),
@@ -1000,6 +1002,18 @@ fn escape_text(value: &str) -> String {
 mod tests {
     use super::{chemdraw_text_shape_runs, primitives_to_svg, text_effect_style};
     use crate::{LabelRun, RenderPrimitive, RenderRole};
+
+    #[test]
+    fn standalone_svg_keeps_document_points_at_intrinsic_size() {
+        let svg = primitives_to_svg(&[], Some((74.0, 146.0)));
+
+        assert_eq!(
+            svg.lines().next(),
+            Some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="216" viewBox="-8 -8 90 162">"#
+            )
+        );
+    }
 
     #[test]
     fn preserved_chemdraw_text_groups_trailing_spaces_with_the_word() {

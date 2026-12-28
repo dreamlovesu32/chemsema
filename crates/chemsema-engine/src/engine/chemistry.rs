@@ -12,8 +12,16 @@ use chemsema_chemistry::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
+struct IdentifierDrawing {
+    points: Vec<chemsema_chemistry::Point2>,
+    crossed: BTreeSet<usize>,
+    bond_offset: usize,
+    next_x: f64,
+}
+
 impl Engine {
-    /// Validate every editable molecule resource with the shared chemistry
+    /// Validate every non-empty editable molecule resource with the shared chemistry
     /// sanitizer. This is intentionally separate from document-shape loading:
     /// a structurally valid drawing may still contain invalid valence,
     /// aromaticity, or stereochemistry.
@@ -23,6 +31,7 @@ impl Engine {
             .document
             .editable_fragments()
             .into_iter()
+            .filter(|entry| !entry.fragment.nodes.is_empty() || !entry.fragment.bonds.is_empty())
             .map(|entry| entry.object.id.clone())
             .collect::<Vec<_>>();
         let mut molecules = Vec::with_capacity(molecule_ids.len());
@@ -89,21 +98,19 @@ impl Engine {
         molecule: &Molecule,
         source_smiles: &str,
         anchor: Point,
+        avoid_overlap: bool,
     ) -> bool {
         if molecule.atoms.is_empty() {
             return false;
         }
-        let local_anchor = self
-            .state
-            .document
-            .editable_fragment()
-            .map(|entry| {
-                Point::new(
-                    anchor.x - entry.object.transform.translate[0],
-                    anchor.y - entry.object.transform.translate[1],
-                )
-            })
-            .unwrap_or(anchor);
+        if molecule
+            .atoms
+            .iter()
+            .any(|atom| atom.isotope.is_some_and(|mass| mass > i16::MAX as u16))
+        {
+            return false;
+        }
+        let occupied = avoid_overlap.then(|| self.structure_occupied_bounds());
         let points = layout_2d(molecule, LayoutOptions::default());
         let min_x = points
             .iter()
@@ -125,6 +132,67 @@ impl Engine {
             Ok(value) => value,
             Err(_) => return false,
         };
+        // Coordinates generated from unspecified SMILES are not evidence
+        // of alkene configuration. Keep this distinction on open-chain C=C.
+        let mut adjacency = vec![Vec::new(); molecule.atoms.len()];
+        for (index, edge) in molecule.bonds.iter().enumerate() {
+            adjacency[edge.begin].push((index, edge.end));
+            adjacency[edge.end].push((index, edge.begin));
+        }
+        let unspecified_alkene = |index: usize| {
+            let bond = &molecule.bonds[index];
+            let (a, b) = (bond.begin, bond.end);
+            if bond.kind != ChemicalBondKind::Double
+                || [a, b].iter().any(|&n| molecule.atoms[n].atomic_number != 6
+                    || !(2..=3).contains(&adjacency[n].len()))
+                || sanitization.double_bond_stereo.iter().any(|st| st.bond_index == index)
+            {
+                return false;
+            }
+            for center in [a, b] {
+                let mut first = None;
+                for &(edge, other) in &adjacency[center] {
+                    if edge == index {
+                        continue;
+                    }
+                    let atom = &molecule.atoms[other];
+                    if molecule.bonds[edge].kind != ChemicalBondKind::Single
+                        || (adjacency[center].len() == 2
+                            && atom.atomic_number == 1
+                            && atom.isotope.is_none())
+                    {
+                        return false;
+                    }
+                    if let Some(previous) = first {
+                        if equivalent_alkene_branches(
+                            center, previous, other, &adjacency, &molecule.bonds, |i| {
+                                let atom = &molecule.atoms[i];
+                                (atom.atomic_number, atom.isotope, atom.charge)
+                            },
+                        ) {
+                            return false;
+                        }
+                    }
+                    first = Some(other);
+                }
+            }
+            let mut stack = vec![a];
+            let mut seen = BTreeSet::from([a]);
+            while let Some(v) = stack.pop() {
+                for &(_, other) in &adjacency[v] {
+                    if v == a && other == b {
+                        continue;
+                    }
+                    if other == b {
+                        return false;
+                    }
+                    if seen.insert(other) {
+                        stack.push(other);
+                    }
+                }
+            }
+            true
+        };
         let aromatic_double = sanitization
             .aromatic_double_bonds
             .iter()
@@ -143,7 +211,7 @@ impl Engine {
             })
             .collect::<Vec<_>>();
         let display_stereo_centers = display_stereobond_centers(molecule);
-        let nodes = molecule
+        let mut nodes = molecule
             .atoms
             .iter()
             .enumerate()
@@ -152,8 +220,8 @@ impl Engine {
                 element: atom.symbol.clone(),
                 atomic_number: atom.atomic_number,
                 position: [
-                    crate::round2(local_anchor.x + points[index].x - min_x),
-                    crate::round2(local_anchor.y + points[index].y - min_y),
+                    crate::round2(anchor.x + points[index].x - min_x),
+                    crate::round2(anchor.y + points[index].y - min_y),
                 ],
                 charge: atom.charge,
                 num_hydrogens: atom
@@ -164,7 +232,11 @@ impl Engine {
                     .then(crate::ExternalConnection::default),
                 is_placeholder: atom.atomic_number == 0,
                 label: None,
-                atom_properties: crate::AtomProperties::default(),
+                atom_properties: crate::AtomProperties {
+                    isotope_mass: atom.isotope.map(|mass| mass as i16),
+                    radical: smiles_radical(atom, sanitization.valence_twice[index]),
+                    ..Default::default()
+                },
                 nmr_assignments: Vec::new(),
                 meta: json!({
                     "chemistry": {
@@ -233,6 +305,7 @@ impl Engine {
                                 "bondIndex": index,
                                 "kind": bond_kind_name(bond.kind),
                                 "displayOrder": order,
+                                "unspecifiedAlkene": unspecified_alkene(index),
                                 "direction": bond_direction_name(bond.direction),
                                 "stereoKind": stereo_kind,
                                 "stereoWideEnd": stereo_wide_end,
@@ -250,9 +323,27 @@ impl Engine {
             .collect::<Vec<_>>();
 
         self.push_undo_snapshot();
-        let Some(mut entry) = self.state.document.editable_fragment_mut() else {
-            return false;
-        };
+        // A SMILES string is one independent record, including disconnected
+        // counterions. Reuse the initial empty canvas only when it is writable.
+        let mut target = self.free_molecule_target(anchor);
+        if self
+            .state
+            .document
+            .insertion_fragments()
+            .any(|entry| entry.object.id == target && !entry.fragment.nodes.is_empty())
+        {
+            target = self.state.document.create_insert_molecule();
+        }
+        let mut entry = self
+            .state
+            .document
+            .editable_fragment_mut_for_object(&target)
+            .expect("free molecule target must be editable");
+        let [tx, ty] = entry.object.transform.translate;
+        for node in &mut nodes {
+            node.position[0] = crate::round2(node.position[0] - tx);
+            node.position[1] = crate::round2(node.position[1] - ty);
+        }
         if molecule.components().len() > 1 {
             if !entry.object.meta.is_object() {
                 entry.object.meta = json!({});
@@ -261,6 +352,7 @@ impl Engine {
         }
         entry.fragment.nodes.extend(nodes);
         entry.fragment.bonds.extend(bonds);
+        crate::engine::materialize_structure_labels(entry.fragment);
         entry.update_bounds();
         self.refresh_symbol_chemistry();
 
@@ -273,9 +365,16 @@ impl Engine {
             ..SelectionState::default()
         };
         if let Some(bounds) = self.selection_bounds() {
+            let anchor = occupied.as_ref().map_or(anchor, |rects| {
+                self.free_structure_origin(rects, anchor, bounds[2] - bounds[0], bounds[3] - bounds[1])
+            });
             let dx = anchor.x - bounds[0];
             let dy = anchor.y - bounds[1];
-            if let Some(entry) = self.state.document.editable_fragment_mut() {
+            if let Some(mut entry) = self
+                .state
+                .document
+                .editable_fragment_mut_for_object(&target)
+            {
                 let selected = node_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
                 for node in &mut entry.fragment.nodes {
                     if selected.contains(node.id.as_str()) {
@@ -283,6 +382,12 @@ impl Engine {
                         node.position[1] = crate::round2(node.position[1] + dy);
                     }
                 }
+                crate::engine::text_edit::refresh_attached_node_label_geometry_for_all_nodes(
+                    entry.fragment,
+                    entry.object.transform.translate,
+                    self.options.bond_stroke_world_pt().value(),
+                );
+                entry.update_bounds();
             }
             self.refresh_symbol_chemistry();
         }
@@ -308,7 +413,12 @@ impl Engine {
         format: ChemicalAnalysisFormat,
         targets: &CommandTargetSet,
     ) -> Result<Value, String> {
-        let molecule = self.chemical_molecule_for_targets(targets)?;
+        let mut drawing = IdentifierDrawing::default();
+        let molecule = if matches!(format, ChemicalAnalysisFormat::Inchi | ChemicalAnalysisFormat::InchiKey) {
+            self.collect_target_molecule(targets, true, Some(&mut drawing))?
+        } else {
+            self.chemical_molecule_for_targets(targets)?
+        };
         let properties = molecular_properties(&molecule).map_err(|error| error.to_string())?;
         match format {
             ChemicalAnalysisFormat::ChemicalGraphV2 => {
@@ -343,7 +453,13 @@ impl Engine {
                 }))
             }
             ChemicalAnalysisFormat::Inchi | ChemicalAnalysisFormat::InchiKey => {
-                let molfile = chemsema_chemistry::write_molfile_v2000(&molecule)?;
+                let molfile = if drawing.crossed.is_empty() {
+                    chemsema_chemistry::write_molfile_v2000(&molecule)?
+                } else {
+                    chemsema_chemistry::write_drawn_molfile_v2000(
+                        &molecule, &drawing.points, &drawing.crossed,
+                    )?
+                };
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let result = chemsema_inchi::from_molfile(&molfile)?;
@@ -401,6 +517,16 @@ impl Engine {
         }))
     }
 
+    pub(super) fn selection_supports_component_smiles(&self) -> bool {
+        let selection = &self.state.selection;
+        selection.text_objects.is_empty()
+            && selection.arrow_objects.is_empty()
+            && (!selection.nodes.is_empty() || !selection.molecule_objects.is_empty())
+            && self
+                .chemical_molecule_for_targets_mode(&CommandTargetSet::default(), false)
+                .is_ok_and(|molecule| molecule.components().len() > 1)
+    }
+
     fn chemical_molecule_for_targets(
         &self,
         targets: &CommandTargetSet,
@@ -413,49 +539,94 @@ impl Engine {
         targets: &CommandTargetSet,
         strict_wedge_stereo: bool,
     ) -> Result<Molecule, String> {
+        self.collect_target_molecule(targets, strict_wedge_stereo, None)
+    }
+
+    fn collect_target_molecule(
+        &self,
+        targets: &CommandTargetSet,
+        strict_wedge_stereo: bool,
+        mut drawing: Option<&mut IdentifierDrawing>,
+    ) -> Result<Molecule, String> {
         let entries = self.state.document.editable_fragments();
-        let entry = if targets.objects.len() == 1 {
-            let object_id = &targets.objects[0];
-            entries
-                .into_iter()
-                .find(|entry| entry.object.id == *object_id)
-                .ok_or_else(|| format!("document has no editable molecule '{object_id}'"))?
+        // A salt can be stored as several editable fragments in CDXML/CDX.
+        // Resolve the selection per object before combining connected components.
+        let explicit = !targets.nodes.is_empty() || !targets.objects.is_empty();
+        let nodes = if explicit {
+            targets.nodes.iter().collect::<BTreeSet<_>>()
         } else {
-            entries
-                .into_iter()
-                .next()
-                .ok_or_else(|| "document has no editable molecule".to_string())?
+            self.state.selection.nodes.iter().collect()
         };
-        let target_nodes = if !targets.nodes.is_empty() {
-            targets.nodes.iter().cloned().collect::<BTreeSet<_>>()
-        } else if !self.state.selection.nodes.is_empty() {
-            self.state
-                .selection
-                .nodes
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-        } else if targets.objects.contains(&entry.object.id)
-            || self
-                .state
-                .selection
-                .molecule_objects
-                .contains(&entry.object.id)
-        {
-            entry
-                .fragment
-                .nodes
-                .iter()
-                .map(|node| node.id.clone())
-                .collect()
+        let objects = if explicit {
+            targets.objects.iter().collect::<BTreeSet<_>>()
         } else {
-            BTreeSet::new()
+            self.state.selection.molecule_objects.iter().collect()
         };
-        if target_nodes.is_empty() {
+        let mut remaining = nodes.clone();
+        let mut unresolved_objects = objects.clone();
+        let mut combined = Molecule {
+            atoms: Vec::new(),
+            bonds: Vec::new(),
+        };
+        for entry in entries {
+            let whole = unresolved_objects.remove(&entry.object.id);
+            if explicit && !objects.is_empty() && !whole {
+                continue;
+            }
+            let mut target_nodes = BTreeSet::new();
+            for node in &entry.fragment.nodes {
+                if nodes.contains(&node.id) {
+                    if !remaining.remove(&node.id) {
+                        return Err("ambiguous selected atom across molecules".to_string());
+                    }
+                    target_nodes.insert(node.id.clone());
+                } else if whole && nodes.is_empty() {
+                    target_nodes.insert(node.id.clone());
+                }
+            }
+            if target_nodes.is_empty() {
+                continue;
+            }
+            let mut part = Self::selected_fragment_molecule(
+                entry.fragment,
+                target_nodes,
+                strict_wedge_stereo,
+                drawing.as_deref_mut(),
+            )?;
+            let offset = combined.atoms.len();
+            for atom in &mut part.atoms {
+                for ligand in &mut atom.chiral_order {
+                    if let ChemicalChiralLigand::Atom(index) = ligand {
+                        *index += offset;
+                    }
+                }
+            }
+            for bond in &mut part.bonds {
+                bond.begin += offset;
+                bond.end += offset;
+            }
+            combined.atoms.extend(part.atoms);
+            combined.bonds.extend(part.bonds);
+        }
+        if !remaining.is_empty() {
+            return Err("selection contains an unknown atom".to_string());
+        }
+        if !unresolved_objects.is_empty() {
+            return Err("selection contains an unknown molecule".to_string());
+        }
+        if combined.atoms.is_empty() {
             return Err("select one complete molecule before chemical analysis".to_string());
         }
-        if let Some(bond) = entry
-            .fragment
+        Ok(combined)
+    }
+
+    fn selected_fragment_molecule(
+        fragment: &MoleculeFragment,
+        target_nodes: BTreeSet<String>,
+        strict_wedge_stereo: bool,
+        drawing: Option<&mut IdentifierDrawing>,
+    ) -> Result<Molecule, String> {
+        if let Some(bond) = fragment
             .bonds
             .iter()
             .find(|bond| target_nodes.contains(&bond.begin) != target_nodes.contains(&bond.end))
@@ -465,8 +636,7 @@ impl Engine {
                 bond.id
             ));
         }
-        let selected_nodes = entry
-            .fragment
+        let selected_nodes = fragment
             .nodes
             .iter()
             .filter(|node| target_nodes.contains(&node.id))
@@ -491,8 +661,7 @@ impl Engine {
             let Some(expected) = meta_u32(&node.meta, "/chemistry/smiles/aromaticBondCount") else {
                 return true;
             };
-            let current = entry
-                .fragment
+            let current = fragment
                 .bonds
                 .iter()
                 .filter(|bond| {
@@ -509,7 +678,7 @@ impl Engine {
                 let has_source_chirality =
                     meta_str(&node.meta, "/chemistry/smiles/chirality").is_some();
                 let current = !has_source_chirality
-                    || entry.fragment.bonds.iter().any(|bond| {
+                    || fragment.bonds.iter().any(|bond| {
                         meta_str(&bond.meta, "/chemistry/smiles/stereoCenterNode")
                             == Some(node.id.as_str())
                             && bond.stereo.as_ref().is_some_and(|stereo| {
@@ -531,14 +700,24 @@ impl Engine {
                         .get(node.id.as_str())
                         .copied()
                         .unwrap_or(true);
+                // Bracket SMILES do not infer hydrogens. Preserve resolved counts
+                // for imported ions, isotopes and open-valence atoms.
+                let isotope = node
+                    .atom_properties
+                    .isotope_mass
+                    .and_then(|mass| u16::try_from(mass).ok())
+                    .filter(|mass| *mass > 0);
+                let bracket_hydrogens = node.atom_properties.radical != crate::AtomRadical::None
+                    || node.charge != 0
+                    || isotope.is_some();
                 ChemicalAtom {
                     atomic_number: node.atomic_number,
                     symbol: node.element.clone(),
-                    isotope: source_matches
-                        .then(|| meta_u16(&node.meta, "/chemistry/smiles/isotope"))
-                        .flatten(),
+                    isotope,
                     charge: node.charge,
-                    explicit_hydrogens: if source_matches {
+                    explicit_hydrogens: if bracket_hydrogens {
+                        node.num_hydrogens
+                    } else if source_matches {
                         meta_u8(&node.meta, "/chemistry/smiles/explicitHydrogens").unwrap_or(0)
                     } else {
                         0
@@ -583,16 +762,21 @@ impl Engine {
                         Vec::new()
                     },
                     atom_map: meta_u32(&node.meta, "/chemistry/smiles/atomMap"),
-                    no_implicit: source_matches
-                        && meta_bool(&node.meta, "/chemistry/smiles/noImplicit").unwrap_or(false),
+                    no_implicit: bracket_hydrogens
+                        || (source_matches
+                            && meta_bool(&node.meta, "/chemistry/smiles/noImplicit")
+                                .unwrap_or(false)),
                 }
             })
             .collect::<Vec<_>>();
-        let bonds = entry
-            .fragment
+        let display = fragment
             .bonds
             .iter()
             .filter(|bond| target_nodes.contains(&bond.begin) && target_nodes.contains(&bond.end))
+            .collect::<Vec<_>>();
+        let bonds = display
+            .iter()
+            .copied()
             .map(|bond| {
                 let semantic_kind = (meta_u8(&bond.meta, "/chemistry/smiles/displayOrder")
                     == Some(bond.order))
@@ -638,16 +822,237 @@ impl Engine {
                 }
             })
             .collect::<Vec<_>>();
+        let mut descriptors = infer_imported_alkenes(&selected_nodes, &display, &bonds);
         infer_wedge_chirality(
-            entry.fragment,
+            fragment,
             &target_nodes,
             &index_by_id,
             &mut atoms,
             &bonds,
             strict_wedge_stereo,
         )?;
-        Ok(Molecule { atoms, bonds })
+        let mut molecule = Molecule { atoms, bonds };
+        if let Some(drawing) = drawing {
+            let mut crossed = false;
+            for (i, bond) in display.iter().enumerate() {
+                if bond.has_unknown_alkene_stereo() {
+                    drawing.crossed.insert(drawing.bond_offset + i);
+                    crossed = true;
+                }
+            }
+            drawing.bond_offset += display.len();
+            let min_x = selected_nodes.iter().map(|n| n.position[0]).fold(f64::INFINITY, f64::min);
+            let min_y = selected_nodes.iter().map(|n| n.position[1]).fold(f64::INFINITY, f64::min);
+            let origin = drawing.next_x;
+            let mut lengths = molecule.bonds.iter().filter_map(|b| {
+                let [x, y] = selected_nodes[b.begin].position;
+                let [u, v] = selected_nodes[b.end].position;
+                let d = (x-u).hypot(y-v);
+                (d > 1e-8).then_some(d)
+            }).collect::<Vec<_>>();
+            lengths.sort_by(f64::total_cmp);
+            let scale = 1.5 / lengths.get(lengths.len()/2).copied().unwrap_or(1.5);
+            for node in &selected_nodes {
+                let x = origin + (node.position[0] - min_x) * scale;
+                let y = (node.position[1] - min_y) * scale;
+                drawing.points.push(chemsema_chemistry::Point2 { x, y });
+                drawing.next_x = drawing.next_x.max(x + 3.0);
+            }
+            if crossed {
+                // V2000 has a distinct unknown-double code. Avoid assigning
+                // direction marks shared with its neighbors in a conjugated chain.
+                for bond in &mut molecule.bonds {
+                    bond.direction = None;
+                }
+                return Ok(molecule);
+            }
+        }
+        // Adjacent SMILES direction marks may be shared by conjugated bonds.
+        // Reassign them together, keeping the descriptors of untouched bonds.
+        if display.iter().any(|b| b.meta.get("alkeneStyleEdited").is_some())
+            && molecule.bonds.iter().any(|b| b.direction.is_some())
+        {
+            let original = sanitize(&molecule).map_err(|err| err.to_string())?;
+            descriptors.extend(original.double_bond_stereo.into_iter().filter(|d| {
+                display[d.bond_index].meta.get("alkeneStyleEdited").is_none()
+            }));
+            for bond in &mut molecule.bonds {
+                bond.direction = None;
+            }
+        }
+        chemsema_chemistry::apply_double_bond_stereo(&mut molecule, &descriptors)
+            .map_err(|error| error.to_string())?;
+        Ok(molecule)
     }
+}
+
+// SDF and CDXML encode ordinary alkene configuration in the drawing.
+// Recover slash directions only for unambiguous acyclic carbon double bonds.
+// Compare successive shells. A tie is inconclusive, so do not assign E/Z
+// or draw a crossed bond solely from the position of equivalent branches.
+fn equivalent_alkene_branches<T: Ord>(
+    center: usize,
+    a: usize,
+    b: usize,
+    neighbors: &[Vec<(usize, usize)>],
+    bonds: &[ChemicalBond],
+    identity: impl Fn(usize) -> T,
+) -> bool {
+    let branch = |root: usize| {
+        let mut seen = BTreeSet::from([center, root]);
+        let mut layer = vec![root];
+        let mut result = Vec::new();
+        while !layer.is_empty() {
+            let mut signature = Vec::new();
+            let mut next = Vec::new();
+            for atom in layer {
+                let mut edges = Vec::new();
+                for &(index, neighbor) in &neighbors[atom] {
+                    edges.push((bond_kind_name(bonds[index].kind), identity(neighbor)));
+                    if seen.insert(neighbor) {
+                        next.push(neighbor);
+                    }
+                }
+                edges.sort_unstable();
+                signature.push((identity(atom), edges));
+            }
+            signature.sort_unstable();
+            result.push(signature);
+            layer = next;
+        }
+        result
+    };
+    branch(a) == branch(b)
+}
+
+// Do not assign geometry to unspecified SMILES merely because it was laid out.
+fn infer_imported_alkenes(
+    nodes: &[&Node],
+    display: &[&Bond],
+    bonds: &[ChemicalBond],
+) -> Vec<chemsema_chemistry::DoubleBondStereo> {
+    use chemsema_chemistry::{DoubleBondConfiguration, DoubleBondStereo};
+    let mut descriptors = Vec::new();
+    use crate::{BondAbsoluteStereo, BondLinePattern};
+    let definite = |bond: &Bond| {
+        bond.stereo.is_none()
+            && bond.properties.query_orders.is_empty()
+            // ChemDraw also writes BS=N on the single bonds flanking E/Z bonds.
+            && (bond.order == 1 || bond.properties.absolute_stereo != BondAbsoluteStereo::None)
+            && ![
+                bond.line_styles.main,
+                bond.line_styles.left,
+                bond.line_styles.right,
+            ]
+            .contains(&BondLinePattern::Wavy)
+            && bond
+                .meta
+                .pointer("/import/sdf/stereo")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                == 0
+    };
+    let mut neighbors = vec![Vec::new(); nodes.len()];
+    for (i, bond) in bonds.iter().enumerate() {
+        neighbors[bond.begin].push((i, bond.end));
+        neighbors[bond.end].push((i, bond.begin));
+    }
+    for (i, &source) in display.iter().enumerate() {
+        if bonds[i].kind != ChemicalBondKind::Double
+            || !definite(source)
+            || !(source.meta.pointer("/import/sdf").is_some()
+                || source.meta.pointer("/import/cdxml").is_some()
+                || source.meta.get("alkeneStyleEdited").is_some())
+        {
+            continue;
+        }
+        let (a, b) = (bonds[i].begin, bonds[i].end);
+        if [a, b]
+            .iter()
+            .any(|&v| nodes[v].atomic_number != 6 || !(2..=3).contains(&neighbors[v].len()))
+        {
+            continue;
+        }
+        // An alternative path means a ring, including Kekule aromatic bonds.
+        let mut stack = vec![a];
+        let mut seen = BTreeSet::from([a]);
+        while let Some(v) = stack.pop() {
+            for &(edge, other) in &neighbors[v] {
+                if edge != i && seen.insert(other) {
+                    stack.push(other);
+                }
+            }
+        }
+        if seen.contains(&b) {
+            continue;
+        }
+        let [x, y] = nodes[a].position;
+        let dx = nodes[b].position[0] - x;
+        let dy = nodes[b].position[1] - y;
+        let equivalent = |center, a, b| {
+            equivalent_alkene_branches(center, a, b, &neighbors, bonds, |atom| {
+                let n = nodes[atom];
+                (n.atomic_number, n.atom_properties.isotope_mass, n.charge)
+            })
+        };
+        let reference = |center: usize| -> Option<(usize, bool)> {
+            let [cx, cy] = nodes[center].position;
+            let mut first = None;
+            let mut first_neighbor = None::<usize>;
+            for &(edge, other) in &neighbors[center] {
+                if edge == i {
+                    continue;
+                }
+                let neighbor = nodes[other];
+                if bonds[edge].kind != ChemicalBondKind::Single
+                    || !definite(display[edge])
+                    || (neighbors[center].len() == 2
+                        && neighbor.atomic_number == 1
+                        && neighbor.atom_properties.isotope_mass.is_none())
+                {
+                    return None;
+                }
+                if let Some(previous) = first_neighbor {
+                    if nodes[previous].atomic_number == neighbor.atomic_number
+                        && equivalent(center, previous, other)
+                    {
+                        return None;
+                    }
+                } else {
+                    first_neighbor = Some(other);
+                }
+                let vx = neighbor.position[0] - cx;
+                let vy = neighbor.position[1] - cy;
+                let cross = dx * vy - dy * vx;
+                if !cross.is_finite() || cross.abs() <= 0.05 * dx.hypot(dy) * vx.hypot(vy) {
+                    return None;
+                }
+                let side = cross > 0.0;
+                if let Some((_, previous)) = first {
+                    if previous == side {
+                        return None;
+                    }
+                } else {
+                    first = Some((edge, side));
+                }
+            }
+            first
+        };
+        let (Some((left, l)), Some((right, r))) = (reference(a), reference(b)) else {
+            continue;
+        };
+        descriptors.push(DoubleBondStereo {
+            bond_index: i,
+            begin_reference_bond: left,
+            end_reference_bond: right,
+            configuration: if l == r {
+                DoubleBondConfiguration::Z
+            } else {
+                DoubleBondConfiguration::E
+            },
+        });
+    }
+    descriptors
 }
 
 fn display_bond_order(kind: ChemicalBondKind, aromatic_double: bool) -> u8 {
@@ -657,6 +1062,28 @@ fn display_bond_order(kind: ChemicalBondKind, aromatic_double: bool) -> u8 {
         ChemicalBondKind::Quadruple => 4,
         ChemicalBondKind::Aromatic if aromatic_double => 2,
         _ => 1,
+    }
+}
+
+// Bracketed, neutral main-group atoms explicitly suppress additional H.
+// Preserve their open valences when the document is later written as MOL.
+fn smiles_radical(atom: &ChemicalAtom, bond_valence_twice: u16) -> crate::AtomRadical {
+    use crate::AtomRadical;
+    if !atom.no_implicit || atom.charge != 0 || atom.aromatic {
+        return AtomRadical::None;
+    }
+    let normal = match atom.atomic_number {
+        1 | 9 | 17 | 35 | 53 => 1,
+        6 => 4,
+        7 => 3,
+        8 => 2,
+        _ => return AtomRadical::None,
+    };
+    let used = bond_valence_twice + u16::from(atom.explicit_hydrogens) * 2;
+    match (normal * 2u16).checked_sub(used) {
+        Some(2) => AtomRadical::Doublet,
+        Some(4) => AtomRadical::Triplet,
+        _ => AtomRadical::None,
     }
 }
 
@@ -698,46 +1125,36 @@ fn display_wedge_kind(
     chosen_bond: usize,
     desired: ChemicalChirality,
 ) -> String {
-    let mut neighbors = molecule
-        .bonds
-        .iter()
-        .filter_map(|bond| {
-            if bond.kind != ChemicalBondKind::Single {
-                return None;
-            }
-            if bond.begin == center {
-                Some(bond.end)
-            } else if bond.end == center {
-                Some(bond.begin)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    neighbors.sort_unstable();
+    // SMILES parity follows encounter order, including ring-opening slots
+    // and the position of a bracket hydrogen, not sorted atom indices.
+    let order = &molecule.atoms[center].chiral_order;
     let chosen = if molecule.bonds[chosen_bond].begin == center {
         molecule.bonds[chosen_bond].end
     } else {
         molecule.bonds[chosen_bond].begin
     };
-    let mut vectors = neighbors
+    let mut vectors = order
         .iter()
-        .map(|neighbor| {
-            [
+        .map(|ligand| match ligand {
+            ChemicalChiralLigand::Atom(neighbor) => [
                 points[*neighbor].x - points[center].x,
                 -(points[*neighbor].y - points[center].y),
                 f64::from(*neighbor == chosen),
-            ]
+            ],
+            ChemicalChiralLigand::Hydrogen => [0.0; 3],
         })
         .collect::<Vec<_>>();
-    if neighbors.len() == 3 && molecule.atoms[center].explicit_hydrogens == 1 {
+    if let Some(slot) = order
+        .iter()
+        .position(|ligand| *ligand == ChemicalChiralLigand::Hydrogen)
+    {
         let sum = vectors.iter().fold([0.0; 3], |mut sum, value| {
             for axis in 0..3 {
                 sum[axis] += value[axis];
             }
             sum
         });
-        vectors.push([-sum[0], -sum[1], -sum[2]]);
+        vectors[slot] = [-sum[0], -sum[1], -sum[2]];
     }
     let solid_matches = if vectors.len() == 4 {
         let a = subtract3(vectors[1], vectors[0]);
@@ -969,12 +1386,6 @@ fn meta_u32(meta: &Value, pointer: &str) -> Option<u32> {
         .and_then(|value| value.try_into().ok())
 }
 
-fn meta_u16(meta: &Value, pointer: &str) -> Option<u16> {
-    meta.pointer(pointer)
-        .and_then(Value::as_u64)
-        .and_then(|value| value.try_into().ok())
-}
-
 fn meta_u8(meta: &Value, pointer: &str) -> Option<u8> {
     meta.pointer(pointer)
         .and_then(Value::as_u64)
@@ -997,6 +1408,45 @@ fn node_smiles_source_matches(node: &Node) -> bool {
 mod tests {
     use super::*;
     use crate::EditorCommand;
+
+    #[test]
+    fn chemical_validation_skips_the_empty_editor_fragment() {
+        let engine = Engine::new();
+        let report: Value =
+            serde_json::from_str(&engine.chemical_validation_json().unwrap()).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["moleculeCount"], 0);
+        assert_eq!(report["issues"], json!([]));
+    }
+
+    #[test]
+    fn chemical_validation_still_reports_invalid_valence_in_a_drawn_fragment() {
+        let mut engine = Engine::new();
+        let mut shared_node = None;
+        for (x, y) in [(60, 100), (140, 100), (100, 60), (100, 140), (70, 70)] {
+            let command = serde_json::from_value(json!({
+                "type": "add-bond",
+                "begin": {"nodeId": shared_node, "x": 100, "y": 100},
+                "end": {"x": x, "y": y},
+                "order": 1,
+                "variant": "single"
+            }))
+            .unwrap();
+            assert!(engine.execute_command(command).unwrap().changed);
+            if shared_node.is_none() {
+                let editable = engine.state().document.editable_fragment().unwrap();
+                shared_node = Some(editable.fragment.nodes[0].id.clone());
+            }
+        }
+
+        let report: Value =
+            serde_json::from_str(&engine.chemical_validation_json().unwrap()).unwrap();
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["moleculeCount"], 1);
+        assert_eq!(report["molecules"][0]["atomCount"], 6);
+        assert_eq!(report["molecules"][0]["bondCount"], 5);
+        assert_ne!(report["issues"][0]["kind"], "conversion");
+    }
 
     #[test]
     fn smiles_insert_is_one_undo_step_and_switch_selects_all_components() {
@@ -1051,6 +1501,231 @@ mod tests {
         assert!(error.contains("ring 1"));
         assert_eq!(engine.document_json().unwrap(), before);
         assert!(!engine.can_undo());
+    }
+
+    #[test]
+    fn analysis_uses_current_isotope_even_after_edit_or_import() {
+        let mut engine = Engine::new();
+        engine
+            .execute_command(EditorCommand::InsertSmiles {
+                smiles: "[13CH3]F".to_string(),
+                x: 10.0,
+                y: 10.0,
+            })
+            .unwrap();
+        for mass in [Some(14_i16), None, Some(13)] {
+            let entry = engine.state.document.editable_fragment_mut().unwrap();
+            let node = &mut entry.fragment.nodes[0];
+            node.atom_properties.isotope_mass = mass;
+            if mass == Some(13) {
+                node.meta = Value::Null;
+            }
+            let object = entry.object.id.clone();
+            let output = engine
+                .chemical_analysis_output(
+                    ChemicalAnalysisFormat::Smiles,
+                    &CommandTargetSet {
+                        objects: vec![object],
+                        ..CommandTargetSet::default()
+                    },
+                )
+                .unwrap();
+            let parsed =
+                chemsema_chemistry::parse_smiles(output["value"].as_str().unwrap()).unwrap();
+            let carbon = parsed
+                .atoms
+                .iter()
+                .find(|atom| atom.atomic_number == 6)
+                .unwrap();
+            assert_eq!(carbon.isotope, mass.map(|value| value as u16));
+        }
+    }
+
+    #[test]
+    fn analysis_preserves_bracket_hydrogens_without_smiles_metadata() {
+        for smiles in ["[CH3]", "[OH]", "[O]", "[NH4+]", "[13CH3]F", "[18OH2]"] {
+            let mut engine = Engine::new();
+            engine
+                .execute_command(EditorCommand::InsertSmiles {
+                    smiles: smiles.to_string(),
+                    x: 10.0,
+                    y: 10.0,
+                })
+                .unwrap();
+            let entry = engine.state.document.editable_fragment_mut().unwrap();
+            for node in &mut entry.fragment.nodes {
+                node.meta = Value::Null;
+            }
+            let object = entry.object.id.clone();
+            let output = engine
+                .chemical_analysis_output(
+                    ChemicalAnalysisFormat::Smiles,
+                    &CommandTargetSet {
+                        objects: vec![object],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mol = chemsema_chemistry::parse_smiles(smiles).unwrap();
+            assert_eq!(
+                output["value"],
+                write_canonical_smiles(&mol).unwrap(),
+                "{smiles}"
+            );
+        }
+    }
+
+    #[test]
+    fn imported_salt_analysis_respects_fragment_selection_and_bond_boundaries() {
+        let mut engine = Engine::new();
+        engine
+            .load_cdxml_document(
+                r#"<CDXML><page id="1">
+                <fragment id="2"><n id="3" p="0 0" Element="11" Charge="1"/></fragment>
+                <fragment id="4"><n id="5" p="40 0" Element="8" Charge="-1"/>
+                <n id="6" p="60 0" Element="6"/><b id="7" B="5" E="6" Order="1"/></fragment>
+                </page></CDXML>"#,
+            )
+            .unwrap();
+        let entries = engine.state.document.editable_fragments();
+        let objects = entries
+            .iter()
+            .filter(|entry| !entry.fragment.nodes.is_empty())
+            .map(|entry| entry.object.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(objects.len(), 2);
+        let nodes = entries
+            .iter()
+            .flat_map(|entry| entry.fragment.nodes.iter())
+            .map(|node| node.id.clone())
+            .collect::<Vec<_>>();
+        let together = engine
+            .chemical_molecule_for_targets(&CommandTargetSet {
+                nodes: nodes.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(together.components().len(), 2);
+        assert_eq!(together.atoms.len(), 3);
+        let separate = engine
+            .chemical_molecule_for_targets(&CommandTargetSet {
+                objects: vec![objects[1].clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(separate.atoms.len(), 2);
+        let error = engine
+            .chemical_molecule_for_targets(&CommandTargetSet {
+                nodes: nodes[..2].to_vec(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(error.contains("crosses its boundary"));
+    }
+
+    #[test]
+    fn imported_alkene_geometry_requires_clear_distinct_substituents() {
+        fn copy(y: i32, extra: &str, wavy: bool) -> String {
+            let mut engine = Engine::new();
+            let xml = format!(
+                r#"<CDXML><page id="1"><fragment id="2">
+                <n id="3" p="0 10" Element="9"/><n id="4" p="15 0" Element="6"/>
+                <n id="5" p="35 0" Element="6"/><n id="6" p="50 {y}" Element="9"/>
+                <b id="7" B="3" E="4" Order="1"/><b id="8" B="4" E="5" Order="2"/>
+                <b id="9" B="5" E="6" Order="1"/>{extra}</fragment></page></CDXML>"#
+            );
+            engine.load_cdxml_document(&xml).unwrap();
+            let entry = engine.state.document.editable_fragment_mut().unwrap();
+            if wavy {
+                entry.fragment.bonds[0].line_styles.main = crate::BondLinePattern::Wavy;
+            }
+            let object = entry.object.id.clone();
+            let molecule = engine
+                .chemical_molecule_for_targets(&CommandTargetSet {
+                    objects: vec![object],
+                    ..Default::default()
+                })
+                .unwrap();
+            write_canonical_smiles(&molecule).unwrap()
+        }
+        let same = copy(10, "", false);
+        let opposite = copy(-10, "", false);
+        let marked = |s: &str| s.contains('/') || s.contains('\\');
+        assert!(marked(&same) && marked(&opposite));
+        assert_ne!(same, opposite);
+        assert!(!marked(&copy(0, "", false)));
+        assert!(!marked(&copy(10, "", true)));
+        let symmetric = r#"<n id="10" p="0 -10" Element="9"/><b id="11" B="10" E="4" Order="1"/>"#;
+        assert!(!marked(&copy(10, symmetric, false)));
+    }
+
+    #[test]
+    fn sdf_alkene_substituents_can_differ_beyond_the_first_shell() {
+        for text in [
+            "F/C=C(/C=C/F)C=C",
+            "F/C=C(/C=C/F)C=C/Br",
+            r"C(/Br)(Cl)=C(I)\C=C\F",
+            r"C(=C(C=C/C(Cl)=C\F)/Br)/I",
+            r"I/C=C(C=C/C(Cl)=C\F)\Br",
+        ] {
+            let mut engine = Engine::new();
+            engine.execute_command(EditorCommand::PasteSmiles {
+                smiles: text.into(),
+                x: 100.0,
+                y: 100.0,
+            }).unwrap();
+            let sdf = crate::sdf::document_to_sdf(&engine.state.document).unwrap();
+            let mut other = Engine::new();
+            other.load_sdf_document(&sdf).unwrap();
+            other.select_all();
+            let result = other.chemical_analysis_output(
+                ChemicalAnalysisFormat::Smiles,
+                &CommandTargetSet::default(),
+            ).unwrap();
+            let expected = write_canonical_smiles(&chemsema_chemistry::parse_smiles(text).unwrap()).unwrap();
+            assert_eq!(result["value"], expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn sdf_preserves_unspecified_alkene_beside_a_specified_one() {
+        for (smiles, v3000) in [("CC=C/C=C/F", false), ("[13CH3]C=C/C=C/F", true)] {
+            let mut engine = Engine::new();
+            engine.execute_command(EditorCommand::PasteSmiles {
+                smiles: smiles.into(),
+                x: 100.0,
+                y: 100.0,
+            }).unwrap();
+            let sdf = crate::sdf::document_to_sdf(&engine.state.document).unwrap();
+            let marker = if v3000 { " CFG=2" } else { "  2  3  2  3" };
+            assert_eq!(sdf.matches(marker).count(), 1, "{sdf}");
+            let reopened = crate::sdf::parse_sdf_document(&sdf, None).unwrap();
+            let saved = crate::sdf::document_to_sdf(&reopened).unwrap();
+            assert_eq!(saved.matches(marker).count(), 1, "{saved}");
+        }
+    }
+
+    #[test]
+    fn repeated_smiles_paste_avoids_existing_structure_and_undo_restores_it() {
+        let mut engine = Engine::new();
+        let paste = EditorCommand::PasteSmiles {
+            smiles: "F/C(Cl)=C(/Br)I".to_string(),
+            x: 60.0,
+            y: 60.0,
+        };
+        engine.execute_command(paste.clone()).unwrap();
+        let before = engine.state.document.clone();
+        let first = engine.structure_occupied_bounds();
+        assert_eq!(first.len(), 1);
+        engine.execute_command(paste).unwrap();
+        let mut both = engine.structure_occupied_bounds();
+        assert_eq!(both.len(), 2);
+        both.sort_by(|a,b| a[0].total_cmp(&b[0]));
+        assert!(both[0][2] < both[1][0] || both[0][3] < both[1][1]);
+        assert!(engine.undo());
+        assert_eq!(engine.state.document, before);
+        assert!(engine.redo());
+        assert_eq!(engine.structure_occupied_bounds(), both);
     }
 
     #[test]

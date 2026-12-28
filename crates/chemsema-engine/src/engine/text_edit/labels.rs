@@ -193,7 +193,8 @@ const ELEMENT_REPLACEMENTS: &[(&str, u8)] = &[
 
 pub(crate) fn standalone_element_hydrogen_count(atomic_number: u8) -> u8 {
     match atomic_number {
-        1 => 1,
+        // An explicit hydrogen atom does not carry an implicit hydrogen.
+        1 => 0,
         5 => 3,
         6 => 4,
         7 => 3,
@@ -287,7 +288,7 @@ pub(super) fn make_centered_node_label(
         line_height_mode: "variable".to_string(),
         line_advances: Vec::new(),
         glyph_polygons: geometry.glyph_polygons,
-        glyph_clip_polygons: geometry.clip_polygons,
+        glyph_clip_polygons: geometry.clip_polygons.into(),
         glyph_clip_polygon_owners: geometry.clip_polygon_owners,
         box_value: Some(label_box),
         meta: serde_json::Value::Null,
@@ -322,6 +323,7 @@ pub(super) fn make_centered_node_label_from_runs(
     use_face_text_advance: bool,
     forced_decision: Option<crate::LabelLayoutDecision>,
     glyph_clip_profile: GlyphClipProfile,
+    defer_clip_polygons: bool,
 ) -> crate::NodeLabel {
     let mut decision = label_layout_decision_for_text_mode(
         text,
@@ -441,7 +443,7 @@ pub(super) fn make_centered_node_label_from_runs(
         .text_position
         .map(|position| [round2(position[0]), round2(position[1])])
         .unwrap_or([x1, baseline_y]);
-    let mut glyph_geometry = build_label_glyph_geometry_with_profile(
+    let mut glyph_geometry = crate::glyph_kernel::build_label_glyph_geometry_for_layout(
         if line_runs.len() == 1 {
             line_runs.first().map(Vec::as_slice).unwrap_or(&[])
         } else {
@@ -455,6 +457,9 @@ pub(super) fn make_centered_node_label_from_runs(
         &[],
         position,
         glyph_clip_profile,
+        // Import still needs precise ink hulls and prime anchors. Normalization
+        // rebuilds the full clip contours after final placement and scaling.
+        !defer_clip_polygons,
     );
     let glyph_polygons = &mut glyph_geometry.glyph_polygons;
     if !preserve_measured_box {
@@ -587,7 +592,7 @@ pub(super) fn make_centered_node_label_from_runs(
         line_height_mode: "fixed".to_string(),
         line_advances: Vec::new(),
         glyph_polygons: glyph_geometry.glyph_polygons,
-        glyph_clip_polygons: glyph_geometry.clip_polygons,
+        glyph_clip_polygons: glyph_geometry.clip_polygons.into(),
         glyph_clip_polygon_owners: glyph_geometry.clip_polygon_owners,
         box_value: Some([x1, y1, x2, y2]),
         meta: Value::Object(meta),
@@ -1518,7 +1523,8 @@ pub(super) fn label_recognition_meta_for_node_text(
     if let Some(meta) = metal_containing_chemical_text_label_meta(trimmed) {
         return Some(meta);
     }
-    if label_text_matches_node_element(trimmed, node) {
+    if label_text_matches_node_element(element_label_without_matching_isotope(trimmed, node), node)
+    {
         return if element_hydrogen_label_is_valid_for_node(trimmed, fragment, node) {
             None
         } else {
@@ -1653,7 +1659,7 @@ pub(super) fn element_hydrogen_label_is_valid_for_node(
     if node.is_placeholder {
         return false;
     }
-    let trimmed = text.trim();
+    let trimmed = element_label_without_matching_isotope(text.trim(), node);
     if trimmed == "C" {
         return node.element == "C"
             && node.atomic_number == 6
@@ -1666,7 +1672,11 @@ pub(super) fn element_hydrogen_label_is_valid_for_node(
         return false;
     }
     let expected_hydrogens = formula_hydrogen_count_for_node(fragment, node.id.as_str());
-    trimmed == implicit_hydrogen_label_text_for_count(&node.element, expected_hydrogens)
+    let formula = implicit_hydrogen_label_text_for_count(&node.element, expected_hydrogens);
+    let charge_suffix = node_charge_label_suffix(node.charge);
+    trimmed == formula
+        || (!charge_suffix.is_empty()
+            && trimmed.strip_suffix(&charge_suffix) == Some(formula.as_str()))
 }
 
 pub(super) fn element_valence_is_valid_for_node(
@@ -1744,6 +1754,43 @@ pub(super) fn set_label_implicit_hydrogen_label_meta(
     meta: Option<Value>,
 ) {
     set_meta_object_field(&mut label.meta, IMPLICIT_HYDROGEN_LABEL_META_KEY, meta);
+}
+
+/// Structure-only imports carry atom semantics without drawing labels.
+/// Use the same valence, typography and attachment paths as editor-created atoms.
+pub(crate) fn materialize_structure_labels(fragment: &mut crate::MoleculeFragment) {
+    let connected: std::collections::HashSet<_> = fragment
+        .bonds
+        .iter()
+        .flat_map(|bond| [bond.begin.as_str(), bond.end.as_str()])
+        .collect();
+    let plans: Vec<_> = fragment.nodes.iter().enumerate().filter_map(|(index, node)| {
+        if node.label.is_some() || (node.atomic_number == 6
+            && node.charge == 0
+            && node.atom_properties.isotope_mass.is_none()
+            && node.atom_properties.radical == crate::AtomRadical::None
+            && connected.contains(node.id.as_str()))
+        {
+            return None;
+        }
+        Some((index, formula_hydrogen_count_for_node(fragment, &node.id)))
+    }).collect();
+    if plans.is_empty() {
+        return;
+    }
+    for (index, count) in plans {
+        let node = &mut fragment.nodes[index];
+        node.num_hydrogens = count;
+        let mut text = implicit_hydrogen_label_text_for_count(&node.element, count);
+        text.push_str(&node_charge_label_suffix(node.charge));
+        let mut label = super::make_periodic_element_node_label(&text, node.position);
+        let mut meta = implicit_hydrogen_label_meta_value("structure", false);
+        meta["showOnChargedElement"] = json!(true);
+        set_node_implicit_hydrogen_label_meta(node, Some(meta.clone()));
+        set_label_implicit_hydrogen_label_meta(&mut label, Some(meta));
+        node.label = Some(label);
+    }
+    refresh_attached_node_label_geometry_for_all_nodes(fragment, [0.0, 0.0], crate::DEFAULT_BOND_STROKE);
 }
 
 pub(crate) fn mark_shortcut_implicit_hydrogen_label(node: &mut crate::Node, label: &str) {
@@ -1835,6 +1882,7 @@ pub(crate) fn refresh_attached_node_label_geometry_for_all_nodes(
         object_translate,
         stroke_width,
         None,
+        false,
     );
 }
 
@@ -1843,6 +1891,7 @@ pub(crate) fn refresh_attached_node_label_geometry_for_all_nodes_with_profile(
     object_translate: [f64; 2],
     stroke_width: f64,
     glyph_clip_profile: Option<GlyphClipProfile>,
+    defer_clip_polygons: bool,
 ) {
     refresh_implicit_hydrogens(fragment);
     let node_ids: Vec<_> = fragment.nodes.iter().map(|node| node.id.clone()).collect();
@@ -1853,6 +1902,7 @@ pub(crate) fn refresh_attached_node_label_geometry_for_all_nodes_with_profile(
             &node_id,
             stroke_width,
             glyph_clip_profile,
+            defer_clip_polygons,
         );
     }
 }
@@ -1886,10 +1936,11 @@ pub(crate) fn refresh_attached_node_label_geometry_for_node_with_profile(
         node_id,
         stroke_width,
         glyph_clip_profile,
+        false,
     );
 }
 
-pub(crate) fn refresh_attached_node_label_geometry_for_node_without_implicit_hydrogen_refresh(
+pub(crate) fn refresh_node_label_layout_before_polygon_rebuild(
     fragment: &mut crate::MoleculeFragment,
     object_translate: [f64; 2],
     node_id: &str,
@@ -1902,6 +1953,7 @@ pub(crate) fn refresh_attached_node_label_geometry_for_node_without_implicit_hyd
         node_id,
         stroke_width,
         glyph_clip_profile,
+        true,
     );
 }
 
@@ -1911,6 +1963,7 @@ pub(super) fn refresh_attached_node_label_geometry_for_node_inner(
     node_id: &str,
     stroke_width: f64,
     glyph_clip_profile: Option<GlyphClipProfile>,
+    defer_clip_polygons: bool,
 ) {
     let Some(node_index) = fragment.nodes.iter().position(|node| node.id == node_id) else {
         return;
@@ -1922,6 +1975,7 @@ pub(super) fn refresh_attached_node_label_geometry_for_node_inner(
         object_translate,
         stroke_width,
         glyph_clip_profile,
+        defer_clip_polygons,
     ) else {
         return;
     };
@@ -1992,22 +2046,20 @@ fn refresh_element_valence_recognition_for_node(
     if trimmed.is_empty() {
         return;
     }
-    let is_element_label = label_text_matches_node_element(trimmed, &fragment.nodes[node_index])
-        || parse_element_hydrogen_label(trimmed)
-            .and_then(|parsed| element_label_replacement(parsed.element).map(|_| parsed))
-            .is_some()
+    let node = &fragment.nodes[node_index];
+    let is_element_label = label_text_matches_node_element(
+        element_label_without_matching_isotope(trimmed, node),
+        node,
+    ) || parse_element_hydrogen_label(trimmed)
+        .and_then(|parsed| element_label_replacement(parsed.element).map(|_| parsed))
+        .is_some()
         || element_label_replacement(trimmed).is_some();
     if !is_element_label {
         return;
     }
-    let recognition_meta = {
-        let node = &fragment.nodes[node_index];
-        if element_hydrogen_label_is_valid_for_node(trimmed, fragment, node) {
-            None
-        } else {
-            Some(crate::invalid_abbreviation_meta(trimmed))
-        }
-    };
+    // Use the same node-aware precedence as document load. An attached
+    // aryl nickname and an explicit argon atom both display as "Ar".
+    let recognition_meta = label_recognition_meta_for_node_text(fragment, node_id, trimmed);
     let node = &mut fragment.nodes[node_index];
     set_node_label_recognition_meta(node, recognition_meta.clone());
     if let Some(label) = node.label.as_mut() {
@@ -2293,6 +2345,7 @@ pub(super) fn refreshed_attached_node_label(
     object_translate: [f64; 2],
     stroke_width: f64,
     glyph_clip_profile: Option<GlyphClipProfile>,
+    defer_clip_polygons: bool,
 ) -> Option<crate::NodeLabel> {
     let node = fragment.nodes.iter().find(|node| node.id == node_id)?;
     let label = node.label.as_ref()?;
@@ -2343,14 +2396,14 @@ pub(super) fn refreshed_attached_node_label(
             glyph_clip_profile.unwrap_or_else(|| glyph_clip_profile_for_label(label)),
         );
         next_label.glyph_polygons = geometry.glyph_polygons;
-        next_label.glyph_clip_polygons = geometry.clip_polygons;
+        next_label.glyph_clip_polygons = geometry.clip_polygons.into();
         next_label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
         return Some(next_label);
     }
     let text = if implicit_hydrogen_label_is_user_edited(label) {
         source_text.clone()
     } else {
-        implicit_hydrogen_label_text(node, &source_text)
+        implicit_hydrogen_label_text(node, label, &source_text)
     };
     if !is_attached_node_label(label)
         && !generated_chemical_attachment
@@ -2502,6 +2555,7 @@ pub(super) fn refreshed_attached_node_label(
         use_face_text_advance,
         Some(decision.clone()),
         glyph_clip_profile.unwrap_or_else(|| glyph_clip_profile_for_label(label)),
+        defer_clip_polygons,
     );
     next_label.line_height = label.line_height.or(next_label.line_height);
     next_label.line_height_mode = label.line_height_mode.clone();
@@ -2536,7 +2590,7 @@ pub(super) fn refreshed_attached_node_label(
                     point[0] = round2(point[0] + delta_x);
                 }
             }
-            for polygon in &mut next_label.glyph_clip_polygons {
+            for polygon in std::sync::Arc::make_mut(&mut next_label.glyph_clip_polygons) {
                 for point in polygon {
                     point[0] = round2(point[0] + delta_x);
                 }
@@ -2634,10 +2688,44 @@ pub(super) fn refreshed_attached_node_label(
             glyph_clip_profile.unwrap_or_else(|| glyph_clip_profile_for_label(label)),
         );
         next_label.glyph_polygons = geometry.glyph_polygons;
-        next_label.glyph_clip_polygons = geometry.clip_polygons;
+        next_label.glyph_clip_polygons = geometry.clip_polygons.into();
         next_label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
     }
     Some(next_label)
+}
+
+fn tracks_carbon_valence(node: &crate::Node) -> bool {
+    node.atomic_number == 6
+        && !node.atom_properties.abnormal_valence
+        && crate::node_effective_num_hydrogens_override(node).is_none()
+        && node.label.as_ref().is_some_and(|label| {
+            label.meta.pointer("/carbonValenceLabel/tracksValence") == Some(&Value::Bool(true))
+                && label.meta.pointer("/carbonValenceLabel/userEdited") == Some(&Value::Bool(false))
+        })
+}
+
+fn refresh_generated_carbon_formula(node: &mut crate::Node, count: u8) {
+    // CDX stores even an inferred count. Once the bond order changes, keep
+    // the chemical run, isotope prefix and serialized count in agreement.
+    if let Some(value) = node.meta.pointer_mut("/import/cdxml/explicitNumHydrogens") {
+        if value.is_number() {
+            *value = Value::from(count);
+        }
+    }
+    let Some(label) = node.label.as_mut() else { return };
+    let Some(runs) = label.meta.get_mut("sourceRuns").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let old = implicit_hydrogen_label_text_for_count("C", node.num_hydrogens);
+    let new = implicit_hydrogen_label_text_for_count("C", count);
+    for run in runs.iter_mut() {
+        if run["script"] == "chemical" {
+            if let Some(suffix) = run["text"].as_str().and_then(|s| s.strip_prefix(&old)) {
+                run["text"] = Value::String(format!("{new}{suffix}"));
+            }
+        }
+    }
+    label.source_text = Some(runs.iter().filter_map(|r| r["text"].as_str()).collect());
 }
 
 pub(crate) fn refresh_implicit_hydrogens(fragment: &mut crate::MoleculeFragment) {
@@ -2652,7 +2740,9 @@ pub(crate) fn refresh_implicit_hydrogens(fragment: &mut crate::MoleculeFragment)
                         .iter()
                         .any(|key| label.meta.pointer(&format!("/{key}/source")).is_some())
             });
-            let num_hydrogens = if tracks_generated_formula {
+            let num_hydrogens = if tracks_carbon_valence(node) {
+                carbon_valence_hydrogen_count_for_node(fragment, &node.id)
+            } else if tracks_generated_formula {
                 formula_hydrogen_count_for_node(fragment, node.id.as_str())
             } else {
                 implicit_hydrogen_count(fragment, node.id.as_str())
@@ -2662,6 +2752,9 @@ pub(crate) fn refresh_implicit_hydrogens(fragment: &mut crate::MoleculeFragment)
         .collect();
     for (node_id, num_hydrogens) in next_counts {
         if let Some(node) = fragment.nodes.iter_mut().find(|node| node.id == node_id) {
+            if node.num_hydrogens != num_hydrogens && tracks_carbon_valence(node) {
+                refresh_generated_carbon_formula(node, num_hydrogens);
+            }
             node.num_hydrogens = num_hydrogens;
         }
     }
@@ -2949,21 +3042,41 @@ pub(super) fn typical_valence_for_implicit_hydrogen(
     }
 }
 
-pub(super) fn implicit_hydrogen_label_text(node: &crate::Node, current_text: &str) -> String {
+fn implicit_hydrogen_label_text(
+    node: &crate::Node,
+    label: &crate::NodeLabel,
+    current_text: &str,
+) -> String {
     if node.is_placeholder || node.atomic_number == 1 {
-        return current_text.to_string();
-    }
-    if !label_text_matches_node_element(current_text, node) {
         return current_text.to_string();
     }
     let charge_suffix = node_charge_label_suffix(node.charge);
     let preserve_charge =
         !charge_suffix.is_empty() && current_text.trim().ends_with(&charge_suffix);
+    let is_automatic_charged_element = preserve_charge
+        && current_text.trim().strip_suffix(&charge_suffix) == Some(node.element.as_str())
+        && shows_implicit_hydrogens_on_charged_element(label);
+    if preserve_charge
+        && current_text.trim().strip_suffix(&charge_suffix) == Some(node.element.as_str())
+        && !is_automatic_charged_element
+    {
+        return current_text.to_string();
+    }
+    if !is_automatic_charged_element && !label_text_matches_node_element(current_text, node) {
+        return current_text.to_string();
+    }
     let mut text = implicit_hydrogen_label_text_for_count(&node.element, node.num_hydrogens);
     if preserve_charge {
         text.push_str(&charge_suffix);
     }
     text
+}
+
+fn shows_implicit_hydrogens_on_charged_element(label: &crate::NodeLabel) -> bool {
+    implicit_hydrogen_label_meta(label)
+        .and_then(|meta| meta.get("showOnChargedElement"))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn node_charge_label_suffix(charge: i32) -> String {
@@ -2997,10 +3110,28 @@ pub(super) fn label_text_matches_node_element(text: &str, node: &crate::Node) ->
         .then(|| trimmed.strip_suffix(&without_charge))
         .flatten()
         .unwrap_or(trimmed);
+    // A bare ion such as O- has no H suffix. Only strip the exact
+    // charge of this atom and still validate the formula against its bonds.
+    if formula == node.element {
+        return true;
+    }
     formula
         .strip_prefix(&node.element)
         .and_then(|rest| rest.strip_prefix('H'))
         .is_some_and(|count| count.chars().all(|character| character.is_ascii_digit()))
+}
+
+fn element_label_without_matching_isotope<'a>(text: &'a str, node: &crate::Node) -> &'a str {
+    let body = text.trim_start_matches(|character: char| character.is_ascii_digit());
+    let mass = text[..text.len() - body.len()].parse::<i16>().ok();
+    if mass.is_some()
+        && mass == node.atom_properties.isotope_mass
+        && body.starts_with(&node.element)
+    {
+        body
+    } else {
+        text
+    }
 }
 
 pub(super) fn source_runs_for_attached_label(
@@ -3013,7 +3144,14 @@ pub(super) fn source_runs_for_attached_label(
     // controls chemical semantics; it does not grant permission to replace a
     // regular/subscript/superscript face with formula styling during a later
     // geometry refresh.
-    if label.meta.pointer("/import/cdxml/boundingBox").is_some() {
+    // A restored automatic formula has live hydrogen counts. Its old
+    // CDXML runs can only be reused while their text still matches.
+    let changed_automatic_formula = implicit_hydrogen_label_meta(label).is_some_and(|meta| {
+        implicit_hydrogen_label_source(meta) == Some("shortcut")
+            && !implicit_hydrogen_label_user_edited(meta)
+            && source_runs.iter().map(|run| run.text.as_str()).collect::<String>() != text
+    });
+    if label.meta.pointer("/import/cdxml/boundingBox").is_some() && !changed_automatic_formula {
         return source_runs;
     }
     if node.is_placeholder || !label_text_matches_node_element(text, node) {
@@ -3035,7 +3173,7 @@ pub(super) fn source_runs_for_attached_label(
             shadow: Some(false),
             script: Some("chemical".to_string()),
         });
-    vec![LabelRun {
+    let mut formula_run = LabelRun {
         text: text.to_string(),
         font_family: template.font_family.or_else(|| label.font_family.clone()),
         font_size: template.font_size.or(label.font_size),
@@ -3046,7 +3184,25 @@ pub(super) fn source_runs_for_attached_label(
         outline: template.outline.or(Some(false)),
         shadow: template.shadow.or(Some(false)),
         script: Some("chemical".to_string()),
-    }]
+    };
+    if shows_implicit_hydrogens_on_charged_element(label)
+        && node.charge != 0
+        && node.num_hydrogens > 0
+    {
+        let charge = node_charge_label_suffix(node.charge);
+        if let Some(formula) = text.strip_suffix(&charge) {
+            // The atom model supplies the charge, so the formula's hydrogen
+            // count must keep its own script even next to the charge sign.
+            formula_run.text = formula.to_string();
+            let charge_run = LabelRun {
+                text: charge,
+                script: Some("superscript".to_string()),
+                ..formula_run.clone()
+            };
+            return vec![formula_run, charge_run];
+        }
+    }
+    vec![formula_run]
 }
 
 pub(super) fn source_runs_from_node_label(label: &crate::NodeLabel) -> Vec<LabelRun> {

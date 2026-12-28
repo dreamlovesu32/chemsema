@@ -18,12 +18,13 @@ mod smiles;
 
 pub use layout::{layout_2d, LayoutOptions, Point2};
 pub use model::{Atom, Bond, BondDirection, BondKind, ChiralLigand, Chirality, Molecule};
-pub use molfile::write_molfile_v2000;
+pub use molfile::{write_molfile_v2000, write_drawn_molfile_v2000};
 pub use properties::{molecular_properties, MolecularProperties};
 pub use sanitize::{
     sanitize, ChemistryError, ChemistryErrorKind, CipDescriptor, DoubleBondConfiguration,
     DoubleBondStereo, Sanitization, TetrahedralCenter,
 };
 pub use smiles::{
-    parse_smiles, write_canonical_smiles, write_smiles, SmilesError, SmilesErrorKind,
+    apply_double_bond_stereo, parse_smiles, write_canonical_smiles, write_smiles, SmilesError,
+    SmilesErrorKind,
 };

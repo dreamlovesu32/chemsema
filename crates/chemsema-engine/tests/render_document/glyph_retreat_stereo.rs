@@ -1776,14 +1776,10 @@ fn imported_node_label_preserves_inherited_line_height_until_explicitly_edited()
     let label = document
         .resources
         .values_mut()
-        .find_map(|resource| match &mut resource.data {
-            ResourceData::Fragment(fragment) => fragment
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == "nitrogen")
-                .and_then(|node| node.label.as_mut()),
-            _ => None,
-        })
+        .filter_map(|resource| resource.data.as_fragment_mut())
+        .flat_map(|fragment| &mut fragment.nodes)
+        .find(|node| node.id == "nitrogen")
+        .and_then(|node| node.label.as_mut())
         .expect("imported nitrogen label");
     label.line_height_mode = "fixed".to_string();
     label.line_height = Some(9.5);
@@ -1995,14 +1991,10 @@ fn generated_node_labels_remain_derived_until_their_text_is_explicitly_edited() 
     let oxygen_label = document
         .resources
         .values_mut()
-        .find_map(|resource| match &mut resource.data {
-            ResourceData::Fragment(fragment) => fragment
-                .nodes
-                .iter_mut()
-                .find(|node| node.id == "oxygen")
-                .and_then(|node| node.label.as_mut()),
-            _ => None,
-        })
+        .filter_map(|resource| resource.data.as_fragment_mut())
+        .flat_map(|fragment| &mut fragment.nodes)
+        .find(|node| node.id == "oxygen")
+        .and_then(|node| node.label.as_mut())
         .expect("generated oxygen label");
     oxygen_label.meta["implicitHydrogenLabel"]["userEdited"] = json!(true);
     let edited_export = document_to_cdxml(&document);
@@ -2018,6 +2010,9 @@ fn generated_atom_labels_include_cdxml_charge_in_chemical_text() {
     <fragment id="fragment">
       <n id="oxide" p="20 20" Element="8" NumHydrogens="0" Charge="-1"/>
       <n id="cesium" p="60 20" Element="55" NumHydrogens="0" Charge="1"/>
+      <n id="ammonium" p="100 20" Element="7" Charge="1"/>
+      <n id="bonded_carbon" p="125 35"/>
+      <b id="ammonium_bond" B="bonded_carbon" E="ammonium" Display="WedgeEnd"/>
     </fragment>
   </page>
 </CDXML>"##;
@@ -2035,6 +2030,60 @@ fn generated_atom_labels_include_cdxml_charge_in_chemical_text() {
     };
     assert_eq!(label_text("oxide"), Some("O-"));
     assert_eq!(label_text("cesium"), Some("Cs+"));
+    let ammonium = document
+        .resources
+        .values()
+        .filter_map(|resource| resource.data.as_fragment())
+        .flat_map(|fragment| fragment.nodes.iter())
+        .find(|node| node.id == "ammonium")
+        .expect("ammonium atom should import");
+    assert_eq!(ammonium.num_hydrogens, 3);
+    let label = ammonium.label.as_ref().expect("automatic ammonium label");
+    assert_eq!(
+        label
+            .runs
+            .iter()
+            .map(|run| (run.text.as_str(), run.script.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("H", Some("normal")),
+            ("3", Some("subscript")),
+            ("+", Some("superscript")),
+            ("N", Some("normal")),
+        ]
+    );
+    let json = serde_json::to_string(&document).expect("the imported drawing should serialize");
+    let reopened = parse_document_json(&json).expect("the saved drawing should reopen");
+    let ammonium = reopened
+        .resources
+        .values()
+        .filter_map(|resource| resource.data.as_fragment())
+        .flat_map(|fragment| fragment.nodes.iter())
+        .find(|node| node.id == "ammonium")
+        .expect("the ammonium atom should survive native reopening");
+    assert_ne!(
+        ammonium
+            .label
+            .as_ref()
+            .and_then(|label| label.meta.pointer("/labelRecognition/status"))
+            .and_then(serde_json::Value::as_str),
+        Some("invalid")
+    );
+    let hidden = cdxml.replace("<CDXML ", "<CDXML HideImplicitHydrogens=\"yes\" ");
+    let hidden = parse_cdxml_document(&hidden, Some("hide generated hydrogens"))
+        .expect("CDXML with hidden hydrogens should parse");
+    let ammonium = hidden
+        .resources
+        .values()
+        .filter_map(|resource| resource.data.as_fragment())
+        .flat_map(|fragment| fragment.nodes.iter())
+        .find(|node| node.id == "ammonium")
+        .expect("ammonium atom should still import");
+    assert_eq!(ammonium.num_hydrogens, 3);
+    assert_eq!(
+        ammonium.label.as_ref().map(|label| label.text.as_str()),
+        Some("N+")
+    );
 }
 
 #[test]

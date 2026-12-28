@@ -328,6 +328,10 @@ impl DesktopDocumentService {
         self.session(session_id)?.document_sdf()
     }
 
+    pub fn document_mol(&self, session_id: SessionId) -> Result<String, String> {
+        self.session(session_id)?.document_mol()
+    }
+
     pub fn document_svg(&self, session_id: SessionId) -> Result<String, String> {
         Ok(self.session(session_id)?.document_svg())
     }
@@ -1386,6 +1390,10 @@ impl DesktopDocumentService {
         self.session_mut(session_id)?.paste_cdxml(cdxml)
     }
 
+    pub fn paste_sdf(&mut self, session_id: SessionId, sdf: &str) -> Result<bool, String> {
+        self.session_mut(session_id)?.paste_sdf(sdf)
+    }
+
     pub fn paste_cdx(&mut self, session_id: SessionId, cdx: &[u8]) -> Result<bool, String> {
         self.session_mut(session_id)?.paste_cdx(cdx)
     }
@@ -1821,6 +1829,7 @@ mod tests {
         assert_eq!(document_format_for_path(Path::new("sample.cdxml")), "cdxml");
         assert_eq!(document_format_for_path(Path::new("sample.cdx")), "cdx");
         assert_eq!(document_format_for_path(Path::new("sample.sdf")), "sdf");
+        assert_eq!(document_format_for_path(Path::new("sample.MoL")), "mol");
         assert_eq!(document_format_for_path(Path::new("sample.sd")), "sdf");
         assert_eq!(document_format_for_path(Path::new("sample.svg")), "svg");
         assert_eq!(document_format_for_path(Path::new("sample")), "ccjz");
@@ -1851,11 +1860,14 @@ mod tests {
         let exported = service.document_sdf(session_id).unwrap();
         assert!(exported.contains("M  END"));
         assert!(exported.ends_with("$$$$\n"));
+        let mol = service.document_mol(session_id).unwrap();
+        assert!(mol.trim_end().ends_with("M  END"));
+        assert!(!mol.contains("$$$$"));
     }
 
     #[test]
     fn write_document_file_accepts_bare_relative_output_path() {
-        let mut service = DesktopDocumentService::new();
+        let mut service = DesktopDocumentService::default();
         let file_name = format!(
             "chemsema-desktop-service-bare-output-{}-{}.cdxml",
             std::process::id(),
@@ -1877,6 +1889,54 @@ mod tests {
         let saved = saved.unwrap();
         assert_eq!(saved.file_name, file_name);
         assert!(exists);
+    }
+
+    #[test]
+    fn save_path_rejects_mismatched_extensions_before_writing() {
+        let mut service = DesktopDocumentService::default();
+        let session = service.create_session();
+        let content = service.document_json(session).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "chemsema-save-extension-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let existing = root.join("existing.pdf");
+        let original_bytes = b"%PDF-1.7\nSynthetic test destination\n";
+        fs::write(&existing, original_bytes).unwrap();
+
+        let unsupported =
+            service.write_document_file_for_save_path(&existing, &content, Some("ccjz"));
+        assert!(unsupported
+            .unwrap_err()
+            .contains("Unsupported document extension '.pdf'"));
+        assert_eq!(fs::read(&existing).unwrap(), original_bytes);
+
+        let missing = root.join("would-be-created").join("wrong.pdf");
+        assert!(service
+            .write_document_file_for_save_path(&missing, &content, None)
+            .is_err());
+        assert!(!missing.parent().unwrap().exists());
+        let mismatched = root.join("wrong.cdxml");
+        assert!(service
+            .write_document_file_for_save_path(&mismatched, &content, Some("ccjs"))
+            .is_err());
+        assert!(!mismatched.exists());
+        assert!(service.recent_files().is_empty());
+
+        let supported = root.join("valid.JSON");
+        let saved = service
+            .write_document_file_for_save_path(&supported, &content, Some("ccjs"))
+            .unwrap();
+        assert_eq!(saved.format, "ccjs");
+        assert_eq!(fs::read_to_string(&supported).unwrap(), content);
+        fs::remove_file(existing).unwrap();
+        fs::remove_file(supported).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -1905,7 +1965,7 @@ mod tests {
 
     #[test]
     fn cdx_file_round_trip_uses_binary_storage_and_cdxml_text_payload() {
-        let mut service = DesktopDocumentService::new();
+        let mut service = DesktopDocumentService::default();
         let path = std::env::temp_dir().join(format!(
             "chemsema-cdx-round-trip-{}-{}.cdx",
             std::process::id(),
@@ -1938,7 +1998,7 @@ mod tests {
 
     #[test]
     fn cdxml_file_reader_recovers_windows_1252_bytes_mislabeled_as_utf8() {
-        let mut service = DesktopDocumentService::new();
+        let mut service = DesktopDocumentService::default();
         let path = std::env::temp_dir().join(format!(
             "chemsema-cdxml-windows-1252-{}-{}.cdxml",
             std::process::id(),
@@ -1959,7 +2019,7 @@ mod tests {
 
     #[test]
     fn non_cdxml_text_reader_still_rejects_invalid_utf8() {
-        let mut service = DesktopDocumentService::new();
+        let mut service = DesktopDocumentService::default();
         let path = std::env::temp_dir().join(format!(
             "chemsema-invalid-utf8-{}-{}.ccjs",
             std::process::id(),
@@ -1988,7 +2048,7 @@ mod tests {
 
     #[test]
     fn reads_ole_edit_payload_as_document_text() {
-        let mut service = DesktopDocumentService::new();
+        let mut service = DesktopDocumentService::default();
         let path = std::env::temp_dir().join(format!(
             "chemsema-ole-edit-test-{}-{}.ccjs",
             std::process::id(),

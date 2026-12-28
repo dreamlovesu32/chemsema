@@ -201,6 +201,7 @@ pub(super) fn property_schema(tag: u16) -> Option<PropertySchema> {
         0x0ACD => ("DNAWaveOffset", PropertyKind::Fixed16_16),
         0x0ACE => ("DNAWaveHeight", PropertyKind::Fixed16_16),
         0x0ACF => ("GproteinUpperHeight", PropertyKind::Fixed16_16),
+        0x0AB0 => ("Rf", PropertyKind::Float64),
         0x0AB1 => ("Tail", PropertyKind::Coordinate),
         0x0B00 => ("TextFrame", PropertyKind::Rectangle),
         0x0B80 => ("GeometricFeature", PropertyKind::Enum8(GEOMETRIC_FEATURE)),
@@ -210,6 +211,7 @@ pub(super) fn property_schema(tag: u16) -> Option<PropertySchema> {
         0x0BB0 => ("ChemicalPropertyType", PropertyKind::UInt32),
         0x0BB1 => ("ChemicalPropertyDisplayID", PropertyKind::UInt32),
         0x0BB2 => ("ChemicalPropertyIsActive", PropertyKind::Boolean),
+        0x0D00 => ("TagType", PropertyKind::Enum(OBJECT_TAG_TYPES)),
         0x0D06 => ("PositioningType", PropertyKind::Enum8(POSITIONING_TYPE)),
         0x0D07 => ("PositioningAngle", PropertyKind::Fixed16_16),
         0x0D08 => ("PositioningOffset", PropertyKind::Point2D),
@@ -370,6 +372,7 @@ pub(super) fn property_tag(name: &str) -> Option<u16> {
         "DNAWaveOffset" => 0x0ACD,
         "DNAWaveHeight" => 0x0ACE,
         "GproteinUpperHeight" => 0x0ACF,
+        "Rf" => 0x0AB0,
         "Tail" => 0x0AB1,
         "TextFrame" => 0x0B00,
         "GeometricFeature" => 0x0B80,
@@ -379,6 +382,7 @@ pub(super) fn property_tag(name: &str) -> Option<u16> {
         "ChemicalPropertyType" => 0x0BB0,
         "ChemicalPropertyDisplayID" => 0x0BB1,
         "ChemicalPropertyIsActive" => 0x0BB2,
+        "TagType" => 0x0D00,
         "PositioningType" => 0x0D06,
         "PositioningAngle" => 0x0D07,
         "PositioningOffset" => 0x0D08,
@@ -403,7 +407,9 @@ pub(super) fn encode_property(name: &str, value: &str) -> Option<(u16, Vec<u8>)>
     let bytes = match schema.kind {
         PropertyKind::String => encode_plain_cdx_string(value),
         PropertyKind::Binary => decode_hex_bytes(value)?,
-        PropertyKind::Base64Binary => BASE64.decode(value.split_whitespace().collect::<String>()).ok()?,
+        PropertyKind::Base64Binary => BASE64
+            .decode(value.split_whitespace().collect::<String>())
+            .ok()?,
         PropertyKind::Point2D => encode_point2d(value)?,
         PropertyKind::Point3D => encode_point3d(value)?,
         PropertyKind::Rectangle => encode_rectangle(value)?,
@@ -498,6 +504,10 @@ pub(super) fn legacy_chemsema_object_name(tag: u16) -> Option<&'static str> {
         0x8027 => "plasmidmarker",
         0x8028 => "plasmidregion",
         0x802B => "annotation",
+        0x802C => "gepplate",
+        0x802D => "gepband",
+        0x802E => "marker",
+        0x802F => "geplane",
         _ => return None,
     })
 }
@@ -539,6 +549,9 @@ pub(super) fn object_tag(name: &str) -> Option<u16> {
         "bioshape" => 0x8025,
         "plasmidmap" => 0x8026,
         "plasmidmarker" => 0x8027,
+        "gepplate" => 0x802C,
+        "gepband" => 0x802D,
+        "geplane" => 0x802F,
         "plasmidregion" => 0x8028,
         "coloredmoleculararea" | "ColoredMolecularArea" => 0x8032,
         _ => return None,

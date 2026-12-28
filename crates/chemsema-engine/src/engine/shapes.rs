@@ -269,6 +269,7 @@ impl Engine {
             })
         });
         self.state.document.objects.push(object);
+        self.attach_new_object_to_cell(drag.pointer_start, object_id.clone());
         if let Some(dialog) = plasmid_dialog {
             self.pending_dialog = Some(dialog);
         }
@@ -282,6 +283,13 @@ impl Engine {
         start: Point,
         end: Point,
     ) -> bool {
+        if self
+            .state
+            .document
+            .scene_object_is_effectively_locked(object_id)
+        {
+            return false;
+        }
         let Some(original) = self
             .state
             .document

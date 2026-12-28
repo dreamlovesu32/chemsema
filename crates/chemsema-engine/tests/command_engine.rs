@@ -1136,6 +1136,36 @@ fn scale_targets_stretches_bond_endpoints_by_factor() {
 }
 
 #[test]
+fn moving_over_crossing_bond_restores_and_reopens_the_under_bond_gap() {
+    let mut engine = Engine::new();
+    engine
+        .load_document_json(&crossing_document_value().to_string())
+        .unwrap();
+    let initial = serde_json::to_value(engine.render_list()).unwrap();
+    for dx in [65.0, -65.0] {
+        let moved = execute(
+            &mut engine,
+            json!({
+                "type": "move-targets",
+                "targets": { "bonds": ["b_over"] },
+                "delta": { "dx": dx, "dy": 0.0 }
+            }),
+        );
+        let bonds: BTreeSet<String> =
+            serde_json::from_value(moved["targets"]["bonds"].clone()).unwrap();
+        assert!(bonds.contains("b_under"), "missing lower bond at dx={dx}");
+        let patch = engine.render_targets(&BTreeSet::new(), &bonds, &BTreeSet::new());
+        let full = serde_json::to_value(engine.render_list()).unwrap();
+        assert_eq!(serde_json::to_value(patch).unwrap(), full);
+        if dx < 0.0 {
+            assert_eq!(full, initial);
+        } else {
+            assert_ne!(full, initial);
+        }
+    }
+}
+
+#[test]
 fn moving_under_crossing_bond_marks_over_bond_for_incremental_render() {
     let mut engine = Engine::new();
     engine
@@ -1400,6 +1430,48 @@ fn select_all_groups_and_ungroups_a_molecule_with_a_graphic() {
 }
 
 #[test]
+fn unchanged_ungroup_preserves_redo_after_undoing_an_arrow() {
+    let mut engine = Engine::new();
+    for y in [80.0, 120.0] {
+        let arrow = execute(
+            &mut engine,
+            json!({
+                "type": "add-arrow",
+                "begin": { "x": 20.0, "y": y },
+                "end": { "x": 80.0, "y": y },
+                "variant": "solid",
+                "headSize": "small",
+                "curve": "120",
+                "headStyle": "full",
+                "tailStyle": "none",
+                "head": true,
+                "tail": false,
+                "bold": false,
+                "noGo": "none"
+            }),
+        );
+        assert_eq!(arrow["changed"], true);
+    }
+    let both_arrows = document_value(&engine);
+    assert!(engine.undo());
+    assert!(engine.can_redo());
+    let one_arrow = document_value(&engine);
+    let revision = engine.revision();
+    let history = engine.history_json().expect("undo history");
+    execute(&mut engine, json!({ "type": "select-all" }));
+
+    let result = execute(&mut engine, json!({ "type": "ungroup-selection" }));
+
+    assert_eq!(result["changed"], false);
+    assert_eq!(engine.revision(), revision);
+    assert_eq!(document_value(&engine), one_arrow);
+    assert_eq!(engine.history_json().expect("undo history"), history);
+    assert!(engine.can_redo(), "unchanged ungroup must preserve redo");
+    assert!(engine.redo());
+    assert_eq!(document_value(&engine), both_arrows);
+}
+
+#[test]
 fn nested_grouping_uses_outermost_selected_objects() {
     let mut engine = Engine::new();
     execute(
@@ -1489,6 +1561,97 @@ fn nested_grouping_uses_outermost_selected_objects() {
             .count(),
         1
     );
+}
+
+#[test]
+fn invert_selection_preserves_history_and_complements_mixed_objects() {
+    let mut engine = Engine::new();
+    execute(
+        &mut engine,
+        json!({
+            "type": "add-bond",
+            "begin": { "x": 100.0, "y": 100.0 },
+            "end": { "x": 148.0, "y": 100.0 },
+            "order": 1,
+            "variant": "single"
+        }),
+    );
+    let text = execute(
+        &mut engine,
+        json!({
+            "type": "add-text",
+            "position": { "x": 120.0, "y": 80.0 },
+            "text": "colored"
+        }),
+    );
+    assert_eq!(text["changed"], true);
+
+    let before = document_value(&engine);
+    let revision = engine.revision();
+    execute(&mut engine, json!({"type":"select-by-type","kind":"molecule"}));
+    for (texts, molecules, nodes, bonds) in [(1, 0, 0, 0), (0, 1, 2, 1)] {
+        let result = execute(&mut engine, json!({"type":"invert-selection"}));
+        assert_eq!(result["changed"], false);
+        assert_eq!(result["output"]["selectionChanged"], true);
+        let counts = &result["output"]["counts"];
+        assert_eq!(counts["textObjects"], texts);
+        assert_eq!(counts["moleculeObjects"], molecules);
+        assert_eq!(counts["nodes"], nodes);
+        assert_eq!(counts["bonds"], bonds);
+    }
+    execute(&mut engine, json!({"type":"select-all"}));
+    let empty = execute(&mut engine, json!({"type":"invert-selection"}));
+    assert_eq!(empty["output"]["empty"], true);
+    let all = execute(&mut engine, json!({"type":"invert-selection"}));
+    assert_eq!(all["output"]["counts"]["textObjects"], 1);
+    assert_eq!(all["output"]["counts"]["moleculeObjects"], 1);
+    assert_eq!(document_value(&engine), before);
+    assert_eq!(engine.revision(), revision);
+    assert!(engine.undo());
+    let restored = execute(&mut engine, json!({"type":"select-all"}));
+    assert_eq!(restored["output"]["counts"]["textObjects"], 0);
+    assert_eq!(restored["output"]["counts"]["bonds"], 1);
+}
+
+#[test]
+fn select_by_type_is_transient_and_targeted() {
+    let mut engine = Engine::new();
+    execute(
+        &mut engine,
+        json!({
+            "type": "add-bond",
+            "begin": { "x": 100.0, "y": 100.0 },
+            "end": { "x": 148.0, "y": 100.0 },
+            "order": 1,
+            "variant": "single"
+        }),
+    );
+    let text = execute(
+        &mut engine,
+        json!({
+            "type": "add-text",
+            "position": { "x": 120.0, "y": 80.0 },
+            "text": "colored"
+        }),
+    );
+    assert_eq!(text["changed"], true);
+
+    let before = document_value(&engine);
+    for (kind, texts, nodes, bonds, changed) in [
+        ("molecule", 0, 2, 1, true),
+        ("molecule", 0, 2, 1, false),
+        ("text", 1, 0, 0, true),
+        ("line", 1, 0, 0, false),
+    ] {
+        let result = execute(&mut engine, json!({"type":"select-by-type","kind":kind}));
+        assert_eq!(result["changed"], false);
+        assert_eq!(result["output"]["selectionChanged"], changed);
+        let counts = &result["output"]["counts"];
+        assert_eq!(counts["textObjects"], texts);
+        assert_eq!(counts["nodes"], nodes);
+        assert_eq!(counts["bonds"], bonds);
+        assert_eq!(document_value(&engine), before);
+    }
 }
 
 #[test]
@@ -1623,6 +1786,401 @@ fn set_shape_geometry_updates_rect_bounds() {
     let object = find_object(&document, &object_id);
     assert_eq!(object["transform"]["translate"], json!([30.0, 35.0]));
     assert_eq!(object["payload"]["bbox"], json!([0.0, 0.0, 40.0, 30.0]));
+}
+
+#[test]
+fn set_shape_geometry_respects_direct_and_ancestor_locks() {
+    let mut engine = Engine::new();
+    let shape_ids = [10.0, 40.0, 70.0].map(|x| {
+        created_object_id(&execute(
+            &mut engine,
+            json!({
+                "type": "add-shape", "kind": "rect", "style": "solid", "color": "#000000",
+                "begin": { "x": x, "y": 10.0 }, "end": { "x": x + 20.0, "y": 30.0 },
+            }),
+        ))
+    });
+    let select = |engine: &mut Engine, objects: [&str; 2]| {
+        execute(
+            engine,
+            json!({"type": "select-targets", "targets": {"objects": objects}}),
+        )
+    };
+    let lock = |engine: &mut Engine, id: &str, locked| {
+        execute(
+            engine,
+            json!({"type": "set-objects-locked", "objectIds": [id], "locked": locked}),
+        )
+    };
+    select(&mut engine, [&shape_ids[0], &shape_ids[1]]);
+    let inner = created_object_id(&execute(&mut engine, json!({"type": "group-selection"})));
+    select(&mut engine, [&inner, &shape_ids[2]]);
+    let ancestor = created_object_id(&execute(&mut engine, json!({"type": "group-selection"})));
+    let geometry = json!({
+        "type": "set-shape-geometry", "objectId": shape_ids[0],
+        "begin": { "x": 20.0, "y": 25.0 }, "end": { "x": 60.0, "y": 55.0 },
+    });
+
+    for protected in [&shape_ids[0], &ancestor] {
+        assert_eq!(lock(&mut engine, protected, true)["changed"], true);
+        let revision = engine.revision();
+        let before = document_value(&engine);
+        assert_eq!(execute(&mut engine, geometry.clone())["changed"], false);
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(document_value(&engine), before);
+        assert_eq!(lock(&mut engine, protected, false)["changed"], true);
+    }
+
+    let unlocked = document_value(&engine);
+    assert_eq!(execute(&mut engine, geometry)["changed"], true);
+    assert_ne!(document_value(&engine), unlocked);
+    assert!(engine.undo());
+    assert_eq!(document_value(&engine), unlocked);
+}
+
+#[test]
+fn chromatography_mark_drag_previews_then_commits_once_or_cancels() {
+    for (kind, mark_path, initial, spot_y) in [
+        ("tlc-plate", "/lanes/0/spots/0/rf", 0.15, 153.6),
+        (
+            "gel-plate",
+            "/gelElectrophoresis/lanes/0/bands/0/value",
+            0.5,
+            120.0,
+        ),
+    ] {
+        let mut engine = Engine::new();
+        let id = created_object_id(&execute(
+            &mut engine,
+            json!({
+                "type": "add-shape",
+                "kind": kind,
+                "style": "solid",
+                "color": "#008000",
+                "begin": { "x": 60.0, "y": 60.0 },
+                "end": { "x": 180.0, "y": 180.0 }
+            }),
+        ));
+        let before = document_value(&engine);
+        let payload = &find_object(&before, &id)["payload"];
+        let x = if kind == "tlc-plate" {
+            let offset = payload["lanes"][0]["offset"].as_f64().unwrap();
+            60.0 + 120.0 * offset
+        } else {
+            let lanes = payload["gelElectrophoresis"]["lanes"].as_array().unwrap();
+            60.0 + 120.0 / (lanes.len() + 1) as f64
+        };
+        let revision = engine.revision();
+        let history = engine.history_json().unwrap();
+        let from = chemsema_engine::Point::new(x, spot_y);
+        let to = chemsema_engine::Point::new(x + 110.0, 20.0);
+        let render = |engine: &Engine| {
+            serde_json::to_value(engine.render_targets(
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::from([id.clone()]),
+            ))
+            .unwrap()
+        };
+        let committed_render = render(&engine);
+
+        assert_eq!(engine.begin_tlc_spot_drag(from).unwrap().lane_index, 0);
+        assert_eq!(engine.update_tlc_spot_drag(to).unwrap().rf, 1.0);
+        assert_ne!(render(&engine), committed_render);
+        assert_eq!(document_value(&engine), before);
+        assert_eq!(engine.history_json().unwrap(), history);
+        engine.clear_interaction();
+        assert!(engine.finish_tlc_spot_drag(to).is_none());
+        assert_eq!(render(&engine), committed_render);
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(document_value(&engine), before);
+
+        engine.begin_tlc_spot_drag(from).unwrap();
+        engine.update_tlc_spot_drag(to).unwrap();
+        engine.finish_tlc_spot_drag(from).unwrap();
+        assert_eq!(engine.history_json().unwrap(), history);
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(document_value(&engine), before);
+
+        engine.begin_tlc_spot_drag(from).unwrap();
+        let hit = engine.finish_tlc_spot_drag(to).unwrap();
+        assert_eq!((hit.lane_index, hit.spot_index, hit.rf), (0, 0, 1.0));
+        assert_eq!(engine.revision(), revision + 1);
+        let committed = document_value(&engine);
+        assert_eq!(
+            find_object(&committed, &id)["payload"].pointer(mark_path),
+            Some(&json!(1.0))
+        );
+        assert!(engine.undo());
+        assert_eq!(
+            find_object(&document_value(&engine), &id)["payload"].pointer(mark_path),
+            Some(&json!(initial))
+        );
+        assert!(engine.redo());
+        assert_eq!(document_value(&engine), committed);
+    }
+}
+
+#[test]
+fn chromatography_marks_ignore_locked_or_hidden_plates_and_groups() {
+    for (kind, first_mark_y) in [("tlc-plate", 153.6), ("gel-plate", 120.0)] {
+        let mut engine = Engine::new();
+        let id = created_object_id(&execute(
+            &mut engine,
+            json!({
+                "type": "add-shape", "kind": kind, "style": "solid",
+                "color": "#008000",
+                "begin": { "x": 60.0, "y": 60.0 },
+                "end": { "x": 180.0, "y": 180.0 },
+            }),
+        ));
+        let plate = find_object(&document_value(&engine), &id);
+        let offset = if kind == "tlc-plate" {
+            plate["payload"]["lanes"][0]["offset"].as_f64().unwrap()
+        } else {
+            let count = plate["payload"]["gelElectrophoresis"]["lanes"]
+                .as_array()
+                .unwrap()
+                .len();
+            1.0 / (count + 1) as f64
+        };
+        let x = 60.0 + 120.0 * offset;
+        let mark = chemsema_engine::Point::new(x, first_mark_y);
+        let guide = chemsema_engine::Point::new(x, 85.0);
+        let dest = chemsema_engine::Point::new(x, 76.0);
+        assert_eq!(engine.tlc_spot_hit_test(mark).unwrap().object_id, id);
+        assert_eq!(engine.tlc_lane_guide_hit_test(guide).unwrap().object_id, id);
+        let ungrouped = document_value(&engine);
+
+        execute(
+            &mut engine,
+            json!({"type":"add-text","position":{"x":210.0,"y":220.0},"text":"control"}),
+        );
+        execute(&mut engine, json!({"type":"select-all"}));
+        let group = created_object_id(&execute(&mut engine, json!({"type":"group-selection"})));
+        assert_eq!(engine.tlc_spot_hit_test(mark).unwrap().object_id, id);
+        let grouped = document_value(&engine);
+
+        for (base, protected_id) in [(&ungrouped, &id), (&grouped, &group)] {
+            for (property, value) in [("locked", true), ("visible", false)] {
+                let mut fixture = base.clone();
+                let protected = fixture["entities"]["scene"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|object| object["id"].as_str() == Some(protected_id.as_str()))
+                    .unwrap();
+                protected[property] = json!(value);
+                let mut engine = Engine::new();
+                engine.load_document_json(&fixture.to_string()).unwrap();
+                let before = document_value(&engine);
+                let revision = engine.revision();
+                let history = engine.history_json().unwrap();
+                assert!(
+                    engine.tlc_spot_hit_test(mark).is_none(),
+                    "{kind} {property}"
+                );
+                assert!(
+                    engine.tlc_lane_guide_hit_test(guide).is_none(),
+                    "{kind} {property}"
+                );
+                assert!(
+                    engine.begin_tlc_spot_drag(mark).is_none(),
+                    "{kind} {property}"
+                );
+                assert!(engine.finish_tlc_spot_drag(dest).is_none());
+                assert_eq!(document_value(&engine), before);
+                assert_eq!(engine.revision(), revision);
+                assert_eq!(engine.history_json().unwrap(), history);
+            }
+        }
+    }
+}
+
+#[test]
+fn chromatography_hits_use_only_visible_lanes_and_marks() {
+    for (kind, marks_key, value_key) in [
+        ("tlc-plate", "spots", "rf"),
+        ("gel-plate", "bands", "value"),
+    ] {
+        let mut engine = Engine::new();
+        let id = created_object_id(&execute(
+            &mut engine,
+            json!({
+                "type": "add-shape", "kind": kind, "style": "solid", "color": "#008000",
+                "begin": { "x": 60.0, "y": 60.0 }, "end": { "x": 180.0, "y": 180.0 },
+            }),
+        ));
+        let mut fixture = document_value(&engine);
+        let shape = fixture["entities"]["scene"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|object| object["id"].as_str() == Some(&id))
+            .unwrap();
+        let payload = &mut shape["payload"];
+        let lanes = if kind == "tlc-plate" {
+            payload["lanes"].as_array_mut().unwrap()
+        } else {
+            payload["gelElectrophoresis"]["lanes"]
+                .as_array_mut()
+                .unwrap()
+        };
+        let x = |index: usize| {
+            let offset = if kind == "tlc-plate" {
+                lanes[index]["offset"].as_f64().unwrap()
+            } else {
+                (index + 1) as f64 / (lanes.len() + 1) as f64
+            };
+            60.0 + 120.0 * offset
+        };
+        let (x0, x1) = (x(0), x(1));
+        lanes[0]["visible"] = json!(false);
+        lanes[1][marks_key][0]["visible"] = json!(false);
+        let mut visible = lanes[1][marks_key][0].clone();
+        if kind == "gel-plate" {
+            visible["id"] = json!("visible_band");
+        }
+        visible["visible"] = json!(true);
+        visible[value_key] = json!(0.8);
+        lanes[1][marks_key].as_array_mut().unwrap().push(visible);
+        engine.load_document_json(&fixture.to_string()).unwrap();
+
+        let y = |value: f64| {
+            if kind == "tlc-plate" {
+                168.0 - 96.0 * value
+            } else {
+                180.0 - 120.0 * value
+            }
+        };
+        let hidden = y(if kind == "tlc-plate" { 0.15 } else { 0.5 });
+        let point = chemsema_engine::Point::new;
+        assert!(engine.tlc_spot_hit_test(point(x0, hidden)).is_none());
+        assert!(engine.tlc_lane_guide_hit_test(point(x0, 85.0)).is_none());
+        assert!(engine.begin_tlc_spot_drag(point(x1, hidden)).is_none());
+        let visible = engine.tlc_spot_hit_test(point(x1, y(0.8))).unwrap();
+        assert_eq!((visible.lane_index, visible.spot_index), (1, 1));
+        let guide = engine.tlc_lane_guide_hit_test(point(x1, 134.0)).unwrap();
+        assert_eq!(guide.lane_index, 1);
+        assert_eq!(guide.rf, 0.8);
+    }
+}
+
+#[test]
+fn chromatography_properties_apply_atomically_and_persist() {
+    for kind in ["tlc-plate", "gel-plate"] {
+        let mut engine = Engine::new();
+        let id = created_object_id(&execute(
+            &mut engine,
+            json!({
+                "type": "add-shape", "kind": kind, "style": "solid", "color": "#008000",
+                "begin": { "x": 60.0, "y": 60.0 }, "end": { "x": 180.0, "y": 180.0 },
+            }),
+        ));
+        let initial = document_value(&engine);
+        let shape = find_object(&initial, &id);
+        let payload = &shape["payload"];
+        let (mut properties, invalid_patch) = if kind == "gel-plate" {
+            let mut gel = payload["gelElectrophoresis"].clone();
+            let original_lane = gel["lanes"][0].clone();
+            gel["showScale"] = json!(true);
+            gel["endRange"] = json!(2);
+            gel["labelText"] = json!("Migration");
+            gel["lanes"] = json!([
+                original_lane,
+                {"id": "", "labelText": "Sample", "bands": [
+                    {"id": "", "value": 1.5, "width": 8, "height": 2},
+                    {"id": "", "value": 0.2, "showValue": true, "visible": false},
+                ]}
+            ]);
+            (gel, ("endRange", json!(1.0)))
+        } else {
+            let properties = json!({
+                "showOrigin": false, "showSolventFront": true,
+                "showBorders": true, "showSideTicks": false,
+                "originFraction": 0.2, "solventFrontFraction": 0.1,
+                "lanes": [
+                    payload["lanes"][0],
+                    {"offset": null, "spots": [
+                        {"rf": 0.2, "width": 5, "height": 3, "showRf": true},
+                        {"rf": 0.8, "visible": false}
+                    ]}
+                ],
+            });
+            (properties, ("originFraction", json!(1.0)))
+        };
+        let command = |properties: Value| {
+            json!({
+                "type": "set-chromatography-properties", "objectId": id, "properties": properties,
+            })
+        };
+        let marks = if kind == "gel-plate" { "bands" } else { "spots" };
+        properties["lanes"][0][marks][0]["alpha"] = json!(0.4);
+        properties["lanes"][0][marks][0]["color"] = json!("#3366cc");
+        for (key, value) in [
+            ("alpha", json!(-0.1)),
+            ("alpha", json!(1.01)),
+            ("color", json!("#gg0000")),
+        ] {
+            let mut invalid_style = properties.clone();
+            invalid_style["lanes"][0][marks][0][key] = value;
+            let revision = engine.revision();
+            assert_eq!(execute(&mut engine, command(invalid_style))["changed"], false, "{kind} {key}");
+            assert_eq!(engine.revision(), revision);
+            assert_eq!(document_value(&engine), initial);
+        }
+        let mut invalid = properties.clone();
+        invalid[invalid_patch.0] = invalid_patch.1;
+        let revision = engine.revision();
+        assert_eq!(execute(&mut engine, command(invalid))["changed"], false);
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(document_value(&engine), initial);
+
+        assert_eq!(execute(&mut engine, command(properties))["changed"], true);
+        assert_eq!(engine.revision(), revision + 1);
+        let edited = document_value(&engine);
+        let shape = find_object(&edited, &id);
+        let payload = &shape["payload"];
+        let plate = if kind == "gel-plate" { &payload["gelElectrophoresis"] } else { payload };
+        assert_eq!(plate["lanes"][0][marks][0]["alpha"], 0.4);
+        assert_eq!(plate["lanes"][0][marks][0]["color"], "#3366cc");
+        if kind == "gel-plate" {
+            let data = &payload["gelElectrophoresis"];
+            assert_eq!(data["showScale"], true);
+            assert_eq!(data["labelText"], "Migration");
+            assert_eq!(data["lanes"][1]["labelText"], "Sample");
+            let bands = &data["lanes"][1]["bands"];
+            assert_ne!(bands[0]["id"], bands[1]["id"]);
+            assert_eq!(bands[0]["width"], 8.0);
+            assert_eq!(bands[1]["visible"], false);
+            assert_eq!(
+                execute(&mut engine, command(data.clone()))["changed"],
+                false
+            );
+        } else {
+            assert_eq!(payload["showOrigin"], false);
+            let lanes = payload["lanes"].as_array().unwrap();
+            let first_offset = lanes[0]["offset"].as_f64().unwrap();
+            let second_offset = lanes[1]["offset"].as_f64().unwrap();
+            assert!((0.0..1.0).contains(&second_offset));
+            assert_ne!(first_offset, second_offset);
+            assert_eq!(lanes[1]["spots"][0]["height"], 3);
+            assert_eq!(lanes[1]["spots"][1]["rf"], 0.8);
+        }
+        assert_eq!(
+            execute(&mut engine, json!({"type": "undo"}))["changed"],
+            true
+        );
+        assert_eq!(document_value(&engine), initial);
+        assert_eq!(
+            execute(&mut engine, json!({"type": "redo"}))["changed"],
+            true
+        );
+        assert_eq!(document_value(&engine), edited);
+        let mut reopened = Engine::new();
+        reopened.load_document_json(&edited.to_string()).unwrap();
+        assert_eq!(document_value(&reopened), edited);
+    }
 }
 
 #[test]

@@ -17,6 +17,8 @@ mod import_fragments;
 mod import_geometry_constraints;
 mod import_groups;
 mod import_logical_objects;
+const LONE_PAIR_TAG: &str = "ChemSema.LonePairLink.v1";
+const SYMBOL_EFFECT_TAG: &str = "ChemSema.SymbolEffect.v1";
 mod import_nodes;
 mod import_objects;
 mod import_scaling;
@@ -27,7 +29,40 @@ mod template_library;
 mod text_runs;
 pub(crate) mod xml;
 
+// Oval and orbital axes are absolute in native documents. Convert them
+// together with their box when crossing a table page boundary.
+fn translate_cell_coordinates(object: &mut SceneObject, dx: f64, dy: f64) {
+    let kind = object.payload.extra.get("kind").and_then(Value::as_str);
+    if object.object_type == "shape" && matches!(kind, Some("circle" | "ellipse" | "orbital")) {
+        for key in ["center", "majorAxisEnd", "minorAxisEnd", "axisStart", "axisEnd"] {
+            if let Some(point) = object.payload.extra.get_mut(key).and_then(Value::as_array_mut) {
+                for (v, delta) in point.iter_mut().zip([dx, dy]) {
+                    if let Some(coord) = v.as_f64() {
+                        *v = Value::from(coord + delta);
+                    }
+                }
+            }
+        }
+        if let Some(bbox) = &mut object.payload.bbox {
+            bbox[0] += dx;
+            bbox[1] += dy;
+        }
+    } else {
+        object.transform.translate[0] += dx;
+        object.transform.translate[1] += dy;
+    }
+}
+
+pub(crate) fn normalize_tlc_spot_extent(raw: f64) -> f64 {
+    if raw.abs() > 1024.0 {
+        raw / 65536.0
+    } else {
+        raw
+    }
+}
+
 use self::colors::CdxmlColorTable;
+pub(crate) use self::export::{discard_deleted_scene_sources, retain_live_fragment_sources};
 pub use self::export::document_to_cdxml;
 use self::import_bonds::*;
 use self::import_chemical_properties::{import_chemical_properties, source_entity_map};
@@ -59,9 +94,7 @@ pub use self::template_library::{
     template_library_layout_dialog_json, template_library_layout_json,
     template_library_palette_json, TemplateGridLayout,
 };
-use self::text_runs::{
-    label_display_runs_from_source_runs, label_source_run, CdxmlFontRunState,
-};
+use self::text_runs::{label_display_runs_from_source_runs, label_source_run, CdxmlFontRunState};
 use self::xml::descendants;
 pub(crate) use self::xml::parse_xml_tree;
 pub(crate) use self::xml::XmlNode;
@@ -249,38 +282,27 @@ fn imported_document_layout(
         .and_then(|page| parse_f64(page.attr("PageOverlap")))
         .unwrap_or(0.0)
         .max(0.0);
+    let default_paper = PaperSize::default();
+    let overlap_for = |pages: u16| match drawing_space {
+        DrawingSpace::Pages => 0.0,
+        DrawingSpace::Poster => page_overlap * f64::from(pages.saturating_sub(1)),
+    };
+    let horizontal_overlap = overlap_for(width_pages);
+    let vertical_overlap = overlap_for(height_pages);
+    let page_bounds = page.and_then(|page| parse_bbox(page.attr("BoundingBox")));
     let total_width = page
         .and_then(|page| parse_f64(page.attr("Width")))
-        .or_else(|| {
-            page.and_then(|page| parse_bbox(page.attr("BoundingBox")))
-                .map(|bbox| bbox[2] - bbox[0])
-        })
-        .unwrap_or(content_page.width)
+        .or_else(|| page_bounds.map(|bbox| bbox[2] - bbox[0]))
+        .unwrap_or(default_paper.width * f64::from(width_pages) - horizontal_overlap)
         .max(1.0);
     let total_height = page
         .and_then(|page| parse_f64(page.attr("Height")))
-        .or_else(|| {
-            page.and_then(|page| parse_bbox(page.attr("BoundingBox")))
-                .map(|bbox| bbox[3] - bbox[1])
-        })
-        .unwrap_or(content_page.height)
+        .or_else(|| page_bounds.map(|bbox| bbox[3] - bbox[1]))
+        .unwrap_or(default_paper.height * f64::from(height_pages) - vertical_overlap)
         .max(1.0);
-    let paper_width = match drawing_space {
-        DrawingSpace::Pages => total_width / f64::from(width_pages),
-        DrawingSpace::Poster => {
-            (total_width + page_overlap * f64::from(width_pages.saturating_sub(1)))
-                / f64::from(width_pages)
-        }
-    }
-    .max(1.0);
-    let paper_height = match drawing_space {
-        DrawingSpace::Pages => total_height / f64::from(height_pages),
-        DrawingSpace::Poster => {
-            (total_height + page_overlap * f64::from(height_pages.saturating_sub(1)))
-                / f64::from(height_pages)
-        }
-    }
-    .max(1.0);
+    let paper_width = ((total_width + horizontal_overlap) / f64::from(width_pages)).max(1.0);
+    let paper_height = ((total_height + vertical_overlap) / f64::from(height_pages)).max(1.0);
+
     let magnification_percent = parse_f64(root.attr("Magnification"))
         .map(|value| value / 10.0)
         .filter(|value| (1.0..=999.0).contains(value))
@@ -322,9 +344,7 @@ fn imported_document_layout(
         width_pages,
         height_pages,
         auto_paginate: true,
-        page_origin: page
-            .and_then(|page| parse_bbox(page.attr("BoundingBox")))
-            .map(|bounds| [bounds[0], bounds[1]]),
+        page_origin: page_bounds.map(|bounds| [bounds[0], bounds[1]]),
         margins: defaults.print_margins,
         page_overlap: round2(page_overlap),
         print_trim_marks: page
@@ -360,8 +380,47 @@ fn imported_document_layout(
     Ok((content_page, layout))
 }
 
+// Table contents are associated with their cell page before scene import.
+// Give anonymous or reused page IDs a stable identity in both the native
+// table and its retained source tree. Never renumber the contents themselves.
+fn normalize_table_page_ids(root: &mut XmlNode) -> Result<(), String> {
+    fn visit(
+        node: &mut XmlNode,
+        reserved: &mut BTreeSet<u32>,
+        seen: &mut BTreeSet<u32>,
+        next: &mut u32,
+    ) -> Result<(), String> {
+        let table = node.is("table");
+        for child in &mut node.children {
+            if table && child.is("page") {
+                let id = child.attr("id").and_then(|id| id.parse::<u32>().ok());
+                if !id.is_some_and(|id| id != 0 && seen.insert(id)) {
+                    while !reserved.insert(*next) {
+                        *next = next.checked_add(1).ok_or("no free CDXML table page ID")?;
+                    }
+                    seen.insert(*next);
+                    child.attrs.insert("id".into(), next.to_string());
+                }
+            }
+            if !child.children.is_empty() {
+                visit(child, reserved, seen, next)?;
+            }
+        }
+        Ok(())
+    }
+    let nodes = descendants(root);
+    if !nodes.iter().any(|node| node.is("table")) {
+        return Ok(());
+    }
+    let mut reserved = nodes.into_iter()
+        .filter_map(|node| node.attr("id")?.parse::<u32>().ok())
+        .collect();
+    visit(root, &mut reserved, &mut BTreeSet::new(), &mut 1)
+}
+
 pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSemaDocument, String> {
     let mut root = parse_xml_tree(cdxml)?;
+    normalize_table_page_ids(&mut root)?;
     normalize_repeated_text_objects(&mut root)?;
     validate_external_connection_values(&root)?;
     validate_bio_shape_nodes(&root)?;
@@ -371,22 +430,30 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
     let fonts = cdxml_font_table(&root);
     let mut represented_atom_attributes = BTreeMap::<String, BTreeSet<String>>::new();
     for owner in descendants(&root) {
-        let chemistry = owner.attr("SymbolType")
+        let chemistry = owner
+            .attr("SymbolType")
             .and_then(cdxml_symbol_kind)
             .and_then(crate::electron_symbol_chemistry);
         for reference in owner.direct_children("represent") {
-            let (Some(object_id), Some(attribute)) = (reference.attr("object"), reference.attr("attribute")) else {
+            let (Some(object_id), Some(attribute)) =
+                (reference.attr("object"), reference.attr("attribute"))
+            else {
                 continue;
             };
             let attribute = attribute.trim().to_ascii_lowercase();
-            if !matches!(attribute.as_str(), "charge" | "radical") { continue; }
-            let represented = represented_atom_attributes.entry(object_id.to_string()).or_default();
+            if !matches!(attribute.as_str(), "charge" | "radical") {
+                continue;
+            }
+            let represented = represented_atom_attributes
+                .entry(object_id.to_string())
+                .or_default();
             // A compound electron symbol can visually represent both fields
             // through one CDXML link. Use the shared symbol chemistry before
             // deciding whether an additional automatic atom label is needed.
             for candidate in ["charge", "radical"] {
                 if attribute == candidate
-                    || chemistry.is_some_and(|value| value.represents_attribute(&attribute, candidate))
+                    || chemistry
+                        .is_some_and(|value| value.represents_attribute(&attribute, candidate))
                 {
                     represented.insert(candidate.to_string());
                 }
@@ -397,6 +464,26 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
     let mut resources = BTreeMap::new();
     let mut objects = Vec::new();
 
+    // Keep an inherited hide on the parent when the original group is intact.
+    // After a ChemDraw round trip the only surviving flags can be on n and b.
+    fn collect_inherited_hides<'a>(
+        node: &'a XmlNode,
+        hidden: bool,
+        inherited: &mut BTreeSet<&'a str>,
+    ) {
+        if node.is("fragment") {
+            if let Some(id) = node.attr("id").filter(|_| hidden) {
+                inherited.insert(id);
+            }
+            return;
+        }
+        let hidden = hidden || (node.is("group") && !cdxml_object_visible(node));
+        for child in &node.children {
+            collect_inherited_hides(child, hidden, inherited);
+        }
+    }
+    let mut inherited_hides = BTreeSet::new();
+    collect_inherited_hides(&root, false, &mut inherited_hides);
     let fragments = display_fragments(&root);
     let collapsed_wrapper_positions =
         cdxml_collapsed_wrapper_position_overrides(&root, defaults.bond_length)?;
@@ -406,6 +493,8 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
         .collect();
     let bonded_node_ids = cdxml_bonded_node_ids(&root);
     let mut molecule_index = 1usize;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let mut pending_labels = 0;
     for fragment in &fragments {
         let mut node_positions = cdxml_fragment_node_positions(fragment, defaults.bond_length)?;
         if let Some(fragment_id) = fragment.attr("id") {
@@ -424,6 +513,14 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
         else {
             continue;
         };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        crate::glyph_kernel::prepare_label_heap(
+            &mut pending_labels,
+            fragment
+                .direct_children("n")
+                .filter(|node| node.direct_children("t").next().is_some())
+                .count(),
+        );
         let Some(resource) = normalize_fragment(
             fragment,
             bbox,
@@ -436,8 +533,26 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
         else {
             continue;
         };
+        let parts_hidden = fragment.direct_children("n").next().is_some()
+            && fragment.direct_children("n").chain(fragment.direct_children("b"))
+                .all(|part| !cdxml_object_visible(part));
+        let inherited = fragment.attr("id").is_some_and(|id| inherited_hides.contains(id));
+        let fragment_visible = cdxml_object_visible(fragment) && (inherited || !parts_hidden);
         for component in split_cdxml_fragment_components(resource, bbox) {
             let resource_id = format!("mol_{:03}", molecule_index);
+            // Preserve the authored origin even when an invalid coordinate
+            // was read as zero. Hit testing must still include those nodes.
+            let mut left = 0.0_f64;
+            let mut top = 0.0_f64;
+            let mut right = component.bbox_abs[2] - component.bbox_abs[0];
+            let mut bottom = component.bbox_abs[3] - component.bbox_abs[1];
+            for node in &component.fragment.nodes {
+                let point = node.point();
+                left = left.min(point.x);
+                top = top.min(point.y);
+                right = right.max(point.x);
+                bottom = bottom.max(point.y);
+            }
             let component_meta = cdxml_fragment_component_meta(
                 fragment.attr("id"),
                 component.component_index,
@@ -448,7 +563,7 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
                 Resource {
                     resource_type: "molecule_fragment2d".to_string(),
                     encoding: "chemsema.molecule.fragment2d".to_string(),
-                    data: ResourceData::Fragment(component.fragment),
+                    data: ResourceData::fragment(component.fragment),
                     meta: component_meta.clone(),
                 },
             );
@@ -456,7 +571,7 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
                 id: format!("obj_mol_{:03}", molecule_index),
                 object_type: "molecule".to_string(),
                 name: format!("molecule {}", molecule_index),
-                visible: true,
+                visible: fragment_visible,
                 locked: false,
                 z_index: parse_i32(fragment.attr("Z")).unwrap_or(10),
                 transform: Transform {
@@ -470,10 +585,10 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
                 payload: ObjectPayload {
                     resource_ref: Some(resource_id),
                     bbox: Some([
-                        0.0,
-                        0.0,
-                        round2(component.bbox_abs[2] - component.bbox_abs[0]),
-                        round2(component.bbox_abs[3] - component.bbox_abs[1]),
+                        round2(left),
+                        round2(top),
+                        round2(right - left),
+                        round2(bottom - top),
                     ]),
                     spectrum: None,
                     geometry: None,
@@ -490,7 +605,7 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
             molecule_index += 1;
         }
     }
-    let generic_root = root_without_plasmid_maps(&root);
+    let generic_root = generic_scene_import_root(&root);
     append_line_objects(&generic_root, &mut objects, &mut styles, defaults, &colors);
     append_curve_objects(&generic_root, &mut objects, &mut styles, defaults, &colors);
     append_shape_objects(&generic_root, &mut objects, &mut styles, defaults, &colors);
@@ -543,8 +658,15 @@ pub fn parse_cdxml_document(cdxml: &str, title: Option<&str>) -> Result<ChemSema
         import_reactions_and_stoichiometry_grids(&root, &mut objects, defaults, &colors, &fonts);
     let (chemical_properties, chemical_property_links) =
         import_chemical_properties(&root, &objects, &resources);
-    let logical_objects =
+    let mut logical_objects =
         import_logical_objects(&root, &objects, &resources, &reaction_schemes, &colors);
+    import_logical_objects::restore_lone_pair_links(
+        &root,
+        &mut logical_objects,
+        &mut objects,
+        &resources,
+    );
+    import_logical_objects::restore_symbol_effects(&mut logical_objects, &objects, &mut resources);
     apply_cdxml_groups(&root, &mut objects);
     let label_style = imported_document_text_style(
         defaults.label_font,
@@ -843,7 +965,7 @@ fn restore_authored_multiline_character_attachment_geometry(document: &mut ChemS
                 crate::GlyphClipProfile::from_margin_width(margin_width),
             );
             label.glyph_polygons = geometry.glyph_polygons;
-            label.glyph_clip_polygons = geometry.clip_polygons;
+            label.glyph_clip_polygons = geometry.clip_polygons.into();
             label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
         }
     }
@@ -865,22 +987,76 @@ struct CdxmlFragmentComponent {
     component_count: usize,
 }
 
-fn root_without_plasmid_maps(root: &XmlNode) -> XmlNode {
+fn generic_scene_import_root(root: &XmlNode) -> XmlNode {
     let mut copy = root.clone();
-    remove_plasmid_map_children(&mut copy);
+    remove_specialized_scene_children(&mut copy);
     copy
 }
 
-fn remove_plasmid_map_children(node: &mut XmlNode) {
-    node.children.retain(|child| !child.is("plasmidmap"));
+fn remove_specialized_scene_children(node: &mut XmlNode) {
+    let gel_owner = node.is("gepplate") || node.is("gepband");
+    node.children.retain(|child| {
+        // ChemDraw stores gel-band labels and leaders as generated caches beside
+        // the editable lane and band parameters. The gel renderer draws the
+        // visible label and leader from those parameters.
+        let generated_gel_marker = gel_owner
+            && child.is("marker")
+            && child
+                .attr("Name")
+                .is_some_and(|name| name.eq_ignore_ascii_case("marker"))
+            && child
+                .attr("TagType")
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("unknown"))
+            && child
+                .children
+                .iter()
+                .all(|part| part.is("t") || part.is("arrow"));
+        !child.is("plasmidmap") && !generated_gel_marker
+    });
     for child in &mut node.children {
-        remove_plasmid_map_children(child);
+        remove_specialized_scene_children(child);
     }
 }
 
 #[cfg(test)]
 mod interchange_tests {
     use super::*;
+
+    #[test]
+    fn legacy_page_reopens_with_the_same_on_paper_positions() {
+        let source = r#"<CDXML CreationProgram="ChemSema" BondLength="30"
+          BoundingBox="-300 -400 295.276 441.89">
+          <page id="1" BoundingBox="-300 -400 295.276 441.89"
+            Width="595.276" Height="841.89" WidthPages="1" HeightPages="1">
+            <fragment id="2"><n id="3" p="-100 -80" Element="8"/>
+              <n id="4" p="-70 -80"/><b id="5" B="3" E="4"/></fragment>
+            <arrow id="6" Tail3D="-60 -50 0" Head3D="20 -50 0" ArrowheadHead="Full"/>
+          </page></CDXML>"#;
+        let doc = parse_cdxml_document(source, None).unwrap();
+        let original = serde_json::to_string(&doc).unwrap();
+        for xml in [
+            document_to_cdxml(&doc),
+            crate::cdx_to_cdxml(&crate::document_to_cdx(&doc).unwrap()).unwrap(),
+        ] {
+            let reopened = parse_cdxml_document(&xml, None).unwrap();
+            assert_eq!(reopened.document.layout.page_origin, Some([0.0, 0.0]));
+            let entry = reopened.editable_fragment().unwrap();
+            let node = entry
+                .fragment
+                .nodes
+                .iter()
+                .find(|n| n.atomic_number == 8)
+                .unwrap();
+            assert_eq!(
+                entry.world_point_for_node(node),
+                crate::Point::new(200.0, 320.0)
+            );
+            assert!(xml.contains(r#"Tail3D="240 350 0""#), "{xml}");
+            assert!(xml.contains(r#"Head3D="320 350 0""#), "{xml}");
+        }
+        assert_eq!(serde_json::to_string(&doc).unwrap(), original);
+    }
+
 
     #[test]
     fn carbon_labels_follow_explicit_valence_and_atom_annotation_rules() {
@@ -1635,12 +1811,17 @@ mod interchange_tests {
             ("word ", "normal"),
             ("123", "normal"),
         ] {
-            let source = format!(r#"<CDXML><fonttable><font id="3" name="Arial"/></fonttable><page id="1"><t id="2" p="20 20"><s font="3" size="10" face="0">{prefix}</s><s size="10" face="97">2</s><s size="10" face="0">X</s></t></page></CDXML>"#);
+            let source = format!(
+                r#"<CDXML><fonttable><font id="3" name="Arial"/></fonttable><page id="1"><t id="2" p="20 20"><s font="3" size="10" face="0">{prefix}</s><s size="10" face="97">2</s><s size="10" face="0">X</s></t></page></CDXML>"#
+            );
             let document = parse_cdxml_document(&source, None).expect("caption parses");
-            let caption = document.scene_objects().into_iter()
+            let caption = document
+                .scene_objects()
+                .into_iter()
                 .find(|object| object.kind() == crate::SceneObjectKind::Text)
                 .expect("caption");
-            let runs: Vec<LabelRun> = serde_json::from_value(caption.payload.extra["runs"].clone()).unwrap();
+            let runs: Vec<LabelRun> =
+                serde_json::from_value(caption.payload.extra["runs"].clone()).unwrap();
             assert_eq!(runs.len(), 3, "{prefix}");
             assert_eq!(runs[0].text, prefix);
             assert_eq!(runs[0].script.as_deref(), Some("normal"));
@@ -1657,13 +1838,22 @@ mod interchange_tests {
     fn compound_electron_symbols_do_not_duplicate_an_automatic_carbon_label() {
         for (symbol, charge) in [("RadicalCation", 1), ("RadicalAnion", -1)] {
             for attribute in ["Charge", "Radical"] {
-                let source = format!(r#"<CDXML><page id="1"><fragment id="2"><n id="3" p="20 20" Charge="{charge}" Radical="Doublet"/><n id="4" p="40 20"/><b id="5" B="3" E="4"/></fragment><graphic id="6" GraphicType="Symbol" SymbolType="{symbol}" BoundingBox="22 20 26 20"><represent object="3" attribute="{attribute}"/></graphic></page></CDXML>"#);
+                let source = format!(
+                    r#"<CDXML><page id="1"><fragment id="2"><n id="3" p="20 20" Charge="{charge}" Radical="Doublet"/><n id="4" p="40 20"/><b id="5" B="3" E="4"/></fragment><graphic id="6" GraphicType="Symbol" SymbolType="{symbol}" BoundingBox="22 20 26 20"><represent object="3" attribute="{attribute}"/></graphic></page></CDXML>"#
+                );
                 let document = parse_cdxml_document(&source, None).unwrap();
-                let node = document.resources.values()
+                let node = document
+                    .resources
+                    .values()
                     .filter_map(|resource| resource.data.as_fragment())
                     .flat_map(|fragment| &fragment.nodes)
-                    .find(|node| node.id == "3").unwrap();
-                assert!(node.label.is_none(), "{symbol}/{attribute}: {:?}", node.label);
+                    .find(|node| node.id == "3")
+                    .unwrap();
+                assert!(
+                    node.label.is_none(),
+                    "{symbol}/{attribute}: {:?}",
+                    node.label
+                );
                 assert_eq!(node.charge, charge);
                 assert_eq!(crate::node_radical_count(node), 1);
             }
@@ -1671,18 +1861,26 @@ mod interchange_tests {
         // A charge-only symbol does not represent the separate radical.
         let source = r#"<CDXML><page id="1"><fragment id="2"><n id="3" p="20 20" Charge="1" Radical="Doublet"/><n id="4" p="40 20"/><b id="5" B="3" E="4"/></fragment><graphic id="6" GraphicType="Symbol" SymbolType="Plus" BoundingBox="22 20 26 20"><represent object="3" attribute="Charge"/></graphic></page></CDXML>"#;
         let document = parse_cdxml_document(source, None).unwrap();
-        let node = document.resources.values()
+        let node = document
+            .resources
+            .values()
             .filter_map(|resource| resource.data.as_fragment())
             .flat_map(|fragment| &fragment.nodes)
-            .find(|node| node.id == "3").unwrap();
-        assert!(node.label.as_ref().is_some_and(|label| label.text.contains('•')));
+            .find(|node| node.id == "3")
+            .unwrap();
+        assert!(node
+            .label
+            .as_ref()
+            .is_some_and(|label| label.text.contains('•')));
     }
 
     #[test]
     fn independent_captions_inside_fragments_survive_without_duplicating_atom_labels() {
         let source = r#"<CDXML><page id="1"><fragment id="2"><n id="3" p="20 20" Element="8"><t id="4" p="16 24"><s>O</s></t></n><n id="5" p="40 20"/><b id="6" B="3" E="5"/><t id="7" p="50 24"><s>+</s></t><group id="8"><t id="9" p="60 24"><s>caption</s></t></group></fragment></page></CDXML>"#;
         let document = parse_cdxml_document(source, None).unwrap();
-        let texts = document.scene_objects().into_iter()
+        let texts = document
+            .scene_objects()
+            .into_iter()
             .filter(|object| object.kind() == crate::SceneObjectKind::Text)
             .map(|object| object.payload.extra["text"].as_str().unwrap().to_string())
             .collect::<Vec<_>>();
@@ -1690,13 +1888,28 @@ mod interchange_tests {
         let exported = document_to_cdxml(&document);
         let tree = parse_xml_tree(&exported).unwrap();
         for expected in ["O", "+", "caption"] {
-            assert_eq!(descendants(&tree).into_iter()
-                .filter(|node| node.is("t") && node.direct_children("s")
-                    .map(|run| run.full_text()).collect::<String>() == expected).count(), 1,
-                "{expected}: {exported}");
+            assert_eq!(
+                descendants(&tree)
+                    .into_iter()
+                    .filter(|node| node.is("t")
+                        && node
+                            .direct_children("s")
+                            .map(|run| run.full_text())
+                            .collect::<String>()
+                            == expected)
+                    .count(),
+                1,
+                "{expected}: {exported}"
+            );
         }
         let reopened = parse_cdxml_document(&exported, None).unwrap();
-        assert_eq!(reopened.scene_objects().into_iter()
-            .filter(|object| object.kind() == crate::SceneObjectKind::Text).count(), 2);
+        assert_eq!(
+            reopened
+                .scene_objects()
+                .into_iter()
+                .filter(|object| object.kind() == crate::SceneObjectKind::Text)
+                .count(),
+            2
+        );
     }
 }

@@ -140,7 +140,7 @@ pub(in crate::cdxml) fn append_embedded_image_objects(
                 "embedded object"
             }
             .to_string(),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(0),
             transform: Transform {

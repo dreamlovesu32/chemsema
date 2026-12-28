@@ -229,6 +229,76 @@ fn cdxml_and_cdx_roundtrips_preserve_their_defined_spectrum_storage_rules() {
 }
 
 #[test]
+fn spectrum_axis_edit_is_one_reversible_history_entry() {
+    let mut engine = Engine::new();
+    engine.load_cdxml_document(SPECTRUM_CDXML).unwrap();
+    let initial = engine.document_json().unwrap();
+    let object = spectrum_object(&engine.state().document);
+    let id = object.id.clone();
+    let mut data = object.payload.spectrum.clone().unwrap();
+    data.x_low -= 1.0;
+    data.x_axis_label = "Chemical shift".to_string();
+    let command = json!({"type": "set-spectrum-data", "objectId": id, "spectrum": data});
+    let revision = engine.revision();
+
+    assert_eq!(execute(&mut engine, command.clone())["changed"], true);
+    assert_eq!(engine.revision(), revision + 1);
+    let changed = engine.document_json().unwrap();
+    assert_ne!(changed, initial);
+    assert_eq!(execute(&mut engine, command)["changed"], false);
+    assert_eq!(engine.revision(), revision + 1);
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), initial);
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), changed);
+}
+
+#[test]
+fn spectrum_axes_preserve_samples_and_reject_degenerate_calibration() {
+    let mut engine = Engine::new();
+    engine.load_cdxml_document(SPECTRUM_CDXML).unwrap();
+    let initial = engine.document_json().unwrap();
+    let object = spectrum_object(&engine.state().document);
+    let id = object.id.clone();
+    let original = object.payload.spectrum.clone().unwrap();
+    let axes = json!({
+        "xLow": 9.5, "xSpacing": -0.5, "xType": "parts-per-million", "xAxisLabel": "Shift",
+        "yLow": 0.3, "yScale": 1.2, "yType": "arbitrary-units", "yAxisLabel": "Signal",
+    });
+    let command = |axes| json!({"type": "set-spectrum-axes", "objectId": id, "axes": axes});
+    let revision = engine.revision();
+    for (field, invalid_value) in [("xSpacing", 0.0), ("yScale", 0.0), ("xSpacing", 1.0e308)] {
+        let mut invalid_axes = axes.clone();
+        invalid_axes[field] = json!(invalid_value);
+        assert_eq!(
+            execute(&mut engine, command(invalid_axes))["changed"],
+            false
+        );
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(engine.document_json().unwrap(), initial);
+    }
+
+    assert_eq!(execute(&mut engine, command(axes.clone()))["changed"], true);
+    assert_eq!(execute(&mut engine, command(axes))["changed"], false);
+    assert_eq!(engine.revision(), revision + 1);
+    let edited = spectrum_object(&engine.state().document)
+        .payload
+        .spectrum
+        .as_ref()
+        .unwrap();
+    assert_eq!(edited.class, original.class);
+    assert_eq!(edited.data_points, original.data_points);
+    assert_eq!(edited.x_low, 9.5);
+    assert_eq!(edited.x_spacing, -0.5);
+    assert_eq!(edited.y_axis_label, "Signal");
+    let changed = engine.document_json().unwrap();
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), initial);
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), changed);
+}
+
+#[test]
 fn native_spectrum_supports_data_edit_move_resize_color_line_width_copy_and_delete() {
     let mut engine = Engine::new();
     engine
@@ -418,9 +488,10 @@ fn chemdraw_atom_assignment_is_one_native_editable_field_without_duplicate_text(
         .fragment
         .nodes[0]
         .nmr_assignments[0];
+    assert_eq!(cdx_assignment.label.text, "0.91");
     assert_eq!(cdx_assignment.shift_ppm, 0.91);
-    assert_eq!(cdx_assignment.range_low_ppm, 0.91);
-    assert_eq!(cdx_assignment.range_high_ppm, 0.91);
+    assert_eq!(cdx_assignment.range_low_ppm, assignment.range_low_ppm);
+    assert_eq!(cdx_assignment.range_high_ppm, assignment.range_high_ppm);
     assert_eq!(cdx_assignment.quality, NmrAssignmentQuality::Good);
 }
 

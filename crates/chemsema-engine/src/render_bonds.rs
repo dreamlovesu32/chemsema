@@ -505,6 +505,59 @@ fn render_double_bond(
 ) {
     let side_mode = bond.double.as_ref().map(|double| double.placement);
 
+    if bond.has_unknown_alkene_stereo() {
+        // Cross the two rails within the normal double-bond footprint.
+        // Only the endpoints on the atom axis join the adjacent bonds.
+        let (left, right) = match side_mode {
+            Some(DoubleBondPlacement::Left) => (0.0, 1.0),
+            Some(DoubleBondPlacement::Right) => (0.0, -1.0),
+            _ => (-0.5, 0.5),
+        };
+        let weight = |lane: f64| {
+            if lane == 0.0 {
+                bond.line_weights.main
+            } else {
+                outer_line_weight(bond, lane.signum())
+            }
+        };
+        let gap = double_bond_center_distance_for_bond_weights(
+            bond, actual_start, actual_end, stroke_width, weight(left), weight(right),
+        );
+        let (nx, ny) = unit_normal(actual_start, actual_end);
+        let shift = |point: Point, lane: f64| {
+            Point::new(point.x + nx * gap * lane, point.y + ny * gap * lane)
+        };
+        for (from, to) in [(left, right), (right, left)] {
+            render_fragment_line_with_profiles(
+                out,
+                document,
+                object,
+                contact_kernel,
+                bonds,
+                node_map,
+                bond,
+                shift(actual_start, from),
+                shift(actual_end, to),
+                begin_box,
+                end_box,
+                false,
+                stroke,
+                stroke_width,
+                BondLinePattern::Solid,
+                Vec::new(),
+                weight(from),
+                object_id.clone(),
+                true,
+                from == 0.0,
+                to == 0.0,
+                false,
+                None,
+                None,
+            );
+        }
+        return;
+    }
+
     match side_mode {
         Some(DoubleBondPlacement::Left) | Some(DoubleBondPlacement::Right) => {
             let side = if side_mode == Some(DoubleBondPlacement::Left) {

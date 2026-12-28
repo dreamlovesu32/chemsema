@@ -245,7 +245,7 @@ impl Engine {
             Resource {
                 resource_type: "molecule_fragment2d".to_string(),
                 encoding: "chemsema.molecule.fragment2d".to_string(),
-                data: ResourceData::Fragment(fragment),
+                data: ResourceData::fragment(fragment),
                 meta: Value::Null,
             },
         );
@@ -485,7 +485,7 @@ fn assignment_label(
         line_height_mode: "auto".to_string(),
         line_advances: Vec::new(),
         glyph_polygons: Vec::new(),
-        glyph_clip_polygons: Vec::new(),
+        glyph_clip_polygons: Default::default(),
         glyph_clip_polygon_owners: Vec::new(),
         box_value: None,
         meta: json!({"interpretChemically": false}),

@@ -22,7 +22,10 @@ pub(super) fn cdxml_node_label_interpret_chemically(label: &NodeLabel) -> bool {
         .any(|run| run.script.as_deref() == Some("chemical"))
 }
 
-pub(super) fn cdxml_node_num_hydrogens_for_export(node: &Node) -> Option<u8> {
+pub(super) fn cdxml_node_num_hydrogens_for_export(
+    node: &Node,
+    fragment: &MoleculeFragment,
+) -> Option<u8> {
     if let Some(value) = crate::node_user_num_hydrogens_override(node) {
         return Some(value);
     }
@@ -33,7 +36,30 @@ pub(super) fn cdxml_node_num_hydrogens_for_export(node: &Node) -> Option<u8> {
     {
         return Some(value.min(u64::from(u8::MAX)) as u8);
     }
-    (node.num_hydrogens > 0).then_some(node.num_hydrogens)
+    // Omitting zero lets readers infer a hydride for a free group 1 or 2 atom.
+    // Do not change valence inference at bonded sites or on query nodes.
+    if matches!(
+        node.atomic_number,
+        3 | 4 | 11 | 12 | 19 | 20 | 37 | 38 | 55 | 56
+    ) && node.charge == 0
+        && !node.is_placeholder
+        && node.external_connection.is_none()
+        && node.atom_properties.element_list.is_empty()
+        && node.atom_properties.generic_list.is_empty()
+        && node
+            .meta
+            .pointer("/import/cdxml/implicitHydrogens")
+            .and_then(Value::as_str)
+            .is_none()
+        && !fragment
+            .bonds
+            .iter()
+            .any(|bond| bond.begin == node.id || bond.end == node.id)
+    {
+        return Some(node.num_hydrogens);
+    }
+    // Readers may otherwise infer another hydrogen on an isolated H atom.
+    (node.atomic_number == 1 || node.num_hydrogens > 0).then_some(node.num_hydrogens)
 }
 
 pub(super) fn cdxml_label_line_starts(authored_text: &str) -> Option<String> {

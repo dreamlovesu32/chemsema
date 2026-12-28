@@ -288,7 +288,10 @@ pub(super) fn scene_object_selection_bounds(
             .or_else(|| shape_object_selection_bounds(object))
             .or_else(|| object_bbox_selection_bounds(object));
     }
-    if matches!(object.object_type.as_str(), "image" | "spectrum" | "table") {
+    if matches!(
+        object.object_type.as_str(),
+        "image" | "spectrum" | "table" | "stoichiometry-grid"
+    ) {
         return object_bbox_selection_bounds(object);
     }
     if matches!(

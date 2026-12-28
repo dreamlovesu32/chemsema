@@ -188,6 +188,7 @@ pub(crate) fn render_stoichiometry_grid_object(
             object,
             center_x,
             ty + header_height * 0.55,
+            component.width,
             title,
             false,
             "middle",
@@ -216,6 +217,7 @@ pub(crate) fn render_stoichiometry_grid_object(
             object,
             tx + grid.style.margin_width,
             y + row.height * 0.55,
+            label_width,
             &row.label,
             false,
             "start",
@@ -234,6 +236,24 @@ pub(crate) fn render_stoichiometry_grid_object(
                 } else {
                     datum.value.display.as_str()
                 };
+                // Keep the original quantity for editing and exchange. Imported
+                // computed cells use the same precision on canvas as native ones.
+                let compact = if datum.origin == crate::StoichiometryValueOrigin::Imported
+                    && !datum.is_edited
+                    && datum.value.unit.is_some()
+                    && !datum.is_read_only
+                {
+                    datum
+                        .value
+                        .canonical
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(crate::stoichiometry::grid_number_display)
+                } else {
+                    None
+                };
+                let text = compact.as_deref().unwrap_or(text);
                 let rendered = match datum.value.unit.as_deref() {
                     Some(unit) if !unit.is_empty() && !text.is_empty() => {
                         format!("{text} {unit}")
@@ -245,6 +265,7 @@ pub(crate) fn render_stoichiometry_grid_object(
                     object,
                     cell_x + component.width * 0.5,
                     y + row.height * 0.55,
+                    component.width,
                     &rendered,
                     datum.is_edited || datum.origin == crate::StoichiometryValueOrigin::Authored,
                     "middle",
@@ -289,6 +310,7 @@ fn push_stoichiometry_text(
     object: &SceneObject,
     x: f64,
     y: f64,
+    width: f64,
     text: &str,
     bold: bool,
     anchor: &str,
@@ -297,6 +319,29 @@ fn push_stoichiometry_text(
     if text.is_empty() {
         return;
     }
+    let mut runs = vec![crate::LabelRun {
+        text: text.to_string(),
+        font_family: Some(grid.style.label_font.clone()),
+        font_size: Some(grid.style.label_size),
+        fill: Some(grid.style.color.clone()),
+        font_weight: Some(if bold { 700 } else { 400 }),
+        font_style: Some("normal".to_string()),
+        underline: Some(false),
+        outline: Some(false),
+        shadow: Some(false),
+        script: Some("normal".to_string()),
+    }];
+    let size = grid.style.label_size;
+    let (advance, ink) =
+        crate::shared_text_advance_and_ink_bounds(text, &runs, size, Some(&grid.style.label_font));
+    let extent = advance.max(ink[2]) - ink[0].min(0.0);
+    let available = (width - 2.0 * grid.style.margin_width).max(1.0);
+    let font_size = if extent > available {
+        size * available / extent
+    } else {
+        size
+    };
+    runs[0].font_size = Some(font_size);
     out.push(RenderPrimitive::Text {
         role: RenderRole::DocumentText,
         object_id: Some(object.id.clone()),
@@ -307,25 +352,14 @@ fn push_stoichiometry_text(
         baseline_offset: None,
         dominant_baseline: Some("central".to_string()),
         text: text.to_string(),
-        font_size: grid.style.label_size,
+        font_size,
         font_family: Some(grid.style.label_font.clone()),
         fill: Some(grid.style.color.clone()),
         text_anchor: Some(anchor.to_string()),
         line_height: None,
         preserve_lines: false,
         box_width: None,
-        runs: vec![crate::LabelRun {
-            text: text.to_string(),
-            font_family: Some(grid.style.label_font.clone()),
-            font_size: Some(grid.style.label_size),
-            fill: Some(grid.style.color.clone()),
-            font_weight: Some(if bold { 700 } else { 400 }),
-            font_style: Some("normal".to_string()),
-            underline: Some(false),
-            outline: Some(false),
-            shadow: Some(false),
-            script: Some("normal".to_string()),
-        }],
+        runs,
         rotate: 0.0,
         rotate_center: None,
     });
@@ -599,10 +633,11 @@ pub(super) fn render_gel_electrophoresis_object(
     let corners = gel
         .corners
         .unwrap_or([[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]);
-    let plate_points = corners
+    let native_contour = gel.uses_mass_scale();
+    let plate_points = gel_plate_outline(gel, corners, width, height)
         .into_iter()
         .map(|point| {
-            crate::rotate_point_around(Point::new(tx + point[0], ty + point[1]), center, rotate)
+            crate::rotate_point_around(Point::new(tx + point.x, ty + point.y), center, rotate)
         })
         .collect::<Vec<_>>();
     if gel.show_borders {
@@ -622,12 +657,14 @@ pub(super) fn render_gel_electrophoresis_object(
         });
     }
     let lanes = &gel.lanes;
-    let range = gel.end_range - gel.start_range;
+    let Some(axis) = crate::gel_electrophoresis::GelAxisLayout::new(gel, ty, height) else {
+        return;
+    };
     for (lane_index, lane) in lanes.iter().enumerate() {
         if !lane.visible {
             continue;
         }
-        let lane_x = tx + width * (lane_index as f64 + 1.0) / (lanes.len() as f64 + 1.0);
+        let lane_x = tx + gel.lane_center(width, lane_index);
         if !lane.label_text.is_empty() {
             let label_point = crate::rotate_point_around(
                 Point::new(lane_x, ty - gel.margin_width.max(2.0)),
@@ -657,14 +694,9 @@ pub(super) fn render_gel_electrophoresis_object(
             });
         }
         for band in lane.bands.iter().filter(|band| band.visible) {
-            let fraction = ((band.value - gel.start_range) / range).clamp(0.0, 1.0);
-            let band_y = match gel.unit_id {
-                0..=2 => ty + height * (1.0 - fraction),
-                3 => ty + height * fraction,
-                _ => continue,
-            };
-            let half_width = band.width.min(width / (lanes.len() as f64 + 1.0)) * 0.5;
-            let half_height = band.height.min(height) * 0.5;
+            let band_y = axis.band_y(band.value);
+            let (band_width, band_height) = gel.band_size(band, width, height);
+            let (half_width, half_height) = (band_width * 0.5, band_height * 0.5);
             let radius = match band.curve_type {
                 0 => 0.0,
                 128 => half_height.min(half_width),
@@ -674,7 +706,10 @@ pub(super) fn render_gel_electrophoresis_object(
             let right = lane_x + half_width;
             let top = band_y - half_height;
             let bottom = band_y + half_height;
-            let d = format!(
+            let d = if native_contour {
+                gel_band_capsule(left, top, right, bottom)
+            } else {
+                format!(
                 "M {:.4} {:.4} Q {:.4} {:.4} {:.4} {:.4} L {:.4} {:.4} Q {:.4} {:.4} {:.4} {:.4} L {:.4} {:.4} Q {:.4} {:.4} {:.4} {:.4} L {:.4} {:.4} Q {:.4} {:.4} {:.4} {:.4} Z",
                 left + radius, top,
                 left, top, left, top + radius,
@@ -684,55 +719,128 @@ pub(super) fn render_gel_electrophoresis_object(
                 right, bottom, right, bottom - radius,
                 right, top + radius,
                 right, top, right - radius, top,
-            );
-            out.push(RenderPrimitive::FilledPath {
-                role: RenderRole::DocumentGraphic,
-                object_id: Some(object.id.clone()),
-                node_id: None,
-                bond_id: None,
-                d,
-                points: vec![
-                    Point::new(left, top),
-                    Point::new(right, top),
-                    Point::new(right, bottom),
-                    Point::new(left, bottom),
-                ],
-                fill: color_with_alpha(&band.color, band.alpha),
-                fill_rule: None,
-                clip_path_d: None,
-                clip_rule: None,
-                rotate,
-                rotate_center: Some(center),
-            });
-            if band.show_value {
-                let value_point = crate::rotate_point_around(
-                    Point::new(right + gel.margin_width, band_y),
-                    center,
+            )
+            };
+            let points = vec![
+                Point::new(left, top),
+                Point::new(right, top),
+                Point::new(right, bottom),
+                Point::new(left, bottom),
+            ];
+            if native_contour && band.curve_type == 0 {
+                out.push(RenderPrimitive::Path {
+                    role: RenderRole::DocumentGraphic,
+                    object_id: Some(object.id.clone()),
+                    bond_id: None,
+                    d,
+                    points,
+                    stroke: band.color.clone(),
+                    stroke_width,
+                    dash_array: Vec::new(),
+                    line_cap: None,
+                    line_join: None,
                     rotate,
-                );
-                out.push(RenderPrimitive::Text {
-                    role: RenderRole::DocumentText,
+                    rotate_center: Some(center),
+                });
+            } else {
+                out.push(RenderPrimitive::FilledPath {
+                    role: RenderRole::DocumentGraphic,
                     object_id: Some(object.id.clone()),
                     node_id: None,
                     bond_id: None,
-                    x: value_point.x,
-                    y: value_point.y,
-                    baseline_offset: None,
-                    dominant_baseline: Some("central".to_string()),
-                    text: crate::round2(band.value).to_string(),
-                    font_size: gel.label_size,
-                    font_family: Some("Arial".to_string()),
-                    fill: Some(stroke.clone()),
-                    text_anchor: Some("start".to_string()),
-                    line_height: None,
-                    preserve_lines: false,
-                    box_width: None,
-                    runs: Vec::new(),
+                    d,
+                    points,
+                    fill: color_with_alpha(&band.color, band.alpha),
+                    fill_rule: None,
+                    clip_path_d: None,
+                    clip_rule: None,
                     rotate,
-                    rotate_center: Some(value_point),
+                    rotate_center: Some(center),
                 });
             }
+            if band.show_value {
+                push_gel_scale_text(
+                    out,
+                    object,
+                    Point::new(
+                        if native_contour {
+                            right
+                        } else {
+                            right + gel.margin_width
+                        },
+                        band_y,
+                    ),
+                    center,
+                    rotate,
+                    axis.band_label(band.value),
+                    gel.label_size,
+                    if native_contour { &band.color } else { &stroke },
+                    "start",
+                );
+            }
         }
+    }
+    if let Some(axis_title) = axis.axis_title().filter(|_| gel.show_scale) {
+        if !gel.show_borders {
+            push_tlc_graphic_line(
+                out,
+                object,
+                Point::new(tx, axis.y_at_fraction(0.0)),
+                Point::new(tx, axis.y_at_fraction(1.0)),
+                &stroke,
+                stroke_width,
+                Vec::new(),
+                rotate,
+                Some(center),
+            );
+        }
+        for tick in 0..=10 {
+            let fraction = tick as f64 / 10.0;
+            let y = axis.y_at_fraction(fraction);
+            let major = tick % 2 == 0;
+            let tick_size = if major { 3.8 } else { 2.3 };
+            push_tlc_graphic_line(
+                out,
+                object,
+                Point::new(tx, y),
+                Point::new(tx - tick_size, y),
+                &stroke,
+                stroke_width,
+                Vec::new(),
+                rotate,
+                Some(center),
+            );
+            if major {
+                push_gel_scale_text(
+                    out,
+                    object,
+                    Point::new(tx - 5.0, y),
+                    center,
+                    rotate,
+                    axis.tick_label(fraction),
+                    gel.label_size,
+                    &stroke,
+                    "end",
+                );
+            }
+        }
+        let position = crate::rotate_point_around(
+            Point::new(tx - gel.label_size * 2.8, axis.y_at_fraction(0.5)),
+            center,
+            rotate,
+        );
+        push_gel_scale_text(
+            out,
+            object,
+            position,
+            position,
+            rotate - 90.0,
+            axis_title.to_string(),
+            gel.label_size,
+            &stroke,
+            "middle",
+        );
+        return;
     }
     if gel.show_scale {
         let axis_x = tx + width + gel.margin_width.max(4.0);
@@ -742,7 +850,7 @@ pub(super) fn render_gel_electrophoresis_object(
             Point::new(axis_x, ty),
             Point::new(axis_x, ty + height),
             &stroke,
-            gel.axis_width.max(0.05),
+            stroke_width,
             Vec::new(),
             rotate,
             Some(center),
@@ -756,13 +864,68 @@ pub(super) fn render_gel_electrophoresis_object(
                 Point::new(axis_x, axis_y),
                 Point::new(axis_x + gel.margin_width.max(3.0), axis_y),
                 &stroke,
-                gel.axis_width.max(0.05),
+                stroke_width,
                 Vec::new(),
                 rotate,
                 Some(center),
             );
         }
     }
+}
+
+fn gel_plate_outline(
+    gel: &crate::GelElectrophoresisData,
+    corners: [[f64; 2]; 4],
+    width: f64,
+    height: f64,
+) -> Vec<Point> {
+    let [tl, tr, br, bl] = corners.map(|point| Point::new(point[0], point[1]));
+    let mut points = vec![tl];
+    if gel.uses_mass_scale() {
+        const WELL_HALF_WIDTH: f64 = 15.0;
+        let depth = 7.5_f64.min(height * 0.5) / height;
+        for lane in 0..gel.lanes.len() {
+            let center = gel.lane_center(width, lane);
+            for (x, fraction) in [
+                (center - WELL_HALF_WIDTH, 0.0),
+                (center - WELL_HALF_WIDTH, depth),
+                (center + WELL_HALF_WIDTH, depth),
+                (center + WELL_HALF_WIDTH, 0.0),
+            ] {
+                let edge = (x / width).clamp(0.0, 1.0);
+                let top = Point::new(tl.x + (tr.x - tl.x) * edge, tl.y + (tr.y - tl.y) * edge);
+                let bottom = Point::new(bl.x + (br.x - bl.x) * edge, bl.y + (br.y - bl.y) * edge);
+                points.push(Point::new(
+                    top.x + (bottom.x - top.x) * fraction,
+                    top.y + (bottom.y - top.y) * fraction,
+                ));
+            }
+        }
+    }
+    points.extend([tr, br, bl]);
+    points
+}
+
+fn gel_band_capsule(left: f64, top: f64, right: f64, bottom: f64) -> String {
+    const QUARTER_ELLIPSE_CONTROL: f64 = 0.552_284_749_831;
+    let x_radius = 4.0_f64.min((right - left) * 0.5);
+    let y_radius = (bottom - top) * 0.5;
+    let center_y = (top + bottom) * 0.5;
+    let left_cap = left + x_radius;
+    let right_cap = right - x_radius;
+    let left_control = left_cap - x_radius * QUARTER_ELLIPSE_CONTROL;
+    let right_control = right_cap + x_radius * QUARTER_ELLIPSE_CONTROL;
+    let high_control = center_y - y_radius * QUARTER_ELLIPSE_CONTROL;
+    let low_control = center_y + y_radius * QUARTER_ELLIPSE_CONTROL;
+    format!(
+        "M {left:.4} {center_y:.4} \
+         C {left:.4} {high_control:.4} {left_control:.4} {top:.4} {left_cap:.4} {top:.4} \
+         L {right_cap:.4} {top:.4} \
+         C {right_control:.4} {top:.4} {right:.4} {high_control:.4} {right:.4} {center_y:.4} \
+         C {right:.4} {low_control:.4} {right_control:.4} {bottom:.4} {right_cap:.4} {bottom:.4} \
+         L {left_cap:.4} {bottom:.4} \
+         C {left_control:.4} {bottom:.4} {left:.4} {low_control:.4} {left:.4} {center_y:.4} Z"
+    )
 }
 
 fn color_with_alpha(color: &str, alpha: f64) -> String {
@@ -787,6 +950,42 @@ fn color_with_alpha(color: &str, alpha: f64) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn push_gel_scale_text(
+    out: &mut Vec<RenderPrimitive>,
+    object: &SceneObject,
+    point: Point,
+    center: Point,
+    rotate: f64,
+    text: String,
+    font_size: f64,
+    stroke: &str,
+    anchor: &str,
+) {
+    let point = crate::rotate_point_around(point, center, rotate);
+    out.push(RenderPrimitive::Text {
+        role: RenderRole::DocumentText,
+        object_id: Some(object.id.clone()),
+        node_id: None,
+        bond_id: None,
+        x: point.x,
+        y: point.y,
+        baseline_offset: None,
+        dominant_baseline: Some("central".to_string()),
+        text,
+        font_size,
+        font_family: Some("Arial".to_string()),
+        fill: Some(stroke.to_string()),
+        text_anchor: Some(anchor.to_string()),
+        line_height: None,
+        preserve_lines: false,
+        box_width: None,
+        runs: Vec::new(),
+        rotate,
+        rotate_center: Some(point),
+    });
+}
+
 pub(super) fn push_tlc_graphic_line(
     out: &mut Vec<RenderPrimitive>,
     object: &SceneObject,

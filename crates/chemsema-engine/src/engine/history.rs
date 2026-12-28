@@ -226,9 +226,10 @@ impl Engine {
         command: &EditorCommand,
         before_redo_stack: Vec<HistoryEntry>,
     ) {
+        // A failed command may have already removed its provisional undo entry.
+        self.redo_stack = before_redo_stack;
         if self.undo_stack.len() > undo_len {
             self.undo_stack.truncate(undo_len);
-            self.redo_stack = before_redo_stack;
             return;
         }
         if self
@@ -283,14 +284,48 @@ impl Engine {
         before_revision: u64,
         delta: CommandTargetDelta,
     ) -> CommandResult {
+        // Table cells refer to independent scene objects. Redraw their contents
+        // with the table, without reporting edits to the child records.
+        let mut targets = command_targets_union(&delta);
+        if !delta.updated.objects.is_empty() {
+            fn include_cells(
+                objects: &[crate::SceneObject],
+                changed: &BTreeSet<&str>,
+                ancestor_changed: bool,
+                ids: &mut Vec<String>,
+            ) {
+                for object in objects {
+                    if object.children.is_empty() && object.payload.table.is_none() {
+                        continue;
+                    }
+                    let refresh = ancestor_changed || changed.contains(object.id.as_str());
+                    if refresh {
+                        if let Some(table) = &object.payload.table {
+                            for cell in &table.cells {
+                                ids.extend(cell.content_object_ids.iter().cloned());
+                            }
+                        }
+                    }
+                    if !object.children.is_empty() {
+                        include_cells(&object.children, changed, refresh, ids);
+                    }
+                }
+            }
+            let previous = targets.objects.len();
+            let changed = delta.updated.objects.iter().map(String::as_str).collect();
+            include_cells(&self.state.document.objects, &changed, false, &mut targets.objects);
+            if targets.objects.len() != previous {
+                targets.objects.sort();
+                targets.objects.dedup();
+            }
+        }
         CommandResult {
-            changed: !delta.created.is_empty()
-                || !delta.updated.is_empty()
-                || !delta.deleted.is_empty(),
+            changed: !command_target_delta_is_empty(&delta),
+            document_layout_changed: delta.document_layout_changed,
             revision: self.revision,
             before_revision,
             command,
-            targets: command_targets_union(&delta),
+            targets,
             created: delta.created,
             updated: delta.updated,
             deleted: delta.deleted,
@@ -329,6 +364,7 @@ impl Engine {
         match command {
             EditorCommand::AddArrow { .. }
             | EditorCommand::ApplyArrowStyle { .. }
+            | EditorCommand::SwapArrowheads { .. }
             | EditorCommand::ApplyArrowEndpoints { .. }
             | EditorCommand::ApplyArrowStylePatch { .. }
             | EditorCommand::AddShape { .. }
@@ -345,6 +381,7 @@ impl Engine {
             | EditorCommand::AddOrbital { .. }
             | EditorCommand::EditArrowGeometry { .. }
             | EditorCommand::EditShapeGeometry { .. }
+            | EditorCommand::MoveChromatographyMark { .. }
             | EditorCommand::ApplyShapeStyle { .. }
             | EditorCommand::ApplyBracketKind { .. }
             | EditorCommand::ApplyOrbitalTemplate { .. }
@@ -414,21 +451,27 @@ impl Engine {
     }
 
     pub(super) fn push_undo_snapshot(&mut self) {
+        let entry = self.capture_undo_snapshot();
+        self.record_undo_snapshot(entry);
+    }
+
+    pub(super) fn capture_undo_snapshot(&mut self) -> HistoryEntry {
         let command = self.current_history_command();
         if self.command_can_use_scene_object_history(&command) {
             let before_objects = self.history_scene_objects_for_command(&command);
             if !before_objects.is_empty() {
-                self.undo_stack
-                    .push(HistoryEntry::new_scene_objects(command, before_objects));
-                self.redo_stack.clear();
-                return;
+                return HistoryEntry::new_scene_objects(command, before_objects);
             }
         }
         let before = self
             .command_before_snapshot
             .take()
             .unwrap_or_else(|| self.state.document.clone());
-        self.undo_stack.push(HistoryEntry::new(command, before));
+        HistoryEntry::new(command, before)
+    }
+
+    pub(super) fn record_undo_snapshot(&mut self, entry: HistoryEntry) {
+        self.undo_stack.push(entry);
         self.redo_stack.clear();
     }
 
@@ -488,7 +531,8 @@ impl Engine {
             }
             | EditorCommand::EditShapeGeometry {
                 object_id: Some(_), ..
-            } => true,
+            }
+            | EditorCommand::MoveChromatographyMark { .. } => true,
             _ => false,
         }
     }
@@ -498,16 +542,11 @@ impl Engine {
         command: &EditorCommand,
     ) -> Vec<SceneObject> {
         let object_ids = match command {
+            // Snapshot the same set that moves, including separately stored
+            // cell objects owned by a selected table.
             EditorCommand::MoveSelection
             | EditorCommand::RotateSelection
-            | EditorCommand::ResizeSelection => self
-                .state
-                .selection
-                .arrow_objects
-                .iter()
-                .chain(self.state.selection.text_objects.iter())
-                .cloned()
-                .collect::<BTreeSet<_>>(),
+            | EditorCommand::ResizeSelection => self.selected_transform_object_ids(),
             EditorCommand::EditArrowGeometry {
                 object_id: Some(object_id),
                 ..
@@ -515,7 +554,10 @@ impl Engine {
             | EditorCommand::EditShapeGeometry {
                 object_id: Some(object_id),
                 ..
-            } => BTreeSet::from([object_id.clone()]),
+            }
+            | EditorCommand::MoveChromatographyMark { object_id, .. } => {
+                BTreeSet::from([object_id.clone()])
+            }
             _ => BTreeSet::new(),
         };
         object_ids
@@ -549,13 +591,17 @@ impl Engine {
                 }
             }
         }
-        for entry in self.state.document.editable_fragments() {
-            for id in entry
-                .fragment
+        // IDs belong to the document even when a molecule is hidden.
+        // Editing a different fragment must not reuse them on load or undo.
+        for resource in self.state.document.resources.values() {
+            let Some(fragment) = resource.data.as_fragment() else {
+                continue;
+            };
+            for id in fragment
                 .nodes
                 .iter()
                 .map(|node| node.id.as_str())
-                .chain(entry.fragment.bonds.iter().map(|bond| bond.id.as_str()))
+                .chain(fragment.bonds.iter().map(|bond| bond.id.as_str()))
             {
                 if let Some((_, suffix)) = id.rsplit_once('_') {
                     if let Ok(value) = suffix.parse::<u64>() {

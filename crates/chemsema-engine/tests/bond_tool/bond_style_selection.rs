@@ -323,7 +323,7 @@ fn select_tool_dragging_selected_label_translates_label_geometry() {
     );
     for (before_polygon, live_polygon) in before_clip_polygons
         .iter()
-        .zip(&live_label.glyph_clip_polygons)
+        .zip(live_label.glyph_clip_polygons.iter())
     {
         for (before, live) in before_polygon.iter().zip(live_polygon) {
             assert!((live[0] - round_to_2(before[0] + delta.x)).abs() < 0.001);
@@ -446,4 +446,180 @@ fn select_tool_dragging_selected_line_translates_payload_points_on_finish() {
         line.payload.extra["arrowGeometry"]["boundingBox"],
         json!([16.0, 21.0, 46.0, 27.0])
     );
+}
+
+fn separate_molecules() -> (Engine, String, String, String, Point, Point) {
+    let mut engine = Engine::new();
+    engine
+        .load_cdxml_document(
+            r#"<CDXML><page id="1">
+            <fragment id="2"><n id="3" p="40 50"/><n id="4" p="70 50"/><b id="5" B="3" E="4"/></fragment>
+            <fragment id="6"><n id="7" p="130 50"/><n id="8" p="160 50"/><b id="9" B="7" E="8"/></fragment>
+            </page></CDXML>"#,
+        )
+        .expect("two-molecule fixture loads");
+    let fragments = engine.state().document.editable_fragments();
+    assert_eq!(fragments.len(), 2);
+    let later = &fragments[1];
+    let left = later.world_point_for_node(&later.fragment.nodes[0]);
+    let right = later.world_point_for_node(&later.fragment.nodes[1]);
+    let center = Point::new((left.x + right.x) * 0.5, (left.y + right.y) * 0.5);
+    let object_id = later.object.id.clone();
+    let node_id = later.fragment.nodes[1].id.clone();
+    let bond_id = later.fragment.bonds[0].id.clone();
+    engine.set_tool_state(bond_tool());
+    (engine, object_id, node_id, bond_id, right, center)
+}
+
+#[test]
+fn later_molecule_hovered_endpoint_label_and_history() {
+    let (mut engine, _, node_id, _, endpoint, _) = separate_molecules();
+    let before = engine.document_json().unwrap();
+    hover(&mut engine, endpoint.x, endpoint.y);
+    assert_eq!(
+        engine
+            .state()
+            .overlay
+            .hover_endpoint
+            .as_ref()
+            .unwrap()
+            .node_id,
+        node_id
+    );
+    assert!(engine.replace_hovered_endpoint_label("N"));
+
+    let after = engine.document_json().unwrap();
+    let fragments = engine.state().document.editable_fragments();
+    assert!(fragments[0]
+        .fragment
+        .nodes
+        .iter()
+        .all(|node| node.element == "C"));
+    assert_eq!(fragments[1].fragment.nodes[1].element, "N");
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), before);
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), after);
+}
+
+#[test]
+fn later_molecule_hovered_bond_style_and_history() {
+    let (mut engine, _, _, bond_id, _, center) = separate_molecules();
+    let before = engine.document_json().unwrap();
+    hover(&mut engine, center.x, center.y);
+    assert_eq!(
+        engine
+            .state()
+            .overlay
+            .hover_bond_center
+            .as_ref()
+            .unwrap()
+            .bond_id,
+        bond_id
+    );
+    assert!(engine.apply_hovered_bond_style("double-center"));
+
+    let after = engine.document_json().unwrap();
+    let fragments = engine.state().document.editable_fragments();
+    assert_eq!(fragments[0].fragment.bonds[0].order, 1);
+    assert_eq!(fragments[1].fragment.bonds[0].order, 2);
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), before);
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), after);
+}
+
+#[test]
+fn later_molecule_endpoint_text_tool_and_direct_charge() {
+    let (mut engine, _, node_id, _, endpoint, _) = separate_molecules();
+    let mut session = engine
+        .begin_text_edit(endpoint)
+        .expect("later endpoint opens a text editor");
+    assert!(
+        matches!(&session.target, TextEditTarget::EndpointLabel { node_id: target, .. } if target == &node_id)
+    );
+    session.text = "Cl".to_string();
+    assert!(engine.apply_text_edit(session));
+    assert!(
+        engine
+            .execute_command(chemsema_engine::EditorCommand::SetNodeCharge {
+                node_id,
+                charge: -1,
+            })
+            .unwrap()
+            .changed
+    );
+    let fragments = engine.state().document.editable_fragments();
+    assert!(fragments[0]
+        .fragment
+        .nodes
+        .iter()
+        .all(|node| node.element == "C" && node.charge == 0));
+    assert_eq!(fragments[1].fragment.nodes[1].element, "Cl");
+    assert_eq!(fragments[1].fragment.nodes[1].charge, -1);
+}
+
+#[test]
+fn later_molecule_label_and_bond_shortcuts_respect_lock() {
+    let (mut engine, object_id, _, _, endpoint, center) = separate_molecules();
+    assert!(
+        engine
+            .execute_command(chemsema_engine::EditorCommand::SetObjectsLocked {
+                object_ids: vec![object_id],
+                locked: true,
+            })
+            .unwrap()
+            .changed
+    );
+    let locked = engine.document_json().unwrap();
+    hover(&mut engine, endpoint.x, endpoint.y);
+    assert!(!engine.replace_hovered_endpoint_label("F"));
+    assert!(engine.begin_text_edit(endpoint).is_none());
+    hover(&mut engine, center.x, center.y);
+    assert!(!engine.apply_hovered_bond_style("double-center"));
+    assert_eq!(engine.document_json().unwrap(), locked);
+}
+
+#[test]
+fn later_molecule_context_atom_property_edits_selected_molecules_and_undoes_once() {
+    let (mut engine, _, later_id, _, _, _) = separate_molecules();
+    let earlier_id = engine.state().document.editable_fragments()[0]
+        .fragment
+        .nodes[0]
+        .id
+        .clone();
+    let before = engine.document_json().unwrap();
+    engine
+        .execute_command(chemsema_engine::EditorCommand::SelectTargets {
+            targets: chemsema_engine::CommandTargetSet {
+                nodes: vec![earlier_id, later_id],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    assert!(engine.set_atom_property_for_selection("isotope", Some("13")));
+    let after = engine.document_json().unwrap();
+    let fragments = engine.state().document.editable_fragments();
+    assert_eq!(
+        fragments[0].fragment.nodes[0].atom_properties.isotope_mass,
+        Some(13)
+    );
+    assert_eq!(
+        fragments[0].fragment.nodes[1].atom_properties.isotope_mass,
+        None
+    );
+    assert_eq!(
+        fragments[1].fragment.nodes[0].atom_properties.isotope_mass,
+        None
+    );
+    assert_eq!(
+        fragments[1].fragment.nodes[1].atom_properties.isotope_mass,
+        Some(13)
+    );
+    assert!(engine.undo());
+    assert_eq!(engine.document_json().unwrap(), before);
+    assert!(!engine.undo());
+    assert!(engine.redo());
+    assert_eq!(engine.document_json().unwrap(), after);
 }

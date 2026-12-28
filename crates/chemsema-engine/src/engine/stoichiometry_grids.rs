@@ -1,4 +1,7 @@
 use super::*;
+use crate::stoichiometry::{
+    grid_number_display, normalized_property, stoichiometry_units, unit_allowed_for_property,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STOICHIOMETRY_HEADER_HEIGHT: f64 = 28.0;
@@ -47,6 +50,24 @@ impl Engine {
             .data
             .iter()
             .find(|datum| datum.component_id == component.id && datum.row_id == row.id)?;
+        let unit = datum
+            .value
+            .unit
+            .as_deref()
+            .or(row.default_unit.as_deref())
+            .unwrap_or("");
+        let mut units = stoichiometry_units(&row.property_type).to_vec();
+        if units.len() > 1 && !unit.is_empty() && !units.contains(&unit) {
+            units.push(unit);
+        }
+        let mut conversions = BTreeMap::new();
+        if units.len() > 1 && !datum.value.canonical.is_empty() {
+            for &target in &units {
+                if let Some(value) = convert_grid_unit(&datum.value.canonical, unit, target) {
+                    conversions.insert(target, value);
+                }
+            }
+        }
         Some(json!({
             "componentId": component.id,
             "rowId": row.id,
@@ -54,7 +75,9 @@ impl Engine {
             "label": row.label,
             "dataType": row.data_type,
             "value": datum.value.display,
-            "unit": datum.value.unit.as_deref().or(row.default_unit.as_deref()).unwrap_or(""),
+            "unit": unit,
+            "units": units,
+            "unitValues": conversions,
             "readOnly": datum.is_read_only,
             "hidden": datum.is_hidden,
             "visible": datum.visible,
@@ -78,6 +101,7 @@ impl Engine {
         &mut self,
         reaction_step_id: Option<&str>,
     ) -> bool {
+        self.push_undo_snapshot();
         let step_id = if let Some(id) = reaction_step_id {
             self.find_reaction_step(id).map(|step| step.id.clone())
         } else {
@@ -242,6 +266,7 @@ impl Engine {
         value: &str,
         unit: Option<&str>,
     ) -> bool {
+        self.push_undo_snapshot();
         let trimmed = value.trim();
         let row = self
             .state
@@ -254,7 +279,7 @@ impl Engine {
             return false;
         };
         if row_uses_numeric_value(&row.property_type) && !trimmed.is_empty() {
-            if trimmed.parse::<f64>().is_err()
+            if !trimmed.parse::<f64>().is_ok_and(f64::is_finite)
                 || unit.is_some_and(|unit| !unit_allowed_for_property(&row.property_type, unit))
             {
                 return false;
@@ -275,6 +300,36 @@ impl Engine {
         };
         if datum.is_read_only {
             return false;
+        }
+        // Changing the display unit of a computed quantity must not turn
+        // it into an authored constraint on later reaction edits.
+        // CDXML stores previously computed cells as unedited imports.
+        if !datum.is_edited
+            && matches!(
+                datum.origin,
+                crate::StoichiometryValueOrigin::Calculated
+                    | crate::StoichiometryValueOrigin::Imported
+            )
+        {
+            if let (Some(from), Some(to)) = (datum.value.unit.as_deref(), unit) {
+                if from == to && datum.value.display == trimmed {
+                    return false;
+                }
+                if from != to
+                    && convert_grid_unit(&datum.value.canonical, from, to).as_deref()
+                        == Some(trimmed)
+                {
+                    datum.value.unit = Some(to.to_string());
+                    datum.value.canonical = trimmed.to_string();
+                    datum.value.display =
+                        if datum.origin == crate::StoichiometryValueOrigin::Imported {
+                            trimmed.to_string()
+                        } else {
+                            grid_number_display(trimmed.parse().unwrap())
+                        };
+                    return true;
+                }
+            }
         }
         let next_value = crate::StoichiometryValue {
             canonical: trimmed.to_string(),
@@ -306,15 +361,16 @@ impl Engine {
         action: &str,
         entity_id: Option<&str>,
     ) -> bool {
-        if action == "refresh" {
-            return self.refresh_stoichiometry_grid_values(object_id);
-        }
         if action == "detach" {
             return self.bind_stoichiometry_grid_untracked(
                 object_id,
                 None,
                 crate::LinkPolicy::Unlinked,
             );
+        }
+        self.push_undo_snapshot();
+        if action == "refresh" {
+            return self.refresh_stoichiometry_grid_values(object_id);
         }
         let add_component_reference_exists = entity_id.is_some_and(|reference_id| {
             self.state
@@ -402,7 +458,11 @@ impl Engine {
                 {
                     return false;
                 }
-                let row_id = format!("{object_id}_row_{}", grid.rows.len() + 1);
+                let row_id = next_stoichiometry_item_id(
+                    object_id,
+                    "row",
+                    grid.rows.iter().map(|row| row.id.as_str()),
+                );
                 grid.rows.push(crate::StoichiometryRow {
                     id: row_id.clone(),
                     property_type: property_type.to_string(),
@@ -444,7 +504,13 @@ impl Engine {
                 {
                     return false;
                 }
-                let component_id = format!("{object_id}_component_{}", grid.components.len() + 1);
+                let component_id = next_stoichiometry_item_id(
+                    object_id,
+                    "component",
+                    grid.components
+                        .iter()
+                        .map(|component| component.id.as_str()),
+                );
                 grid.components.push(crate::StoichiometryComponent {
                     id: component_id.clone(),
                     role: crate::StoichiometryComponentRole::Reagent,
@@ -487,6 +553,16 @@ impl Engine {
         reaction_step_id: Option<&str>,
         policy: crate::LinkPolicy,
     ) -> bool {
+        // Selection-wide link operations already capture one snapshot for all grids.
+        if matches!(
+            self.command_context.last(),
+            Some(
+                EditorCommand::BindStoichiometryGrid { .. }
+                    | EditorCommand::EditStoichiometryGrid { .. }
+            )
+        ) {
+            self.push_undo_snapshot();
+        }
         let resolved_step_id = match policy {
             crate::LinkPolicy::Unlinked => None,
             crate::LinkPolicy::Linked => reaction_step_id
@@ -708,7 +784,8 @@ impl Engine {
                 .map(|row| normalized_property(&row.property_type))
                 .is_some_and(|property| !matches!(property, "formula" | "molecularweight"));
             if derived_row && datum.origin == crate::StoichiometryValueOrigin::Calculated {
-                datum.value = Default::default();
+                datum.value.canonical.clear();
+                datum.value.display.clear();
                 datum.origin = crate::StoichiometryValueOrigin::Empty;
                 datum.calculation_state = crate::StoichiometryCalculationState::Empty;
                 changed = true;
@@ -753,23 +830,13 @@ impl Engine {
         let mass_row = row_map.get("mass").cloned();
         let amount_row = row_map.get("amount").cloned();
         let equivalent_row = row_map.get("equivalents").cloned();
-        let mw_row = row_map.get("molecularweight").cloned();
         for (component_id, _, _) in &component_summaries {
-            let mw = mw_row
-                .as_deref()
-                .and_then(|row_id| datum_numeric_value(grid, component_id, row_id))
-                .map(|(value, _)| value);
-            let mass = mass_row
-                .as_deref()
-                .and_then(|row_id| datum_numeric_value(grid, component_id, row_id));
-            let amount = amount_row
-                .as_deref()
-                .and_then(|row_id| datum_numeric_value(grid, component_id, row_id));
-            if let (Some(mw), Some((mass_value, mass_unit)), Some(amount_row_id)) =
-                (mw, mass.clone(), amount_row.as_deref())
+            let mw = base_value(grid, component_id, &row_map, "molecularweight");
+            let mass = base_value(grid, component_id, &row_map, "mass");
+            let amount = base_value(grid, component_id, &row_map, "amount");
+            if let (Some(mw), Some(grams), Some(amount_row_id)) = (mw, mass, amount_row.as_deref())
             {
                 if amount.is_none() {
-                    let grams = mass_to_grams(mass_value, mass_unit.as_deref());
                     changed |= set_calculated_numeric(
                         grid,
                         component_id,
@@ -779,11 +846,8 @@ impl Engine {
                     );
                 }
             }
-            if let (Some(mw), Some((amount_value, amount_unit)), Some(mass_row_id)) =
-                (mw, amount.clone(), mass_row.as_deref())
-            {
+            if let (Some(mw), Some(moles), Some(mass_row_id)) = (mw, amount, mass_row.as_deref()) {
                 if mass.is_none() {
-                    let moles = amount_to_moles(amount_value, amount_unit.as_deref());
                     changed |= set_calculated_numeric(
                         grid,
                         component_id,
@@ -797,25 +861,21 @@ impl Engine {
         for (component_id, _, _) in &component_summaries {
             changed |= derive_stoichiometry_component_values(grid, component_id, &row_map);
         }
-        if let (Some(amount_row_id), Some(equivalent_row_id)) =
+        if let (Some(_), Some(equivalent_row_id)) =
             (amount_row.as_deref(), equivalent_row.as_deref())
         {
             let limiting = component_summaries
                 .iter()
                 .filter(|(_, _, role)| *role == crate::StoichiometryComponentRole::Reactant)
                 .filter_map(|(component_id, _, _)| {
-                    let (value, unit) = datum_numeric_value(grid, component_id, amount_row_id)?;
-                    let moles = amount_to_moles(value, unit.as_deref());
+                    let moles = base_value(grid, component_id, &row_map, "amount")?;
                     (moles > 0.0).then_some(moles)
                 })
                 .min_by(f64::total_cmp);
             if let Some(limiting) = limiting {
                 let yield_row = row_map.get("yield");
                 for (component_id, _, role) in &component_summaries {
-                    if let Some((value, unit)) =
-                        datum_numeric_value(grid, component_id, amount_row_id)
-                    {
-                        let moles = amount_to_moles(value, unit.as_deref());
+                    if let Some(moles) = base_value(grid, component_id, &row_map, "amount") {
                         changed |= set_calculated_numeric(
                             grid,
                             component_id,
@@ -1092,6 +1152,22 @@ impl Engine {
     }
 }
 
+fn next_stoichiometry_item_id<'a>(
+    object_id: &str,
+    kind: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> String {
+    let occupied = ids.collect::<BTreeSet<_>>();
+    let mut index = occupied.len() + 1;
+    loop {
+        let id = format!("{object_id}_{kind}_{index}");
+        if !occupied.contains(id.as_str()) {
+            return id;
+        }
+        index += 1;
+    }
+}
+
 fn default_stoichiometry_rows(object_id: &str) -> Vec<crate::StoichiometryRow> {
     [
         ("Formula", "Text", None),
@@ -1128,54 +1204,74 @@ fn property_label(property: &str) -> &str {
     }
 }
 
-fn normalized_property(property: &str) -> &'static str {
-    match property
-        .to_ascii_lowercase()
-        .replace([' ', '_', '-'], "")
-        .as_str()
-    {
-        "formula" => "formula",
-        "molecularweight" | "formulaweight" | "molwt" => "molecularweight",
-        "mass" => "mass",
-        "amount" | "moles" => "amount",
-        "equivalent" | "equivalents" | "equiv" => "equivalents",
-        "concentration" => "concentration",
-        "volume" => "volume",
-        "density" => "density",
-        "yield" | "percentyield" => "yield",
-        _ => "custom",
-    }
-}
-
 fn row_uses_numeric_value(property: &str) -> bool {
     normalized_property(property) != "formula" && normalized_property(property) != "custom"
 }
 
-fn unit_allowed_for_property(property: &str, unit: &str) -> bool {
-    match normalized_property(property) {
-        "molecularweight" => matches!(unit, "g/mol"),
-        "mass" => matches!(unit, "g" | "mg" | "µg" | "μg" | "ug"),
-        "amount" => matches!(unit, "mol" | "mmol" | "µmol" | "μmol" | "umol"),
-        "equivalents" => matches!(unit, "eq"),
-        "concentration" => matches!(unit, "M" | "mM"),
-        "volume" => matches!(unit, "L" | "mL" | "µL" | "μL" | "uL"),
-        "density" => matches!(unit, "g/mL"),
-        "yield" => matches!(unit, "%"),
-        _ => unit.is_empty(),
-    }
+fn grid_unit_scale(unit: &str) -> Option<(&'static str, i32)> {
+    Some(match unit {
+        "g" => ("mass", 0),
+        "mg" => ("mass", -3),
+        "µg" | "μg" | "ug" => ("mass", -6),
+        "mol" => ("amount", 0),
+        "mmol" => ("amount", -3),
+        "µmol" | "μmol" | "umol" => ("amount", -6),
+        "L" => ("volume", 0),
+        "mL" => ("volume", -3),
+        "µL" | "μL" | "uL" => ("volume", -6),
+        "M" => ("concentration", 0),
+        "mM" => ("concentration", -3),
+        _ => return None,
+    })
 }
 
-fn datum_numeric_value(
-    grid: &crate::StoichiometryGridData,
-    component_id: &str,
-    row_id: &str,
-) -> Option<(f64, Option<String>)> {
-    let datum = grid
-        .data
-        .iter()
-        .find(|datum| datum.component_id == component_id && datum.row_id == row_id)?;
-    let value = datum.value.canonical.parse().ok()?;
-    Some((value, datum.value.unit.clone()))
+// Shift the decimal point in the original quantity, avoiding an intermediate
+// binary floating-point rounding on every unit change.
+fn convert_grid_unit(raw: &str, from: &str, to: &str) -> Option<String> {
+    let (kind, source) = grid_unit_scale(from)?;
+    let (other, target) = grid_unit_scale(to)?;
+    let number = raw.parse::<f64>().ok()?;
+    if kind != other || !number.is_finite() {
+        return None;
+    }
+    if source == target {
+        return Some(raw.to_owned());
+    }
+    let sign = if raw.starts_with('-') { "-" } else { "" };
+    let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (whole, part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{part}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    if number == 0.0 {
+        return None;
+    }
+    let point = i64::try_from(digits.len()).ok()? - i64::try_from(part.len()).ok()?
+        + i64::from(exponent)
+        + i64::from(source - target);
+    if !(-324..=309).contains(&point) {
+        return None;
+    }
+    let digits = digits.trim_end_matches('0');
+    let result = if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat((-point) as usize))
+    } else if point as usize >= digits.len() {
+        format!(
+            "{sign}{digits}{}",
+            "0".repeat(point as usize - digits.len())
+        )
+    } else {
+        let (a, b) = digits.split_at(point as usize);
+        format!("{sign}{a}.{b}")
+    };
+    let converted = result.parse::<f64>().ok()?;
+    (converted.is_finite() && converted != 0.0).then_some(result)
 }
 
 fn derive_stoichiometry_component_values(
@@ -1272,21 +1368,27 @@ fn base_value(
     property: &str,
 ) -> Option<f64> {
     let row_id = rows.get(property)?;
-    let (value, unit) = datum_numeric_value(grid, component_id, row_id)?;
-    Some(match property {
-        "mass" => mass_to_grams(value, unit.as_deref()),
-        "amount" => amount_to_moles(value, unit.as_deref()),
-        "concentration" => match unit.as_deref().unwrap_or("M") {
-            "mM" => value / 1000.0,
-            _ => value,
-        },
-        "volume" => match unit.as_deref().unwrap_or("L") {
-            "mL" => value / 1000.0,
-            "µL" | "μL" | "uL" => value / 1_000_000.0,
-            _ => value,
-        },
-        _ => value,
-    })
+    let datum = grid
+        .data
+        .iter()
+        .find(|d| d.component_id == component_id && d.row_id == *row_id)?;
+    // Normalize decimal quantities before parsing so changing display units
+    // cannot change the last digit of a derived amount or yield.
+    let base = match property {
+        "mass" => Some("g"),
+        "amount" => Some("mol"),
+        "volume" => Some("L"),
+        "concentration" => Some("M"),
+        _ => None,
+    };
+    let raw = &datum.value.canonical;
+    let value = match (base, datum.value.unit.as_deref()) {
+        (Some(target), Some(unit)) if !unit.is_empty() && target != unit => {
+            convert_grid_unit(raw, unit, target)?.parse::<f64>().ok()?
+        }
+        _ => raw.parse::<f64>().ok()?,
+    };
+    value.is_finite().then_some(value)
 }
 
 fn mark_stoichiometry_inconsistencies(
@@ -1359,13 +1461,15 @@ fn set_calculated_numeric(
     if datum.origin == crate::StoichiometryValueOrigin::Authored {
         return false;
     }
-    let display = format!("{value:.4}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string();
+    let preferred = datum.value.unit.as_deref().unwrap_or(unit);
+    let canonical = value.to_string();
+    let (canonical, unit) = match convert_grid_unit(&canonical, unit, preferred) {
+        Some(converted) => (converted, preferred),
+        None => (canonical, unit),
+    };
     let next = crate::StoichiometryValue {
-        canonical: value.to_string(),
-        display,
+        display: grid_number_display(canonical.parse().unwrap_or(value)),
+        canonical,
         unit: Some(unit.to_string()),
     };
     let changed = datum.value != next
@@ -1376,22 +1480,6 @@ fn set_calculated_numeric(
     datum.is_edited = false;
     datum.calculation_state = crate::StoichiometryCalculationState::Current;
     changed
-}
-
-fn mass_to_grams(value: f64, unit: Option<&str>) -> f64 {
-    match unit.unwrap_or("g") {
-        "mg" => value / 1000.0,
-        "µg" | "μg" | "ug" => value / 1_000_000.0,
-        _ => value,
-    }
-}
-
-fn amount_to_moles(value: f64, unit: Option<&str>) -> f64 {
-    match unit.unwrap_or("mol") {
-        "mmol" => value / 1000.0,
-        "µmol" | "μmol" | "umol" => value / 1_000_000.0,
-        _ => value,
-    }
 }
 
 fn scene_object_bbox(object: &SceneObject) -> Option<[f64; 4]> {
@@ -1431,4 +1519,34 @@ fn resize_stoichiometry_bbox(object: &mut SceneObject) {
             .map(|row| row.height)
             .sum::<f64>();
     object.payload.bbox = Some([0.0, 0.0, round2(width), round2(height)]);
+}
+
+#[cfg(test)]
+mod unit_switch_tests {
+    use super::*;
+    #[test]
+    fn conversions_keep_the_entered_decimal_and_check_dimensions() {
+        for (value, from, to, expected) in [
+            ("64.084173", "mg", "g", "0.064084173"),
+            ("64.084173", "mg", "µg", "64084.173"),
+            (
+                "0.000000123456789123456789",
+                "mol",
+                "umol",
+                "0.123456789123456789",
+            ),
+            ("-1.25e-3", "mM", "M", "-0.00000125"),
+            ("1000", "μL", "mL", "1"),
+            ("1.2", "L", "µL", "1200000"),
+            ("0", "mol", "mmol", "0"),
+        ] {
+            assert_eq!(
+                convert_grid_unit(value, from, to).as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(convert_grid_unit("1", "mol", "g").is_none());
+        assert!(convert_grid_unit("NaN", "mol", "mmol").is_none());
+        assert!(convert_grid_unit("1e308", "g", "mg").is_none());
+    }
 }

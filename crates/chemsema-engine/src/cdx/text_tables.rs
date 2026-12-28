@@ -45,6 +45,11 @@ pub(super) fn overlay_unmodeled_cdx_values(
     source: &InterchangeObject,
 ) {
     for property in source.properties.values() {
+        if generated.name == "tlcspot"
+            && matches!(property.name.as_str(), "ShowRf" | "Visible" | "CurveType")
+        {
+            continue;
+        }
         if property_tag(&property.name).is_none() && !property.value.is_empty() {
             generated
                 .attrs
@@ -62,6 +67,13 @@ pub(super) fn overlay_unmodeled_cdx_values(
             })
             .map(|(index, _)| index)
             .or_else(|| {
+                // A new cell has no source metadata. Positional matching would
+                // steal the retained page's attributes after an insertion.
+                if (generated.name == "table" && child.name == "page")
+                    || matches!(child.name.as_str(), "tlclane" | "tlcspot")
+                {
+                    return None;
+                }
                 source
                     .children
                     .iter()

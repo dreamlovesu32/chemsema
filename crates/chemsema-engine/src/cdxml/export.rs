@@ -6,6 +6,16 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+// CDXML also accepts legacy 16-bit alpha values. The integer 1 would be
+// read as fully opaque, so write a normalized fraction without point rounding.
+fn cdxml_alpha(value: f64) -> String {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0).to_string()
+    } else {
+        "0".to_string()
+    }
+}
+
 fn plasmid_map_point(center: Point, radius: f64, angle_degrees: f64) -> Point {
     let radians = angle_degrees.to_radians();
     Point::new(
@@ -42,6 +52,7 @@ mod resources;
 mod xml_writer;
 
 use defaults::*;
+pub(crate) use interchange::{discard_deleted_scene_sources, retain_live_fragment_sources};
 use interchange::*;
 use logical_objects::*;
 use mapping::*;
@@ -184,9 +195,113 @@ fn node_has_native_query_annotation(node: &Node) -> bool {
             == Some(true)
 }
 
+// A hidden group or fragment is still part of an editable drawing.
+// Only include hidden kinds whose writer preserves their visibility flag.
+fn visibility_attribute(object: &SceneObject) -> &'static str {
+    if object.visible {
+        ""
+    } else {
+        r#" Visible="no""#
+    }
+}
+
+fn has_off_page_anchor(document: &ChemSemaDocument, page: &crate::ResolvedDocumentLayout) -> bool {
+    // Imported files may use implicit page geometry or a positive crop box
+    // in a larger coordinate system. A negative page origin is the legacy
+    // canvas case. CreationProgram changes on save and cannot identify it.
+    if document.interchange.contains_key("cdxml")
+        && !document
+            .document
+            .layout
+            .page_origin
+            .is_some_and(|[x, y]| x < 0.0 || y < 0.0)
+    {
+        return false;
+    }
+    let outside =
+        |p: Point| p.x < 0.0 || p.y < 0.0 || p.x > page.total_width || p.y > page.total_height;
+    if document.editable_fragments().iter().any(|entry| {
+        entry.object.visible
+            && entry
+                .fragment
+                .nodes
+                .iter()
+                .any(|node| outside(entry.world_point_for_node(node)))
+    }) {
+        return true;
+    }
+    // Arrow sweeps and glyph ink can cross a page edge even when the
+    // corresponding authored points are already on the page.
+    document
+        .scene_objects()
+        .into_iter()
+        .filter(|o| o.visible)
+        .any(|object| match object.kind() {
+            crate::SceneObjectKind::Molecule | crate::SceneObjectKind::Group => false,
+            crate::SceneObjectKind::Line => {
+                crate::line_object_points(object).into_iter().any(outside)
+            }
+            _ => {
+                let [x, y, w, h] = object.payload.bbox.unwrap_or_default();
+                outside(object_local_point(object, [x + w / 2.0, y + h / 2.0]))
+            }
+        })
+}
+
 pub fn document_to_cdxml(document: &ChemSemaDocument) -> String {
-    let (generated, entity_ids) = CdxmlDocumentWriter::new(document).write();
-    if document.interchange.get("cdxml").is_none() && document.logical_objects.is_empty() {
+    let bounds = crate::render_primitives_bounds(crate::render_document(document).iter());
+    let mut resolved = document.document.layout.resolve(bounds);
+    // ChemDraw uses a zero-based page even when the supplied page box starts
+    // elsewhere. Keep the page-relative geometry when canvas coordinates
+    // would place drawing content outside that page.
+    let mut page_copy;
+    let document = if resolved.origin != [0.0, 0.0]
+        && bounds.is_some_and(|[left, top, right, bottom]| {
+            left < 0.0
+                || top < 0.0
+                || right > resolved.total_width
+                || bottom > resolved.total_height
+        })
+        && has_off_page_anchor(document, &resolved)
+    {
+        let [x, y] = resolved.origin;
+        page_copy = document.clone();
+        crate::engine::translate_document_objects(&mut page_copy, -x, -y);
+        for splitter in &mut page_copy.document.layout.splitters {
+            if let Some(position) = &mut splitter.position {
+                position[0] -= x;
+                position[1] -= y;
+            }
+        }
+        resolved.origin = [0.0, 0.0];
+        &page_copy
+    } else {
+        document
+    };
+    let (generated, entity_ids) = CdxmlDocumentWriter::new(document).write(&resolved);
+    let lone_pairs: Vec<_> = document
+        .scene_objects()
+        .into_iter()
+        .filter_map(|object| {
+            let extra = &object.payload.extra;
+            if object.object_type != "symbol"
+                || extra.get("kind")?.as_str()? != "lone-pair"
+                || extra.contains_key("representAttribute")
+            {
+                return None;
+            }
+            Some((
+                entity_ids.get(&object.id)?,
+                entity_ids.get(extra.get("attachedAtomId")?.as_str()?)?,
+            ))
+        })
+        .collect();
+    let effects = symbol_effects(document, &entity_ids);
+    if document.interchange.get("cdxml").is_none()
+        && effects.is_empty()
+        && document.logical_objects.is_empty()
+        && lone_pairs.is_empty()
+    {
         return generated;
     }
     let Ok(mut root) = super::parse_xml_tree(&generated) else {
@@ -194,18 +309,29 @@ pub fn document_to_cdxml(document: &ChemSemaDocument) -> String {
     };
     if let Some(source) = document.interchange.get("cdxml") {
         let mut source_root = source.root.clone();
+        remove_inherited_part_visibility(&mut source_root);
+        align_unnumbered_group_ids(&mut source_root, document, &entity_ids);
         remove_regenerated_scene_objects(&mut source_root, document);
         remove_native_logical_objects(&mut source_root);
         retain_native_chemical_properties(&mut source_root, &document.chemical_properties);
         retain_native_annotations(&mut source_root, &document.objects);
         retain_native_plasmid_maps(&mut source_root, &document.objects);
-        merge_interchange_tree(&mut root, &source_root);
+        merge_scene_interchange_tree(&mut root, &mut source_root);
     }
     apply_native_logical_objects(&mut root, document, &entity_ids);
+    if !lone_pairs.is_empty() {
+        write_lone_pair_links(&mut root, document, &lone_pairs);
+    }
+    if !effects.is_empty() {
+        write_symbol_effects(&mut root, effects);
+    }
     serialize_cdxml_tree(&root)
 }
 
 struct CdxmlDocumentWriter<'a> {
+    // ChemDraw preserves visibility on individual atoms and bonds, but drops
+    // the group and fragment flags when saving a document.
+    hide_descendants: bool,
     document: &'a ChemSemaDocument,
     next_id: u64,
     reserved_ids: BTreeSet<u64>,
@@ -260,6 +386,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
             .and_then(|page| page.id.clone());
         Self {
             document,
+            hide_descendants: false,
             next_id: 1,
             reserved_ids,
             used_ids: BTreeSet::new(),
@@ -275,13 +402,14 @@ impl<'a> CdxmlDocumentWriter<'a> {
         }
     }
 
-    fn write(mut self) -> (String, BTreeMap<String, String>) {
+    fn write(
+        mut self,
+        resolved: &crate::ResolvedDocumentLayout,
+    ) -> (String, BTreeMap<String, String>) {
         self.prepare_bond_ids();
         self.prepare_annotation_basis_ids();
         self.prepare_page_splitter_ids();
         let layout = &self.document.document.layout;
-        let rendered = crate::render_document(self.document);
-        let resolved = layout.resolve(crate::render_primitives_bounds(rendered.iter()));
         let width = resolved.total_width.max(1.0);
         let height = resolved.total_height.max(1.0);
         let root_bbox = format!(
@@ -419,12 +547,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
         }
         write_open_tag(&mut out, 2, "page", page_attrs);
 
-        let mut objects: Vec<&SceneObject> = self
-            .document
-            .objects
-            .iter()
-            .filter(|object| object.visible || object.kind() == crate::SceneObjectKind::Text)
-            .collect();
+        // Hidden content must remain editable after saving and reopening.
+        let mut objects: Vec<&SceneObject> = self.document.objects.iter().collect();
         objects.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
         self.write_scene_objects(&mut out, &objects);
         self.write_reaction_schemes(&mut out);
@@ -434,6 +558,12 @@ impl<'a> CdxmlDocumentWriter<'a> {
         out.push_str("  </page>\n");
         out.push_str("</CDXML>\n");
         (out, self.entity_ids)
+    }
+
+    // ChemDraw discards Visible on group containers. Store the effective
+    // visibility on the actual drawing elements without mutating the scene.
+    fn leaf_visible(&self, object: &SceneObject) -> bool {
+        object.visible && !self.hide_descendants
     }
 
     fn write_scene_object(&mut self, out: &mut String, object: &SceneObject) {
@@ -506,8 +636,14 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if let Some(line_type) = table_border_line_type(table.default_border.line_style) {
             attrs.push(("LineType", line_type.to_string()));
         }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
+        }
         write_open_tag(out, 4, "table", attrs);
-        for cell in &table.cells {
+        // ChemDraw also uses the physical page sequence to place table cells.
+        let mut cells: Vec<_> = table.cells.iter().collect();
+        cells.sort_by_key(|cell| (cell.row, cell.column));
+        for cell in cells {
             if cell.row >= table.rows || cell.column >= table.columns {
                 continue;
             }
@@ -522,7 +658,11 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 6,
                 "page",
                 vec![
-                    ("id", self.alloc_id()),
+                    (
+                        "id",
+                        self.claim_source_id(cell.id.strip_prefix("cell_cdxml_").map(str::to_owned))
+                            .unwrap_or_else(|| self.alloc_id()),
+                    ),
                     ("BoundingBox", fmt_bbox(bounds)),
                     ("BoundsInParent", fmt_bbox(bounds)),
                     ("HeaderPosition", "36".to_string()),
@@ -559,9 +699,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 let Some(content) = self.document.find_scene_object(content_id) else {
                     continue;
                 };
-                if content.visible || content.kind() == crate::SceneObjectKind::Text {
-                    self.write_scene_object(out, content);
-                }
+                let mut cell_content = content.clone();
+                translate_table_content_to_cell(&mut cell_content, [bounds[0], bounds[1]]);
+                self.write_scene_object(out, &cell_content);
             }
             write_indent(out, 6);
             out.push_str("</page>\n");
@@ -590,7 +730,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("BoundingBox", fmt_bbox(bbox)),
                 (
                     "Visible",
-                    if object.visible { "yes" } else { "no" }.to_string(),
+                    if self.leaf_visible(object) { "yes" } else { "no" }.to_string(),
                 ),
                 ("LineWidth", fmt_num(grid.style.line_width)),
                 ("BoldWidth", fmt_num(grid.style.bold_width)),
@@ -656,11 +796,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                         ("SGDataType", row.data_type.clone()),
                         (
                             "SGDataValue",
-                            if datum.value.display.is_empty() {
-                                datum.value.canonical.clone()
-                            } else {
-                                datum.value.display.clone()
-                            },
+                            datum.value.cdxml_grid_value(&row.property_type),
                         ),
                         (
                             "IsEdited",
@@ -809,7 +945,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if !object.name.is_empty() {
             attrs.push(("Name", object.name.clone()));
         }
-        if !object.visible {
+        if !self.leaf_visible(object) {
             attrs.push(("Visible", fmt_cdxml_bool(false).to_string()));
         }
         if let Some(bbox) = object.payload.bbox {
@@ -864,7 +1000,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if !object.name.is_empty() {
             attrs.push(("Name", object.name.clone()));
         }
-        if !object.visible {
+        if !self.leaf_visible(object) {
             attrs.push(("Visible", fmt_cdxml_bool(false).to_string()));
         }
         if let Some(bbox) = object.payload.bbox {
@@ -1073,6 +1209,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if (spectrum.y_scale - 1.0).abs() > crate::EPSILON {
             attrs.push(("YScale", fmt_num(spectrum.y_scale)));
         }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
+        }
         write_open_tag(out, 4, "spectrum", attrs);
         out.push('\n');
         for chunk in spectrum.data_points.chunks(8) {
@@ -1200,6 +1339,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if object.transform.rotate.abs() > crate::EPSILON {
             attrs.push(("RotationAngle", fmt_num(object.transform.rotate)));
         }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
+        }
         write_open_tag(out, 4, "embeddedobject", attrs);
         out.push_str("</embeddedobject>\n");
     }
@@ -1224,6 +1366,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                         .copied()
                         .filter(|candidate| {
                             candidate.object_type == "molecule"
+                                && candidate.visible == object.visible
                                 && cdxml_bond_crossing_scope(candidate) == scope
                         })
                         .collect();
@@ -1244,7 +1387,15 @@ impl<'a> CdxmlDocumentWriter<'a> {
             return;
         }
         if object.meta.get("kind").and_then(Value::as_str) == Some("bracket-group") {
-            self.write_scene_object_children(out, object);
+            if object.visible {
+                self.write_scene_object_children(out, object);
+            } else {
+                let mut pair = object.clone();
+                for child in &mut pair.children {
+                    child.visible = false;
+                }
+                self.write_scene_object_children(out, &pair);
+            }
             return;
         }
         let mut scratch = self.document.clone();
@@ -1266,23 +1417,23 @@ impl<'a> CdxmlDocumentWriter<'a> {
             ]);
         writeln!(
             out,
-            "    <group id=\"{}\" BoundingBox=\"{}\" Z=\"{}\">",
+            "    <group id=\"{}\" BoundingBox=\"{}\" Z=\"{}\"{}>",
             self.object_cdxml_id(object),
             fmt_bbox(bbox),
-            object.z_index
+            object.z_index,
+            visibility_attribute(object)
         )
         .expect("writing group should not fail");
 
+        let inherited = self.hide_descendants;
+        self.hide_descendants |= !object.visible;
         self.write_scene_object_children(out, object);
+        self.hide_descendants = inherited;
         out.push_str("    </group>\n");
     }
 
     fn write_scene_object_children(&mut self, out: &mut String, object: &SceneObject) {
-        let mut children: Vec<&SceneObject> = object
-            .children
-            .iter()
-            .filter(|child| child.visible || child.kind() == crate::SceneObjectKind::Text)
-            .collect();
+        let mut children: Vec<&SceneObject> = object.children.iter().collect();
         children.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.id.cmp(&b.id)));
         self.write_scene_objects(out, &children);
     }
@@ -1383,12 +1534,15 @@ impl<'a> CdxmlDocumentWriter<'a> {
             .unwrap_or(10);
         writeln!(
             out,
-            "    <fragment id=\"{}\" BoundingBox=\"{}\" Z=\"{}\">",
+            "    <fragment id=\"{}\" BoundingBox=\"{}\" Z=\"{}\"{}>",
             fragment_id,
             fmt_bbox(bbox),
-            z_index
+            z_index,
+            visibility_attribute(components[0].0)
         )
         .expect("writing fragment should not fail");
+        let inherited = self.hide_descendants;
+        self.hide_descendants |= !components[0].0.visible;
 
         let mut node_ids = BTreeMap::new();
         for (_, fragment) in &components {
@@ -1402,15 +1556,20 @@ impl<'a> CdxmlDocumentWriter<'a> {
         }
         self.node_ids.extend(node_ids.clone());
         self.entity_ids.extend(node_ids.clone());
+        let options = crate::engine::editor_options_from_document(self.document);
         for (object, fragment) in &components {
             let enhanced_stereo = cdxml_enhanced_stereo_by_node(fragment);
             for node in &fragment.nodes {
+                let collapsed =
+                    crate::engine::collapsed_terminal_label_fragment(fragment, node, &options);
                 self.write_node(
                     out,
                     object,
                     node,
                     &node_ids[&node.id],
                     enhanced_stereo.get(&node.id),
+                    collapsed.as_ref(),
+                    fragment,
                 );
             }
         }
@@ -1449,6 +1608,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 .expect("writing colored molecular area should not fail");
             }
         }
+        self.hide_descendants = inherited;
         out.push_str("    </fragment>\n");
     }
 
@@ -1459,6 +1619,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
         node: &Node,
         cdxml_id: &str,
         enhanced_stereo: Option<&CdxmlEnhancedStereo>,
+        collapsed: Option<&MoleculeFragment>,
+        fragment: &MoleculeFragment,
     ) {
         let point = object_local_point(object, node.position);
         let label_text = node
@@ -1478,6 +1640,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         let is_query_list = !node.atom_properties.element_list.is_empty()
             || !node.atom_properties.generic_list.is_empty();
         let mut attrs = vec![("id", cdxml_id.to_string())];
+        if self.hide_descendants {
+            attrs.push(("Visible", "no".to_string()));
+        }
         if !imported_generated_node_position_is_unchanged(node, point) {
             attrs.push(("p", fmt_point(point)));
         }
@@ -1501,6 +1666,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
             attrs.push(("NodeType", "ElementList".to_string()));
         } else if node.external_connection.is_some() {
             attrs.push(("NodeType", "ExternalConnectionPoint".to_string()));
+        } else if collapsed.is_some() {
+            attrs.push(("NodeType", "Fragment".to_string()));
         } else if let Some(node_type) = imported_node_type {
             attrs.push(("NodeType", node_type.to_string()));
         } else if is_nickname {
@@ -1679,7 +1846,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 if value { "yes" } else { "no" }.to_string(),
             ));
         }
-        if let Some(num_hydrogens) = cdxml_node_num_hydrogens_for_export(node) {
+        if let Some(num_hydrogens) = cdxml_node_num_hydrogens_for_export(node, fragment) {
             attrs.push(("NumHydrogens", num_hydrogens.to_string()));
         }
         if let Some(implicit_hydrogens) = node
@@ -1700,8 +1867,11 @@ impl<'a> CdxmlDocumentWriter<'a> {
         let exported_label = node.label.as_ref().filter(|label| {
             label.has_visible_text() && !cdxml_generated_node_label_is_automatic(label)
         });
-        if exported_label.is_some() || !node.nmr_assignments.is_empty() {
+        if exported_label.is_some() || collapsed.is_some() || !node.nmr_assignments.is_empty() {
             write_open_tag(out, 6, "n", attrs);
+            if let Some(fragment) = collapsed {
+                self.write_collapsed_terminal_fragment(out, object, fragment);
+            }
             if let Some(label) = exported_label {
                 self.write_node_label(out, object, node, label);
             }
@@ -1712,6 +1882,28 @@ impl<'a> CdxmlDocumentWriter<'a> {
         } else {
             write_empty_tag(out, 6, "n", attrs);
         }
+    }
+
+    fn write_collapsed_terminal_fragment(
+        &mut self,
+        out: &mut String,
+        object: &SceneObject,
+        fragment: &MoleculeFragment,
+    ) {
+        write_open_tag(out, 8, "fragment", vec![("id", self.alloc_id())]);
+        let ids: BTreeMap<_, _> = fragment
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), self.alloc_id()))
+            .collect();
+        for node in &fragment.nodes {
+            self.write_node(out, object, node, &ids[&node.id], None, None, fragment);
+        }
+        for bond in &fragment.bonds {
+            let id = self.alloc_id();
+            self.write_bond(out, bond, &id, &ids, "embedded-label");
+        }
+        out.push_str("        </fragment>\n");
     }
 
     fn write_node_label(
@@ -1918,6 +2110,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 },
             ),
         ];
+        if self.hide_descendants {
+            attrs.push(("Visible", "no".to_string()));
+        }
         let topology = match bond.properties.topology {
             crate::BondTopology::Unspecified => None,
             crate::BondTopology::Ring => Some("Ring"),
@@ -1940,7 +2135,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if let Some(value) = reaction {
             attrs.push(("RxnParticipation", value.to_string()));
         }
+        let unknown_alkene = bond.has_unknown_alkene_stereo();
         let absolute_stereo = match bond.properties.absolute_stereo {
+            _ if unknown_alkene => Some("N"),
             crate::BondAbsoluteStereo::Unspecified => None,
             crate::BondAbsoluteStereo::None => Some("N"),
             crate::BondAbsoluteStereo::E => Some("E"),
@@ -1974,7 +2171,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if let Some(value) = bond_endpoint_attachment(bond, "end") {
             attrs.push(("EndAttach", value.to_string()));
         }
-        if canonicalizes_topology_only_aromatic_dash(bond) {
+        if unknown_alkene {
+            attrs.push(("Display", "Wavy".to_string()));
+        } else if canonicalizes_topology_only_aromatic_dash(bond) {
             // ChemDraw lays out coordinate-free Order=1.5 + Dash transport
             // bonds as ordinary solid single bonds and saves that normalized
             // result. Emit the explicit default so interchange merging cannot
@@ -1986,7 +2185,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
             .meta
             .pointer("/import/cdxml/display")
             .and_then(Value::as_str)
-            .filter(|display| !display.is_empty())
+            .filter(|display| {
+                !display.is_empty() && bond.meta.get("alkeneStyleEdited").is_none()
+            })
         {
             // Order=1.5 and Display are independent. Preserve an authored
             // display when it remains the document's live display semantics.
@@ -2049,9 +2250,12 @@ impl<'a> CdxmlDocumentWriter<'a> {
     fn prepare_annotation_basis_ids(&mut self) {
         let node_ids = self
             .document
-            .editable_fragments()
+            .scene_objects()
             .into_iter()
-            .flat_map(|entry| entry.fragment.nodes.iter().map(|node| node.id.clone()))
+            .filter(|object| object.object_type == "molecule")
+            .filter_map(|object| self.document.resources.get(object.payload.resource_ref.as_ref()?))
+            .filter_map(|resource| resource.data.as_fragment())
+            .flat_map(|fragment| fragment.nodes.iter().map(|node| node.id.clone()))
             .collect::<Vec<_>>();
         for node_id in node_ids {
             if !self.entity_ids.contains_key(&node_id) {
@@ -2118,6 +2322,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
             ("color", self.colors.id_for(&stroke)),
             ("Z", object.z_index.to_string()),
         ];
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
+        }
         let is_arrow = arrow.is_some()
             || object
                 .meta
@@ -2382,6 +2589,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 attrs.push((attribute, fmt_num(value * 100.0)));
             }
         }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
+        }
         write_empty_tag(out, 4, "curve", attrs);
     }
 
@@ -2452,6 +2662,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
             if shadowed {
                 attrs.push(("ShadowSize", fmt_num(shadow_size * 100.0)));
             }
+            if !self.leaf_visible(object) {
+                attrs.push(("Visible", "no".to_string()));
+            }
             write_empty_tag(out, 4, "graphic", attrs);
             return;
         }
@@ -2475,7 +2688,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
         }
         if kind == "tlcPlate" {
             let plate_id = self.object_cdxml_id(object);
-            let color_id = self.colors.id_for(color);
+            // The plate color controls the outline and guides, not its paper fill.
+            let color_id = self.colors.id_for(stroke.as_deref().unwrap_or(color));
             let origin_fraction = object
                 .payload
                 .extra
@@ -2507,6 +2721,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 "tlcplate",
                 vec![
                     ("id", plate_id),
+                    ("Visible", fmt_cdxml_bool(self.leaf_visible(object)).to_string()),
                     ("OriginFraction", fmt_num(origin_fraction)),
                     ("SolventFrontFraction", fmt_num(solvent_fraction)),
                     ("ShowOrigin", bool_attr("showOrigin", true)),
@@ -2523,15 +2738,13 @@ impl<'a> CdxmlDocumentWriter<'a> {
                     ("color", color_id.clone()),
                     (
                         "alpha",
-                        fmt_num(
+                        cdxml_alpha(
                             object
                                 .payload
                                 .extra
                                 .get("alpha")
                                 .and_then(Value::as_f64)
-                                .unwrap_or(1.0)
-                                .clamp(0.0, 1.0)
-                                * 65535.0,
+                                .unwrap_or(1.0),
                         ),
                     ),
                     (
@@ -2607,7 +2820,13 @@ impl<'a> CdxmlDocumentWriter<'a> {
                         6,
                         "tlclane",
                         vec![
-                            ("id", self.alloc_id()),
+                            (
+                                "id",
+                                self.claim_source_id(
+                                    lane.get("id").and_then(Value::as_str).map(str::to_owned),
+                                )
+                                .unwrap_or_else(|| self.alloc_id()),
+                            ),
                             (
                                 "Visible",
                                 if lane.get("visible").and_then(Value::as_bool).unwrap_or(true) {
@@ -2622,7 +2841,13 @@ impl<'a> CdxmlDocumentWriter<'a> {
                     if let Some(spots) = lane.get("spots").and_then(Value::as_array) {
                         for spot in spots {
                             let mut attrs = vec![
-                                ("id", self.alloc_id()),
+                                (
+                                    "id",
+                                    self.claim_source_id(
+                                        spot.get("id").and_then(Value::as_str).map(str::to_owned),
+                                    )
+                                    .unwrap_or_else(|| self.alloc_id()),
+                                ),
                                 (
                                     "Rf",
                                     fmt_num(spot.get("rf").and_then(Value::as_f64).unwrap_or(0.15)),
@@ -2661,10 +2886,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                                 attrs.push(("Visible", "no".to_string()));
                             }
                             if let Some(alpha) = spot.get("alpha").and_then(Value::as_f64) {
-                                attrs.push((
-                                    "alpha",
-                                    fmt_num((alpha.clamp(0.0, 1.0) * 65535.0).round()),
-                                ));
+                                attrs.push(("alpha", cdxml_alpha(alpha)));
                             }
                             if let Some(spot_color) = spot.get("color").and_then(Value::as_str) {
                                 attrs.retain(|(name, _)| *name != "color");
@@ -2728,6 +2950,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         }
         if shadowed {
             attrs.push(("ShadowSize", fmt_num(shadow_size * 100.0)));
+        }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
         }
         write_empty_tag(out, 4, "graphic", attrs);
     }
@@ -2810,7 +3035,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
             ("color", self.colors.id_for(&data.color)),
             (
                 "Visible",
-                if object.visible { "yes" } else { "no" }.to_string(),
+                if self.leaf_visible(object) { "yes" } else { "no" }.to_string(),
             ),
             ("Z", object.z_index.to_string()),
         ];
@@ -2903,11 +3128,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("LabelFace", gel.label_face.to_string()),
                 ("LabelsAngle", fmt_num(gel.labels_angle)),
                 ("LabelText", gel.label_text.clone()),
-                (
-                    "alpha",
-                    fmt_num((gel.alpha.clamp(0.0, 1.0) * 65535.0).round()),
-                ),
-                ("Visible", yes_no(object.visible)),
+                ("alpha", cdxml_alpha(gel.alpha)),
+                ("Visible", yes_no(self.leaf_visible(object))),
                 ("Z", object.z_index.to_string()),
                 ("color", color_id),
             ],
@@ -2948,10 +3170,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                         ("CurveType", band.curve_type.to_string()),
                         ("ShowValue", yes_no(band.show_value)),
                         ("Visible", yes_no(band.visible)),
-                        (
-                            "alpha",
-                            fmt_num((band.alpha.clamp(0.0, 1.0) * 65535.0).round()),
-                        ),
+                        ("alpha", cdxml_alpha(band.alpha)),
                         ("color", self.colors.id_for(&band.color)),
                         ("Z", band.z_index.to_string()),
                     ],
@@ -2993,14 +3212,14 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("color", color_id.clone()),
                 (
                     "Visible",
-                    if object.visible { "yes" } else { "no" }.to_string(),
+                    if self.leaf_visible(object) { "yes" } else { "no" }.to_string(),
                 ),
                 ("Z", object.z_index.to_string()),
             ],
         );
         self.write_plasmid_map_center(out, plasmid, center, &color_id);
         self.write_plasmid_map_regions(out, plasmid, center);
-        self.write_plasmid_map_markers(out, plasmid, center);
+        self.write_plasmid_map_markers(out, plasmid, center, None);
         write_indent(out, 4);
         out.push_str("</plasmidmap>\n");
     }
@@ -3068,16 +3287,12 @@ impl<'a> CdxmlDocumentWriter<'a> {
         let major = Point::new(center.x + plasmid.radius, center.y);
         let minor = Point::new(center.x, center.y + plasmid.radius);
         for region in &plasmid.regions {
-            let start_point = plasmid_map_point(
-                center,
-                plasmid.radius + region.offset,
-                plasmid.angle_degrees(region.start),
-            );
-            let end_point = plasmid_map_point(
-                center,
-                plasmid.radius + region.offset,
-                plasmid.angle_degrees(region.end),
-            );
+            let start = plasmid.angle_degrees(region.start);
+            let end = plasmid.angle_degrees(region.end);
+            let sweep = (end - start).rem_euclid(360.0);
+            let radius = plasmid.radius + region.offset;
+            let start_point = plasmid_map_point(center, radius, start);
+            let end_point = plasmid_map_point(center, radius, end);
             let mut attrs = vec![
                 ("id", self.alloc_id()),
                 ("RegionStart", region.start.to_string()),
@@ -3100,17 +3315,15 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("HeadSize", "600".to_string()),
                 ("ArrowheadCenterSize", "600".to_string()),
                 ("ArrowheadWidth", "150".to_string()),
-                ("AngularSize", "300".to_string()),
+                ("AngularSize", fmt_num(sweep)),
                 ("ArrowShaftSpacing", fmt_num((region.width * 100.0).round())),
-                ("Head3D", fmt_point3(end_point)),
-                ("Tail3D", fmt_point3(start_point)),
+                // ChemDraw associates the region start with ArrowheadHead.
+                ("Head3D", fmt_point3(start_point)),
+                ("Tail3D", fmt_point3(end_point)),
                 ("Center3D", fmt_point3(center)),
                 ("MajorAxisEnd3D", fmt_point3(major)),
                 ("MinorAxisEnd3D", fmt_point3(minor)),
-                (
-                    "alpha",
-                    fmt_num((region.alpha.clamp(0.0, 1.0) * 65535.0).round()),
-                ),
+                ("alpha", cdxml_alpha(region.alpha)),
                 ("color", self.colors.id_for(&region.color)),
             ];
             if region.arrow_at_start {
@@ -3119,7 +3332,19 @@ impl<'a> CdxmlDocumentWriter<'a> {
             if region.arrow_at_end {
                 attrs.push(("ArrowheadTail", "Full".to_string()));
             }
-            write_empty_tag(out, 6, "plasmidregion", attrs);
+            let owner = Some(region.id.as_str());
+            if plasmid
+                .markers
+                .iter()
+                .any(|marker| marker.region_id.as_deref() == owner)
+            {
+                write_open_tag(out, 6, "plasmidregion", attrs);
+                self.write_plasmid_map_markers(out, plasmid, center, owner);
+                write_indent(out, 6);
+                out.push_str("</plasmidregion>\n");
+            } else {
+                write_empty_tag(out, 6, "plasmidregion", attrs);
+            }
         }
     }
 
@@ -3128,8 +3353,14 @@ impl<'a> CdxmlDocumentWriter<'a> {
         out: &mut String,
         plasmid: &crate::PlasmidMapData,
         center: Point,
+        owner: Option<&str>,
     ) {
-        for marker in &plasmid.markers {
+        let indent = if owner.is_some() { 8 } else { 6 };
+        for marker in plasmid
+            .markers
+            .iter()
+            .filter(|marker| marker.region_id.as_deref() == owner)
+        {
             let position_angle = plasmid.angle_degrees(marker.position);
             let label_angle = marker.label_angle.unwrap_or(position_angle);
             let ring_point = plasmid_map_point(center, plasmid.radius, position_angle);
@@ -3142,7 +3373,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 marker.position as f64 / plasmid.number_base_pairs as f64 * 600.0 * 65536.0;
             write_open_tag(
                 out,
-                6,
+                indent,
                 "plasmidmarker",
                 vec![
                     ("id", self.alloc_id()),
@@ -3157,7 +3388,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
             );
             write_open_tag(
                 out,
-                8,
+                indent + 2,
                 "t",
                 vec![
                     ("p", fmt_point(label_point)),
@@ -3168,7 +3399,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
             );
             write_text_tag(
                 out,
-                10,
+                indent + 4,
                 "s",
                 vec![
                     ("font", plasmid.label_font.to_string()),
@@ -3177,11 +3408,11 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ],
                 &marker.label,
             );
-            write_indent(out, 8);
+            write_indent(out, indent + 2);
             out.push_str("</t>\n");
             write_empty_tag(
                 out,
-                8,
+                indent + 2,
                 "arrow",
                 vec![
                     ("id", self.alloc_id()),
@@ -3192,7 +3423,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                     ("color", self.colors.id_for(&marker.color)),
                 ],
             );
-            write_indent(out, 6);
+            write_indent(out, indent);
             out.push_str("</plasmidmarker>\n");
         }
     }
@@ -3257,6 +3488,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
                     attrs.push(("OvalType", oval_type.to_string()));
                 }
             }
+            if !self.leaf_visible(object) {
+                attrs.push(("Visible", "no".to_string()));
+            }
             write_empty_tag(out, 4, "graphic", attrs);
             return;
         }
@@ -3270,6 +3504,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
         if let Some(stroke_width) = style.and_then(|style| style_number_value(style, "strokeWidth"))
         {
             attrs.push(("LineWidth", fmt_num(stroke_width)));
+        }
+        if !self.leaf_visible(object) {
+            attrs.push(("Visible", "no".to_string()));
         }
         write_empty_tag(out, 4, "graphic", attrs);
     }
@@ -3352,6 +3589,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("BoundingBox", fmt_bbox(symbol_bbox)),
                 ("Z", object.z_index.to_string()),
             ];
+            if !self.leaf_visible(object) {
+                attrs.push(("Visible", "no".to_string()));
+            }
             if is_stereo_badge {
                 attrs.push(("FrameType", "None".to_string()));
                 attrs.push(("LineWidth", fmt_num(stroke_width)));
@@ -3409,7 +3649,15 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 .get("representAttribute")
                 .and_then(Value::as_str)
                 .or_else(|| {
-                    (kind == "electron" && represented_node.is_some()).then_some("Radical")
+                    crate::electron_symbol_chemistry(&kind).and_then(|chemistry| {
+                        if chemistry.radical_delta != 0 {
+                            Some("Radical")
+                        } else if chemistry.charge_delta != 0 {
+                            Some("Charge")
+                        } else {
+                            None
+                        }
+                    })
                 });
             if let (Some(node_id), Some(attribute)) = (represented_node, represented_attribute) {
                 write_open_tag(out, 4, "graphic", attrs);
@@ -3491,6 +3739,9 @@ impl<'a> CdxmlDocumentWriter<'a> {
             {
                 attrs.push(("LineWidth", fmt_num(stroke_width)));
             }
+            if !self.leaf_visible(object) {
+                attrs.push(("Visible", "no".to_string()));
+            }
             write_empty_tag(out, 4, "graphic", attrs);
             return;
         }
@@ -3498,11 +3749,14 @@ impl<'a> CdxmlDocumentWriter<'a> {
         let right_x = bbox[2];
         let top = bbox[1];
         let bottom = bbox[3];
-        write_empty_tag(
-            out,
-            4,
-            "graphic",
-            vec![
+        let visible = self.leaf_visible(object);
+        let mut write_side = |mut attrs: Vec<(&str, String)>| {
+            if !visible {
+                attrs.push(("Visible", "no".to_string()));
+            }
+            write_empty_tag(out, 4, "graphic", attrs);
+        };
+        write_side(vec![
                 ("id", self.object_cdxml_id(object)),
                 ("GraphicType", "Bracket".to_string()),
                 ("BracketType", bracket_type.to_string()),
@@ -3510,13 +3764,8 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("BoundingBox", fmt_bbox([left_x, bottom, left_x, top])),
                 ("LipSize", "60".to_string()),
                 ("Z", object.z_index.to_string()),
-            ],
-        );
-        write_empty_tag(
-            out,
-            4,
-            "graphic",
-            vec![
+        ]);
+        write_side(vec![
                 ("id", self.alloc_id()),
                 ("GraphicType", "Bracket".to_string()),
                 ("BracketType", bracket_type.to_string()),
@@ -3524,8 +3773,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 ("BoundingBox", fmt_bbox([right_x, top, right_x, bottom])),
                 ("LipSize", "60".to_string()),
                 ("Z", (object.z_index + 1).to_string()),
-            ],
-        );
+        ]);
     }
 
     fn write_text_object(&mut self, out: &mut String, object: &SceneObject) {
@@ -3643,6 +3891,18 @@ impl<'a> CdxmlDocumentWriter<'a> {
             ("Z", object.z_index.to_string()),
             ("UTF8Text", text.clone()),
         ];
+        if let Some(value) = imported_cdxml_object_attr(object, "interpretChemically") {
+            attrs.push(("InterpretChemically", value.to_string()));
+        } else if !is_chemical_property_display
+            && matches!(
+                object.meta.get("role").and_then(Value::as_str),
+                None | Some("free_text")
+            )
+        {
+            // An unbound caption is text in the scene. A reader must not
+            // turn a chemical-looking caption into an atom or fragment.
+            attrs.push(("InterpretChemically", "no".to_string()));
+        }
         if object
             .meta
             .pointer("/import/cdxml/authoredBoundingBox")
@@ -3651,7 +3911,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
         {
             attrs.insert(2, ("BoundingBox", fmt_bbox(bbox)));
         }
-        if !object.visible {
+        if !self.leaf_visible(object) {
             attrs.push(("Visible", "no".to_string()));
         }
         for (name, xml_name) in [
@@ -3933,6 +4193,13 @@ impl<'a> CdxmlDocumentWriter<'a> {
             return extent;
         }
         (extent / self.editing_scale.max(crate::EPSILON) * 65536.0).round()
+    }
+}
+
+fn translate_table_content_to_cell(object: &mut SceneObject, origin: [f64; 2]) {
+    super::translate_cell_coordinates(object, -origin[0], -origin[1]);
+    for child in &mut object.children {
+        translate_table_content_to_cell(child, origin);
     }
 }
 

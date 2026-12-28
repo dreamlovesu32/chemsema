@@ -52,16 +52,12 @@ pub(super) fn midpoint(first: Point, second: Point) -> Point {
 }
 
 pub(super) fn compact_polygon_points(points: Vec<Point>) -> Vec<Point> {
-    let mut out = Vec::new();
-    for point in points {
-        if out
-            .last()
-            .is_some_and(|last: &Point| last.distance(point) <= 1.0e-6)
-        {
-            continue;
-        }
-        out.push(point);
-    }
+    let mut out = points;
+    out.dedup_by(|next, previous| {
+        (next.x - previous.x).abs() <= 1.0e-6
+            && (next.y - previous.y).abs() <= 1.0e-6
+            && previous.distance(*next) <= 1.0e-6
+    });
     if out.len() >= 2
         && out
             .first()

@@ -24,7 +24,197 @@ pub(super) fn import_logical_objects(
         implicit_object_tag_positioning_is_absolute,
         &mut data,
     );
+    data.normalize_imported_bracket_tag_ids();
     data
+}
+
+// Keep a foreign represent-only symbol purely visual when the atom
+// already carries its value. Only restore our own unambiguous edit state.
+pub(super) fn restore_symbol_effects(
+    data: &mut crate::LogicalObjectData,
+    objects: &[SceneObject],
+    resources: &mut BTreeMap<String, Resource>,
+) {
+    let mut tags = BTreeMap::<&str, Vec<(usize, &str)>>::new();
+    for (i, t) in data.object_tags.iter().enumerate() {
+        if t.name == SYMBOL_EFFECT_TAG && !t.visible && t.tag_type == crate::ObjectTagType::String {
+            if let (Some(owner), Some(value)) = (t.owner_entity_id.as_deref(), t.value.as_deref()) {
+                tags.entry(owner).or_default().push((i, value));
+            }
+        }
+    }
+    if tags.is_empty() {
+        return;
+    }
+    let mut by_atom = BTreeMap::<&str, Vec<&SceneObject>>::new();
+    for obj in objects.iter().filter(|o| o.object_type == "symbol") {
+        // Linked lone pairs were restored separately. Their presence must
+        // not hide the single charge or radical effect on the same atom.
+        if obj.payload.extra.get("kind").and_then(Value::as_str) == Some("lone-pair")
+            && !obj.payload.extra.contains_key("representAttribute")
+        {
+            continue;
+        }
+        if let Some(id) = obj
+            .payload
+            .extra
+            .get("representObjectId")
+            .and_then(Value::as_str)
+        {
+            by_atom.entry(id).or_default().push(obj);
+        }
+    }
+    let mut used = BTreeSet::new();
+    for n in resources
+        .values_mut()
+        .filter_map(|r| r.data.as_fragment_mut())
+        .flat_map(|f| &mut f.nodes)
+    {
+        let Some(&[obj]) = by_atom.get(n.id.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        let Some(&[(index, value)]) = tags.get(obj.id.as_str()).map(Vec::as_slice) else {
+            continue;
+        };
+        let extra = &obj.payload.extra;
+        let Some(kind) = extra.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(effect) = crate::electron_symbol_chemistry(kind) else {
+            continue;
+        };
+        let Some(attribute) = extra.get("representAttribute").and_then(Value::as_str) else {
+            continue;
+        };
+        let auto = n.label.is_some();
+        let expected = format!(
+            "{}:{kind}:{}:{}:{}",
+            n.id,
+            n.atomic_number,
+            n.num_hydrogens,
+            u8::from(auto)
+        );
+        if value != expected
+            || n.charge != effect.charge_delta
+            || !((attribute.eq_ignore_ascii_case("charge") && effect.charge_delta != 0)
+                || (attribute.eq_ignore_ascii_case("radical") && effect.radical_delta != 0))
+            || ![0, effect.radical_delta].contains(&crate::node_radical_count(n))
+        {
+            continue;
+        }
+        if let Some(label) = &n.label {
+            let formula =
+                crate::engine::implicit_hydrogen_label_text_for_count(&n.element, n.num_hydrogens);
+            if label.source_text.as_deref().unwrap_or(&label.text) != formula {
+                continue;
+            }
+            crate::engine::mark_shortcut_implicit_hydrogen_label(n, &formula);
+        }
+        n.meta["symbolBaseCharge"] = serde_json::json!(0);
+        n.meta["symbolBaseRadicalCount"] = serde_json::json!(0);
+        n.meta["import"]["cdxml"]["explicitNumHydrogens"] = Value::Null;
+        used.insert(index);
+    }
+    let mut i = 0;
+    data.object_tags.retain(|_| {
+        let keep = !used.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
+// Resolve only an unambiguous pair of hidden tags on a node and a lone
+// pair. Leave unknown, partial and conflicting metadata with its owner.
+pub(super) fn restore_lone_pair_links(
+    root: &XmlNode,
+    data: &mut crate::LogicalObjectData,
+    objects: &mut [SceneObject],
+    resources: &BTreeMap<String, Resource>,
+) {
+    let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+    for (i, tag) in data.object_tags.iter().enumerate() {
+        if tag.name == LONE_PAIR_TAG && !tag.visible && tag.tag_type == crate::ObjectTagType::String
+        {
+            if let Some(key) = tag.value.as_deref().filter(|k| !k.is_empty()) {
+                groups.entry(key).or_default().push(i);
+            }
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    // ChemDraw can remove the native atom reference on a drag while
+    // retaining both private tags. Only an explicit detachment warning
+    // on this graphic can override that otherwise valid fallback.
+    let detached: BTreeSet<_> = descendants(root)
+        .into_iter()
+        .filter(|node| node.is("graphic"))
+        .filter(|node| {
+            node.attr("Warning").is_some_and(|warning| {
+                warning.lines().any(|line| {
+                    line.trim()
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case("Chemical symbol is not associated with an atom")
+                })
+            })
+        })
+        .filter_map(|node| node.attr("id"))
+        .collect();
+    let atoms: BTreeSet<_> = resources
+        .values()
+        .filter_map(|r| r.data.as_fragment())
+        .flat_map(|f| f.nodes.iter().map(|n| n.id.as_str()))
+        .collect();
+    let mut links = BTreeMap::<&str, Vec<(&str, usize, usize)>>::new();
+    for indexes in groups.values() {
+        let &[a, b] = indexes.as_slice() else {
+            continue;
+        };
+        let (Some(x), Some(y)) = (
+            data.object_tags[a].owner_entity_id.as_deref(),
+            data.object_tags[b].owner_entity_id.as_deref(),
+        ) else {
+            continue;
+        };
+        let (atom, symbol) = match (atoms.contains(x), atoms.contains(y)) {
+            (true, false) => (x, y),
+            (false, true) => (y, x),
+            _ => continue,
+        };
+        links.entry(symbol).or_default().push((atom, a, b));
+    }
+    let mut used = BTreeSet::new();
+    for object in objects {
+        let Some(candidates) = links.get(object.id.as_str()) else {
+            continue;
+        };
+        let &[(atom, a, b)] = candidates.as_slice() else {
+            continue;
+        };
+        let extra = &mut object.payload.extra;
+        if object.object_type == "symbol"
+            && extra.get("kind").and_then(|k| k.as_str()) == Some("lone-pair")
+            && !extra.contains_key("representObjectId")
+        {
+            // Consume both stale tags so a later save without the warning
+            // cannot silently restore the association.
+            let explicitly_free = object
+                .meta
+                .get("graphicId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| detached.contains(id));
+            if !explicitly_free {
+                extra.insert("representObjectId".into(), serde_json::json!(atom));
+            }
+            used.extend([a, b]);
+        }
+    }
+    let mut index = 0;
+    data.object_tags.retain(|_| {
+        let keep = !used.contains(&index);
+        index += 1;
+        keep
+    });
 }
 
 fn import_alternative_groups(

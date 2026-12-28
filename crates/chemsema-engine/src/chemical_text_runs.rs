@@ -115,7 +115,8 @@ mod tests {
                 infer_display_scripts(&[run(prefix, "normal"), run("12", "chemical")]),
                 expected,
             );
-            let explicit = infer_display_scripts(&[run(prefix, "normal"), run("12", "superscript")]);
+            let explicit =
+                infer_display_scripts(&[run(prefix, "normal"), run("12", "superscript")]);
             assert!(explicit.iter().all(|script| *script == "authored"));
         }
     }

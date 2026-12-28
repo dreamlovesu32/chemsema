@@ -189,7 +189,7 @@ pub(in crate::cdxml) fn append_shape_objects(
             id: format!("obj_shape_{index:03}"),
             object_type: "shape".to_string(),
             name: format!("shape {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(15),
             transform,
@@ -316,7 +316,7 @@ pub(in crate::cdxml) fn append_orbital_shape_objects(
             id: format!("obj_shape_orbital_{index:03}"),
             object_type: "shape".to_string(),
             name: format!("orbital {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(15),
             transform,
@@ -713,7 +713,7 @@ pub(in crate::cdxml) fn append_table_shape_objects(
             id: format!("obj_table_{index:03}"),
             object_type: "table".to_string(),
             name: format!("table {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(15),
             transform: Transform {
@@ -766,21 +766,41 @@ fn table_line_style(value: Option<&str>) -> crate::TableLineStyle {
 }
 
 pub(in crate::cdxml) fn associate_table_cell_contents(root: &XmlNode, objects: &mut [SceneObject]) {
-    let mut page_sources = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut page_sources = BTreeMap::<String, (BTreeSet<String>, [f64; 2])>::new();
     for table in descendants(root)
         .into_iter()
         .filter(|node| node.is("table"))
     {
-        for page in table.direct_children("page") {
-            let Some(page_id) = page.attr("id") else {
-                continue;
-            };
+        let pages: Vec<_> = table
+            .direct_children("page")
+            .filter_map(|page| {
+                let id = page.attr("id")?;
+                let bounds = parse_ordered_bbox(
+                    page.attr("BoundsInParent")
+                        .or_else(|| page.attr("BoundingBox")),
+                )?;
+                let (local, absolute) = cell_coordinate_evidence(page, bounds);
+                Some((page, id, bounds, local, absolute))
+            })
+            .collect();
+        let table_uses_absolute_coordinates =
+            pages.iter().any(|entry| entry.4) && !pages.iter().any(|entry| entry.3);
+        for (page, page_id, bounds, local, absolute) in pages {
             let sources = descendants(page)
                 .into_iter()
                 .filter(|node| !matches!(node.name.as_str(), "page" | "border"))
                 .filter_map(|node| node.attr("id").map(ToString::to_string))
                 .collect();
-            page_sources.insert(page_id.to_string(), sources);
+            // ChemDraw stores children relative to each cell, including when
+            // BoundsInParent and the page BoundingBox both use page coordinates.
+            // Older ChemSema exports authored world coordinates inside these
+            // cells. An unambiguous cell can disambiguate its nearby peers.
+            let offset = if !local && (absolute || table_uses_absolute_coordinates) {
+                [0.0, 0.0]
+            } else {
+                [bounds[0], bounds[1]]
+            };
+            page_sources.insert(page_id.to_string(), (sources, offset));
         }
     }
     let object_sources = objects
@@ -792,6 +812,7 @@ pub(in crate::cdxml) fn associate_table_cell_contents(root: &XmlNode, objects: &
             (object.id.clone(), values)
         })
         .collect::<Vec<_>>();
+    let mut translations = BTreeMap::new();
     for object in objects
         .iter_mut()
         .filter(|object| object.object_type == "table")
@@ -803,16 +824,47 @@ pub(in crate::cdxml) fn associate_table_cell_contents(root: &XmlNode, objects: &
             let Some(page_id) = cell.id.strip_prefix("cell_cdxml_") else {
                 continue;
             };
-            let Some(sources) = page_sources.get(page_id) else {
+            let Some((sources, offset)) = page_sources.get(page_id) else {
                 continue;
             };
             cell.content_object_ids = object_sources
                 .iter()
                 .filter(|(_, object_ids)| !object_ids.is_disjoint(sources))
-                .map(|(object_id, _)| object_id.clone())
+                .map(|(object_id, _)| {
+                    translations.entry(object_id.clone()).or_insert(*offset);
+                    object_id.clone()
+                })
                 .collect();
         }
     }
+    for object in objects {
+        if let Some([dx, dy]) = translations.get(&object.id) {
+            crate::cdxml::translate_cell_coordinates(object, *dx, *dy);
+        }
+    }
+}
+
+fn cell_coordinate_evidence(page: &XmlNode, bounds: [f64; 4]) -> (bool, bool) {
+    let [left, top, right, bottom] = bounds;
+    let mut local = false;
+    let mut absolute = false;
+    for node in descendants(page)
+        .into_iter()
+        .filter(|node| !matches!(node.name.as_str(), "page" | "border"))
+    {
+        let anchor = parse_xy(node.attr("p"))
+            .or_else(|| parse_xyz2(node.attr("Tail3D")))
+            .or_else(|| {
+                parse_ordered_bbox(node.attr("BoundingBox"))
+                    .map(|[x1, y1, x2, y2]| [(x1 + x2) / 2.0, (y1 + y2) / 2.0])
+            });
+        let Some([x, y]) = anchor else { continue };
+        let inside_local = (0.0..=right - left).contains(&x) && (0.0..=bottom - top).contains(&y);
+        let inside_absolute = (left..=right).contains(&x) && (top..=bottom).contains(&y);
+        local |= inside_local && !inside_absolute;
+        absolute |= inside_absolute && !inside_local;
+    }
+    (local, absolute)
 }
 
 fn collect_id_meta_values(value: &Value, values: &mut BTreeSet<String>) {
@@ -900,6 +952,9 @@ pub(in crate::cdxml) fn append_tlc_plate_shape_objects(
                     .filter(|child| child.is("tlcspot"))
                     .map(|spot| {
                         let mut json_spot = serde_json::Map::new();
+                        if let Some(id) = spot.attr("id") {
+                            json_spot.insert("id".to_string(), json!(id));
+                        }
                         json_spot.insert(
                             "rf".to_string(),
                             json!(round2(parse_f64(spot.attr("Rf")).unwrap_or(0.15))),
@@ -948,6 +1003,7 @@ pub(in crate::cdxml) fn append_tlc_plate_shape_objects(
                     })
                     .collect();
                 json!({
+                    "id": lane.attr("id"),
                     "offset": round2((lane_index as f64 + 1.0) / (lane_count as f64 + 1.0)),
                     "visible": parse_yes_no(lane.attr("Visible"), true),
                     "spots": spots,
@@ -1033,7 +1089,7 @@ pub(in crate::cdxml) fn append_tlc_plate_shape_objects(
             id: format!("obj_shape_tlc_{index:03}"),
             object_type: "shape".to_string(),
             name: format!("tlc plate {index}"),
-            visible: true,
+            visible: cdxml_object_visible(node),
             locked: false,
             z_index: parse_i32(node.attr("Z")).unwrap_or(15),
             transform: Transform {
@@ -1110,52 +1166,54 @@ pub(in crate::cdxml) fn append_gel_electrophoresis_objects(
             style_id.clone(),
             json!({
                 "kind": "shape",
-                "fill": "#ffffff",
+                "fill": colors.background(),
                 "stroke": color,
                 "strokeWidth": parse_f64(node.attr("LineWidth")).unwrap_or(defaults.line_width),
                 "dashArray": [],
             }),
         );
-        let lanes = node
-            .children
-            .iter()
-            .filter(|child| child.is("geplane"))
-            .enumerate()
-            .map(|(lane_index, lane)| crate::GelLane {
-                id: lane
-                    .attr("id")
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("lane_{}", lane_index + 1)),
-                label_text: lane.attr("LabelText").unwrap_or("").to_string(),
-                visible: parse_yes_no(lane.attr("Visible"), true),
-                bands: lane
-                    .children
-                    .iter()
-                    .filter(|child| child.is("gepband"))
-                    .enumerate()
-                    .map(|(band_index, band)| crate::GelBand {
-                        id: band.attr("id").map(str::to_string).unwrap_or_else(|| {
-                            format!("band_{}_{}", lane_index + 1, band_index + 1)
-                        }),
-                        value: parse_f64(band.attr("BandValue")).unwrap_or(0.5),
-                        width: normalize_tlc_spot_extent(
-                            parse_f64(band.attr("Width")).unwrap_or(18.0),
-                        ),
-                        height: normalize_tlc_spot_extent(
-                            parse_f64(band.attr("Height")).unwrap_or(3.0),
-                        ),
-                        curve_type: parse_i32(band.attr("CurveType")).unwrap_or(128),
-                        show_value: parse_yes_no(band.attr("ShowValue"), false),
-                        visible: parse_yes_no(band.attr("Visible"), true),
-                        color: colors.resolve(band.attr("color")),
-                        alpha: normalize_cdxml_alpha(
-                            parse_f64(band.attr("alpha")).unwrap_or(65535.0),
-                        ),
-                        z_index: parse_i32(band.attr("Z")).unwrap_or(0),
-                    })
-                    .collect(),
-            })
-            .collect();
+        let unit_id = parse_i32(node.attr("UnitID")).unwrap_or(0);
+        let lanes =
+            node.children
+                .iter()
+                .filter(|child| child.is("geplane"))
+                .enumerate()
+                .map(|(lane_index, lane)| crate::GelLane {
+                    id: lane
+                        .attr("id")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("lane_{}", lane_index + 1)),
+                    label_text: lane.attr("LabelText").unwrap_or("").to_string(),
+                    visible: parse_yes_no(lane.attr("Visible"), true),
+                    bands: lane
+                        .children
+                        .iter()
+                        .filter(|child| child.is("gepband"))
+                        .enumerate()
+                        .map(|(band_index, band)| crate::GelBand {
+                            id: band.attr("id").map(str::to_string).unwrap_or_else(|| {
+                                format!("band_{}_{}", lane_index + 1, band_index + 1)
+                            }),
+                            value: parse_f64(band.attr("BandValue")).unwrap_or(0.5),
+                            width: normalize_tlc_spot_extent(
+                                parse_f64(band.attr("Width")).unwrap_or(18.0),
+                            ),
+                            height: normalize_tlc_spot_extent(
+                                parse_f64(band.attr("Height")).unwrap_or(3.0),
+                            ),
+                            curve_type: parse_i32(band.attr("CurveType"))
+                                .unwrap_or(if unit_id == 0 { 128 } else { 0 }),
+                            show_value: parse_yes_no(band.attr("ShowValue"), false),
+                            visible: parse_yes_no(band.attr("Visible"), true),
+                            color: colors.resolve(band.attr("color")),
+                            alpha: normalize_cdxml_alpha(
+                                parse_f64(band.attr("alpha")).unwrap_or(65535.0),
+                            ),
+                            z_index: parse_i32(band.attr("Z")).unwrap_or(0),
+                        })
+                        .collect(),
+                })
+                .collect();
         let corners = absolute_corners
             .into_iter()
             .collect::<Option<Vec<_>>>()
@@ -1185,7 +1243,7 @@ pub(in crate::cdxml) fn append_gel_electrophoresis_objects(
             lanes,
             start_range: parse_f64(node.attr("StartRange")).unwrap_or(0.0),
             end_range: parse_f64(node.attr("EndRange")).unwrap_or(1.0),
-            unit_id: parse_i32(node.attr("UnitID")).unwrap_or(0),
+            unit_id,
             show_scale: parse_yes_no(node.attr("ShowScale"), false),
             show_borders: parse_yes_no(node.attr("ShowBorders"), true),
             transparent: parse_yes_no(node.attr("Transparent"), false),
@@ -1310,11 +1368,30 @@ pub(in crate::cdxml) fn append_plasmid_map_objects(
                 })
             })
             .collect::<Vec<_>>();
-        let markers = descendants(node)
-            .into_iter()
-            .filter(|child| child.is("plasmidmarker"))
+        // Preserve the XML parent, even when multiple regions share an endpoint.
+        let mut region_index = 0;
+        let markers = node
+            .children
+            .iter()
+            .flat_map(|child| {
+                let owner = if child.is("plasmidregion") {
+                    let index = region_index;
+                    region_index += 1;
+                    let id = child
+                        .attr("id")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("region_{index}"));
+                    regions.iter().find(|r| r.id == id).map(|r| &r.id)
+                } else {
+                    None
+                };
+                descendants(child)
+                    .into_iter()
+                    .filter(|item| item.is("plasmidmarker"))
+                    .map(move |marker| (marker, owner))
+            })
             .enumerate()
-            .filter_map(|(marker_index, marker)| {
+            .filter_map(|(marker_index, (marker, owner))| {
                 let position = marker.attr("Value")?.parse::<u64>().ok()?;
                 let text = marker.children.iter().find(|child| child.is("t"));
                 let label = text
@@ -1330,6 +1407,7 @@ pub(in crate::cdxml) fn append_plasmid_map_objects(
                     (distance - radius, Some(angle))
                 });
                 Some(crate::PlasmidMarker {
+                    region_id: owner.cloned(),
                     id: marker
                         .attr("id")
                         .map(str::to_string)
@@ -1433,13 +1511,5 @@ fn normalize_cdxml_alpha(value: f64) -> f64 {
         (value / 65535.0).clamp(0.0, 1.0)
     } else {
         value.clamp(0.0, 1.0)
-    }
-}
-
-pub(super) fn normalize_tlc_spot_extent(raw: f64) -> f64 {
-    if raw.abs() > 1024.0 {
-        raw / 65536.0
-    } else {
-        raw
     }
 }
