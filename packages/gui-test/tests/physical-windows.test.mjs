@@ -117,6 +117,7 @@ test("physical CDP UI observations are bounded and style-allowlisted", async () 
 test("native input agent opts into physical pixel coordinates for mixed-DPI dialogs", async () => {
   const source = await readFile(new URL("../../../crates/chemsema-gui-test-agent/src/windows.rs", import.meta.url), "utf8");
   assert.match(source, /DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2/);
+  assert.doesNotMatch(source, /\bSetProcessDPIAware\b/);
   assert.match(source, /enable_physical_pixel_coordinates\(\)\?/);
 });
 

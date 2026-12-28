@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evaluateDocumentArrowProperties, evaluateDocumentBondProperties, evaluateDocumentBracketProperties, evaluateDocumentChromatographyProperties, evaluateDocumentNodeProperties, evaluateDocumentOrbitalProperties, evaluateDocumentReports, evaluateDocumentShapeProperties, evaluateDocumentSymbolProperties, evaluateDocumentTableProperties, evaluateDocumentTextProperties, validationLevelForDocumentBytes } from "../src/oracles/document-file.mjs";
+import { evaluateDocumentArrowProperties, evaluateDocumentBondProperties, evaluateDocumentBracketProperties, evaluateDocumentChromatographyProperties, evaluateDocumentNodeProperties, evaluateDocumentOrbitalProperties, evaluateDocumentReports, evaluateDocumentShapeProperties, evaluateDocumentSymbolProperties, evaluateDocumentTableProperties, evaluateDocumentTextProperties, inspectDocumentBytes, validationLevelForDocumentBytes } from "../src/oracles/document-file.mjs";
 
 const validReports = {
   inspect: {
@@ -611,4 +611,12 @@ test("saved-document validation is chemical only when a nonempty molecular graph
   assert.equal(validationLevelForDocumentBytes(arrowOnly), "structural");
   assert.equal(validationLevelForDocumentBytes(molecule), "chemical");
   assert.equal(validationLevelForDocumentBytes(Buffer.from("not-json")), "structural");
+});
+
+
+test("a JSON snapshot named CCJZ cannot satisfy the packaged document oracle", async () => {
+  await assert.rejects(
+    inspectDocumentBytes(Buffer.from('{"format":{"name":"chemsema","version":"0.2"}}'), { format: "ccjz" }),
+    /does not have a ZIP local file header/,
+  );
 });

@@ -1,12 +1,115 @@
 # ChemSema GUI 完整测试总清单与进度
 
-最后更新：2026-08-12
-状态：持续实施；**尚未达到完整 GUI 资格，也尚未达到展示资格**  
-登记场景：**88**
+最后更新 2026-12-28
 
-当前产品候选：`8233f1532d89002e17e3368e0dcfa84417fc1e01b211ac32f3f7db98e755bfc2`（源码闭包 `ae95bb266a9dca9732f9c49265a6fe470349203cc59669c57c5c2ba93123083f`）
+登记场景：**94**。包含 88 个历史场景及第 4.1 节的 6 个新增场景。登记数量不代表同一构建已通过所有实机验收。
 
-当前源码闭包已登记场景资格：**88/88 reusable passed，0 product failed，0 pending，0 qualification diagnostics**。不可变 41/41 qualification 仍有效；后续独立修复与扩展闭包均保留各自候选身份，未把不同 candidate SHA 的报告错误混入单候选 qualification。第 88 场景已补上真实显示方向 oracle：左端 Carbon 的源语义保持 `CH3`，可见字形为 `H3C` 且 Carbon 靠键；两键中心 Carbon 的源语义保持 `CH2`，并按连接键空扇区显示为 `C\nH2`。完整 GUI 功能矩阵仍未完成；按用户 stop boundary，不启动第 89 场景、soak 或大文档测试。
+整合基线采用 EJ 的代码，保留早期测试入口。EJ 曾通过删键保存及重做 36 项、取代基保留 72 项、替换与重画 108 项检查。替换与重画仍需 ChemDraw 复核。DX 的 PowerPoint 普通粘贴曾得到 CDXML 文本框，选择性粘贴 OLE 的结果只核到保存，尚待冷重开。历史结果不能代替整合后的实机复验。
+
+**首要目标为补齐功能**。优先解决科研绘图、保存重开、格式互通及 Office 回编中无法完成的操作。按[执行单](handoffs/SOL_VM_QA.zh-CN.md)核对实装 ChemDraw，保留全部验收要求。
+
+12 月 27 日 W11 扩展至 63 例，候选 DE 第三版有 32 例出现结构、解析或原子间距问题。见 candidate-dg/original/findings.log 和 BUG-212 至 BUG-215。DF 为同源对照构建，禁止发布。DG 首版按 SMILES 中的配体顺序生成楔形键，修复 9 例反转。63 个扩展样例从 31 例通过提高至 40 例，仍有 5 例拒绝、11 例自由基变化、7 例间距不足。ChemDraw 22.2.0.3300 对照同一双手性环分子，控制与产品 MOL 直接另存 CDXML、冷重开删除撤销后回存，四份均保持 S,S。证据见 candidate-bq/attempts/cd04-dg-ring-r01。DG 第二版修正自由基丢失、芳香结构误拒绝和多环挤压。63 个 SMILES 样例全部通过，覆盖直接导出 SDF、重开 CCJS/CDXML/CDX 后导出以及独立读取 CDXML，共 315 次结构核对。间距检查仅判断原子是否过近。另通过 799 项 Rust 测试，见 candidate-dg/revision2/matrix-63.json。BUG-216 咖啡因在底部插入时超出可视区约 17 像素。DH 调整视口，导出文件逐字节不变。两种 Edge 模式各测双手性环、甲基自由基、咖啡因、螺环，8 项均通过插入、撤销、重做、可见性和 SDF 导出核对。见 candidate-dh/evidence.json。DI 合并版 Windows 构建中，尚未原生验收。12 月 27 日补测“复制为 SMILES”。BUG-217 至 BUG-219 涉及卡死、同位素和双键立体信息丢失。旧版 16 例 80 条路径中 21 条结构核对失败，见 candidate-dj/old16/results.json。DJ 修正复制 SMILES 卡死。3 个超时样例恢复，Edge 两种模式下右键复制 6/6 通过（隔离剪贴板）。63 例复制共 239/315 条路径结构一致，直接插入和重开 CCJS 各 63/63，SDF 39/63，CDXML 与 CDX 各 37/63。26 个样例存在差异。见 candidate-dj/findings.log、read-ui.log。尚未通过 Windows 原生验收。DJ 第二版修正同位素、自由基、带电原子的氢数与盐类多对象复制。原有 76 条失败路径修复 55 条，未出现新增差异。复制结果 294/315 一致。剩余 7 个双键构型样例共 21 条路径不一致。另用 RDKit 生成 23 个独立 SDF 样本，一致数由 5 提高至 13，剩余 10 个均涉及双键构型。见 candidate-dj/revision2/results.json 及 revision3/dj2.json。DJ 第二版右键复制通过 12/14。BUG-223 在两种 Edge 模式中均复现，盐类全选后缺少“化学分析”入口，见 candidate-dj/revision2/edge-salt/menu.png。DJ 第三版补上多组分 SMILES 菜单，并按导入的非环碳碳双键几何恢复方向，356 项引擎单元测试通过。DJ 第三版：63 个结构在直接插入及重开 CCJS、SDF、CDXML、CDX 后复制 SMILES，315/315 结构一致。独立生成的 23 个 SDF 全部通过。两种 Edge 模式右键复制 18/18 通过（隔离剪贴板），另通过 770 项 Rust 测试。证据见 candidate-dj/revision3/evidence.json。尚待 Windows 原生复制和实装 ChemDraw 对照。DI 的首次冷启动观测端口失联，保留 di01 失败记录。di02 等待旧端口关闭并使用新端口，通过专机插入咖啡因、撤销重做、保存和完全退出后重开。原两条 SDF 记录及编号、咖啡因、17 条键、8 个标签核对通过。见 candidate-di/attempts/di02-sdf-launch/independent.json。DI 不含 DJ 复制修复。DI 专机从 BQ 升级后通过 Word 回编，原图两条键中仅选中一条进入 Word。独立解析确认嵌入数据和预览更新，三个 Word 进程参与验证，冷重开后保留一个可编辑 OLE 对象。见 candidate-di/word-independent.json。该结果不计入后续 DK 验收。实装 ChemDraw 22.2.0.3300 通过 Ctrl+Alt+C 复制一对双键异构体，与 DJ3 结构一致，字符串写法不同。证据见 candidate-dk/chemdraw/comparison.json。BUG-224 在 ChemSema 中相同快捷键误走普通复制。DL 补齐入口和菜单提示，在两种 Edge 模式测试两种构型、盐类、乳酸与咖啡因，10/10 通过。普通 Ctrl+C 仍保留 CDXML 和结构化 HTML，文本框、重复按键和组合输入未触发快捷复制。见 candidate-dl/comparison.json 与 guard/edge.log。Windows 快捷键复验见 BUG-231。DK02 在专机实测右键复制 SMILES 6/6 通过，双键两种构型与实装 ChemDraw 一致，盐、同位素、自由基、吡啶鎓按结构标准核对。DK01 全选未生效，保留失败记录，DK02 先确认选框再打开菜单。见 candidate-dk/check.log 与 attempts/dk02-sdf-launch。BUG-225 旧版缺少直接粘贴 SMILES。实装 ChemDraw 的 Edit → Paste Special 子菜单显示 SMILES 为 Ctrl+Alt+P，MOL/CDXML Text 为 Ctrl+Alt+Shift+P。证据见 candidate-di/attempts/cd04-paste-dm04/submenu.png。该轮关闭窗口失败，菜单截图只证明快捷键。误读后最初尝试的 Ctrl+Shift+P 实为页面设置（dm03），已撤销。DM 第二版增加选择性粘贴两项，保留普通粘贴。命令和视口单测 4 项通过，引擎单测 356 项通过。SMILES 粘贴 8 组界面复验通过（两种运行模式、菜单和快捷键、两种构型，含撤销重做及 SDF 导出核对，candidate-dm/revision2/roundtrip.json）。MOL/CDXML 文本粘贴另 8 组通过（revision2/text/roundtrip.json），Windows 原生粘贴待验。实装 ChemDraw 22.2 的两种相反双键构型均已验证，选中原结构后 Ctrl+Alt+P 新增一份，撤销后只保留原结构（candidate-dm/reference-paste/verified.json）。BUG-226 连续粘贴同一 SMILES 时两份结构坐标完全重叠，DM 第三版引擎 357 项、命令 53 项、SMILES 界面 8 组通过。两次粘贴坐标分离，可分别删除，撤销后导出的 SDF 与初始文件逐字节相同，见 candidate-dm/revision3/two-b。首次重开测试仍在原标签等待而超时，reopen 跟随新标签确认 10 根键，复制构型另见 BUG-228。BUG-227 缺少反选。ChemDraw 的 Ctrl+Shift+I 在两份结构之间双向切换，两个构型均已核实。旧版 ChemSema 全选后反选仍有 16 个手柄。DN 引擎 358 项、命令 54 项通过。菜单及快捷键在两种浏览器模式下均通过，共 4 组，验证全选、空选、反选两份结构后分别删除和撤销，见 candidate-dn/b-*。BUG-228 阻止发布。DM3 的 10 种 SMILES 写法中，单份和两份直接复制各 6/10 正确，SDF 文件 10/10 正确，重开复制只有 4/10 正确。规范化时只在一端更换参考键需反转相对方向。DO 已修复参考键换向，化学库 35 项通过。原 10 种写法的 40 次检查全过，同一 SDF 在两种浏览器模式重开并复制都与 ChemDraw 一致（candidate-do/after.log、reopen-*/compare.log）。扩展样本仍有 BUG-230，保留发布阻断。BUG-229 共轭结构规范化出现共享键冲突。DO 的 442 种写法有 234 种退回普通 SMILES。DP 统一方向标记并修复对称结构的排序，化学库 36 项通过，扩展至 601 个输入，与 RDKit 结构一致且每类只有一种规范字符串，共 66 类。BUG-230 未指定的双键可能在布局、SDF 导出或重开复制后变为确定构型。DO 的 66 个不同结构，粘贴后复制 64/66、SDF 文件 60/66、重开复制 59/66 正确。DP 编辑器直接复制提升至 66/66，SDF 仍为 60/66，重开复制仍为 59/66。DQ 已补未知标记及更远取代基识别，原 66 例全部通过。扩大至 601 种写法后重开复制仍有 27 项不符，其中 11 项因读取异常未进入再次保存。DR 改为统一分配共轭方向，原生引擎直接复制、SDF 保存、重开复制和再次保存各 601/601 通过。证据见 candidate-dr/native/all.log。BUG-231 Windows 冷启动全选偶发失效或文件读取日志缺失，原因待分离。DL01 未选中，DL02、DL04 在不同文件等待渲染超时，DL03 诊断过程缓存了旧窗口句柄。DL05 独立日志确认第二份已加载，直接 Ctrl+A 仍未选中。DL06 点击选择工具再全选和 Ctrl+Alt+C，专机 6/6 复制正确。DL07 记录焦点时 6 次直按成功；DL08 即时读取在第二例断开观测，未证明直按失效的根因，暂不关闭。BUG-232 CDXML、CDX 交换丢失未知构型。DR 原生文件 601/601，CDXML 和 CDX 各 505/601，涉及 6 个结构的 96 种写法，另测 3 条相关转换各有相同数量差异。DR 的 WASM 直接复制、SDF、重开复制和再次保存各 601/601。实装 ChemDraw 22.2 对同坐标样本分别写出 Wavy 和 BS=N、确定构型 BS=E，复制结果也有区别。DS 保留未知双键，原生引擎 9 条路径各 601/601，详见 candidate-ds/formats/check.log、candidate-ds/reference/cd04-stereo-ds01.json。实装文件另有 BUG-233。ChemDraw 的单键 BS=N 使相邻确定双键丢失方向，两份文件直接复制、CDX 和 CDXML 转存各 0/2，SDF 转存 2/2。DS 二版区分相邻单键与双键 BS=N。实装两份文件的直接复制及三种转存各 2/2，原生 9 条路径各 601/601，2 项专测、360 项单测、100 项集成测试通过。DS 二版 WASM 9 条路径各 601/601，两份实装文件直接复制和三种转存共 8/8，见 candidate-ds/exchange.log。BUG-234 化学语义保留后，未知双键仍显示为平行双键。实装 ChemDraw 截图为交叉双键。DT 修复后原生 SVG 仅目标键相交，已知对照无交叉，4 项专项测试通过，原生 9 条路径各 601/601。旧版浏览器打开实装两文件均无交叉，复制均正确，见 candidate-ds/ui-before2。DT 引擎 360 项和集成 100 项通过，WASM 9 条路径各 601/601，浏览器 wasm 和 desktop-hybrid 两种模式下实装文件各 2/2，均仅目标键交叉，复制正确。BUG-235 缺少交叉双键绘制和改键入口。旧版 2 条操作均不识别 crossed-double。DU 补交叉双键工具、改键和撤销重做。命令复验 2/2，含保留相邻双键方向，另 4 项绘制与交换测试通过。两种浏览器模式实际点工具栏，画出、改键、撤销重做、另存 CDXML 和重开复制通过。DU 手动改键 WASM 70/70，6 个拖动方向预览与提交、点按切换通过。BUG-237 交叉双键生成 InChI 失败。16 个共轭链样本 48 项中 21 项误给确定方向、18 项报错。实装 ChemDraw 在中间未知样本另存 CDXML 正确，复制 SMILES 却会引入方向，保留拒绝有损复制并提示替代格式。DV 已保留交叉双键标记，48/48 通过。扩至 601 种写法 × 5 条 InChI 路径，差异从 1323 项降至 930 项。DW 取消重复移动相邻原子，校验布局方向。原生 InChI 3005/3005，交叉双键 48/48，38 个常见结构另测 190/190（上版 185/190）。旧版右键复制中间未知的 InChI 和 InChIKey 均失败，DW 已通过 753 项引擎及集成测试、36 项化学库测试和 2 项新增标识符回归。待新版浏览器与 Windows 实装复验。BUG-238 模板放置时移出画布或失焦再松手会误插入，首次修复后提前丢失指针捕获仍会误提交。DX 二版在 DU 浏览器载入修复后的模板模块，合成库连续放置、越界、失焦、丢失捕获、Esc 和撤销通过。待整版复验。DW 的 WASM 对照 3005 项和两份 ChemDraw 文件无差异，两种浏览器模式均通过右键复制 InChI、InChIKey 和 SMILES 安全提示检查。BUG-239 首次右键加载模板时按 Esc 后延迟弹窗，重开又无法直接按 Esc 关闭。DY 取消待开布局并修正键盘焦点，DU 浏览器载入 DY 模块后合成库回归通过。BUG-240 模板搜索只命中一项仍占 48 格。DY 整格筛选并新增本库收藏和最近使用，筛选时禁用重排，清空后还原。合成库实测组合检索、空结果、取消收藏、最近顺序及去重、重载持久化、拖动布局恢复和连续插入撤销通过。DY 与 DW 对照 1284 个文件，仅模板模块、样式和回归脚本不同。复用同哈希 WASM，在 DY 自有浏览器页面通过模板回归及取消放置。Windows 专机和实装 ChemDraw 比对未完成。BUG-241 环模板按同向键稠合会重叠。DY 同尺寸 24 例失败 12，三至十元环交叉组合重开 256 例失败 128。浏览器实际点击两个六元环，共 10 原子 11 键但仅 6 个位置，CDXML 最短原子间距为零，重开仍异常。DZ 以环内侧选择共用键方向，仅旋转，不镜像。BUG-241 初测错误使用片段局部坐标，改用画布坐标后 DZ 原生 10/10，EA 含螺环 11/11。浏览器、ChemDraw 和新版安装包仍需复验。BUG-242 螺环接枝按第一根键对齐，旧版 256 组中 24 组最小原子间距低于 1 pt。六元环实点保存后 11 原子 12 键，最小间距为零。EA 改按两臂角平分线对准空位。专机 ChemDraw 六元环键上与原子上实际接环并另存，两种结构的最短原子间距均为 1 键长，环心距分别为 1.732、2 键长。旧版分别为 0、1.732，最短间距均为 0。RDKit 核对连接关系均与 ChemDraw 复制的 SMILES 一致，说明仅检查连接关系会漏报。证据 candidate-di/attempts/cd04-rings-ea01、candidate-ea/cd-first.json 和 chemical-before.log。EA 稠合环与螺环各 256/256 例，浏览器 WASM 和 desktop-hybrid 分别实点、保存、重开、删除、撤销通过。六元环实测与专机 ChemDraw 的原子、键、SMILES、最短间距和环心距一致。见 candidate-ea/comparison.log、chemical-after.log。仍待 Windows 新包。BUG-243 已稠合的两个六元环再接环，专机 ChemDraw 沿相邻键得到 13 原子 15 键，点击已共用键保持 10 原子 11 键。EA 两处都得到 14 原子 16 键且重叠。EB 补齐共用路径合并及重复插入保护，待验证。EA 引擎全测 1305 项通过。EB 含三环接枝的原生测试 12/12。EB 复验 BUG-243，正常边界框 360/360 通过。WASM 实点三环保存重开、删除及撤销得到 13 原子 15 键，SMILES 与实装 ChemDraw 一致，点击已共用键不新增原子。旧边界框 266/360，失败 94 组计入 BUG-244。见 candidate-eb/junction-direct.log、junction-wasm/cd-direct.log 和 fresh-after.json。BUG-244 CDXML 片段边界框过期使可见键点不中。相同原子位置，旧框和更新框的外侧接环分别通过 58/120 和 120/120。浏览器打开两份仅片段边界框有别的三键链，在同一位置点击删除，旧框仍有 3 键，正常文件剩 2 键且可撤销。EC 导入时复核边界框是否包含实际节点，待验证。EC 含旧边界框导入测试的原生回归 13/13。EC 旧框和更新框分别 360/360 通过，EB 原有 94 个失败均消除。EC 双模式旧框与正常框命中、撤销及环接合对照通过。全量回归发现 BUG-246，畸形 CDXML 坐标补零会使片段原点变化，render_document 351 通过、1 失败、2 忽略。EC 不打包，继承该逻辑的 ED 也暂缓打包。EE render_document 352 通过、0 失败、2 忽略，包含原失败的异常坐标用例。ED 在浏览器中实点删键、撤销、重做、另存、重开均复现，单键 1→0→1、链端 2→1→2。见 candidate-eg/before-wasm-alone 和 before-wasm-chain 的 proof.json、截图及 saved.cdxml。DL 校验与打包完成后清理 850 个已闲置的 Rust 调试依赖缓存，共 10,511,361,214 字节。见 candidate-eg/cleanup-0117.json 和 dl-deps-0117.csv。ED 模板接合 48/48 通过。以实装 ChemDraw 的 CDXML 及 SMILES 为参照，稠环和螺环 20/20 保持氮上氢数、分子式、电荷和结构，另有同位素 108/108 通过。见 candidate-ed/charge-after/rdkit.json、isotope-after/check.json。 两种编辑模式下含氮接合、无安全接合点时拒绝共 4 条界面路径通过。BUG-247 删除导入分子的键后，CDXML、CDX 重新带回已删内容。ED 在独立、分片、邻接分子和链端共 36/36 组复现，原生 JSON 重开保留删除，但再导出仍复现。撤销与重做的内存记录正确。EG 的 CDXML 文件实点删除、另存、重开，WASM 与桌面混合模式各两项均与实装 ChemDraw 对照一致。36 组内仅 24 组通过，剩余 12 组均为 CDX 输入再导出 CDX 时补回旧键。另有取代基保留 64/72 通过，8 例均为 CDX 再存。EJ 过滤旧二进制图，尚待复验。证据 candidate-eg/cd04-delete-eg01-before-xmlonly.json、chain-after、last-bond-after、retained-after。EH 原生测试 18 通过，渲染 352 通过、2 忽略。EJ 含 CDX 再存、同位素氢数与楔形键的原生套件 19/19，渲染套件 352 通过、2 忽略。EJ 删键保存及重做 36/36，取代基保留 72/72，替换与重画 108/108。两种界面模式删键共 4 条与实装 ChemDraw 对照一致，替换与重画另 4 条保存重开通过，后者仍需 ChemDraw 复核。见 candidate-ej 的 last-bond-after、chain-after、retained-after、matrix-ej、cd04-delete-eg01-after.json 与 fixed-*。EJ 引擎测试汇总（通过、失败、忽略）为 (1313, 0, 2)，退出码 0。DX PowerPoint 第三轮普通粘贴为文本框（17），指定 OLE 为嵌入对象（7），已双击打开，未取得回编保存及冷重开通过证据，待定位。见 candidate-dx/attempts/cd05-ppt-chemsema-paired-r3。DX PowerPoint 第五轮选择性粘贴 OLE 后双击回编，已保存的 PPTX 中标题下移 3 pt，与实装 ChemDraw 同样本记录一致。化学结构、对象位置尺寸和静态 EMF 未变，嵌入预览及 SVG 更新。普通 Ctrl+V 仍为 CDXML 和便携载荷文本框。编辑进程 20 秒未退出，未验证冷重开。见 candidate-dx/attempts/cd05-ppt-chemsema-paired-r5/saved-only.json，W24 历史通过不覆盖本轮。DX 专机原位升级，实际 Word 嵌入回编、原画布独立继续编辑、三个 Word 进程冷开核验通过。DOCX、原生结构、OLE、SVG 及 Word 预览哈希全部变化。见 candidate-dx/attempts/0366-office-ui 和 word-independent.json。仅作 Office 诊断。BUG-248 删除同位素端点再画普通键会继承旧碳 13 或楔形键，直接改普通键也会恢复旧样式。ED 扩展矩阵 54/54 次删后重画带回旧同位素，另有 45 次改键型样式错误。专机 ChemDraw 22.2.0.3300 实读、复制 SMILES 和回存两份问题文件，均保留碳 13 及楔形键。EH 按源片段身份过滤旧节点及键，清除被编辑的原键型，待验。BUG-249 CDX 重开后同位素碳从单键改双键仍携带三个氢，3 次重开导出被 RDKit 判为五价碳。EI 自动碳标签跟随价态变化，保留不符合普通价态的显式设置，待验。实装 ChemDraw 22.2.0.3300 用相同 CDXML 删链端后保留两碳一键，复制的 SMILES 为 CC，删唯一键后为空。旧版 ED 两种界面共 4 条均恢复旧键，含羟基、氟、碳 13、带电氮的 72 次重开再导出也均恢复原结构。EG 原生回归 17/17，渲染 352 通过、2 忽略，待浏览器及安装版复验。见 candidate-di/attempts/cd04-delete-eg01、candidate-eg/cd04-delete-eg01-before.json 和 retained-before/check.json。 其中 CDX 重开 32/36 组原生图多一键，4 组异常坐标样本仅在再次导出时多一键。WASM 页面实点旧框和更新框的同一可见键均由 3 键变为 2 键，撤销恢复 3 键。证据 candidate-ec/matrix-after.json、fresh-after.json 和 after-wasm-stale/log.txt。ED 含元素保护测试的原生回归 14/14。EB 接合时另有 27/108 项丢同位素标记，碳 13、氮 15、氧 18 各 9 项，待 ED 复验。见 candidate-ed/isotope-before/check.json。BUG-245 模板默认接合点若为氮，接环会丢失元素和电荷。EA 的 48 组测试中 6 组丢氮，实点带正电的含氮环并保存重开后电荷列表为空。ED 选择无修饰碳或碳碳键作为接合点，无可用点时提示改放到空白处，待原生、浏览器和专机复验。专机 ChemDraw 在带正电含氮环上分别接六元环，CDXML 与复制的 SMILES 经 RDKit 复核得到 C9H18N+ 和 C10H20N+，氮上均有两个氢。EA 旧版将氮放在原分子时 10/10 匹配，移到模板首位时 0/10 匹配。含 CDXML、SDF、原生 JSON 的重开。证据 candidate-di/attempts/cd04-rings-ed01 与 candidate-ed/charge-before/rdkit.json。EB 三环双模式均通过 ChemDraw 对照。另有螺环 WASM 首次启动超过 8 秒，同一脚本、相同哈希及超时复跑通过，保留第一次超时记录。BUG-236 实装 ChemDraw 交叉双键改普通后，CDXML 和 CDX 重开仍为交叉。DU 三版取消已失效的原始属性和导入显示回填。两份实装文件各测 5 个状态，原生复验 64/70 提升到 70/70，7 项专测、360 项引擎单测和 100 项集成通过。新增键工具、凝胶和薄层色谱 286 项通过。虚拟机 ChemDraw 22.2.0.3300 打开 DU 改键后的两份 CDXML，复制和另存的构型均与预期一致，见 candidate-du/reference/comparison.log、candidate-di/attempts/cd04-stereo-du01。旧版的少数通过样本不能证明普遍保真。DI 不含此修复，仅用于验证插入与 Office。
+
+12 月 27 日 W11 插入 SMILES、空白处画键和放元素误改首条 SDF 记录，锁定后仍可能被改。CCF 插入后还缺 F 标签，两根键折回重叠。见 BUG-208 至 BUG-210，candidate-de 修复验证中。DE 首版在两种 Edge 模式中插入 CCF 后均保留原两条结构和编号，F 标签恢复。空白画键仍混入首条，CCF 键角仍为 0°。BUG-211 新增顺反异构问题，F/C=C/F 与 Cl/C=C/Br 导出后读成顺式。见 candidate-de/extra-control/read-2.log。DE 第二版空白画键重新分配对象，12 例直接导出与重开均通过 RDKit 核对，CCF 在两种 Edge 模式下夹角约 120°。顺反异构仍失败，第二版将两组顺式均导成反式，禁止交付第二版。DE 第三版通过 795 项 Rust 测试，Edge 的 WASM 和混合模式均通过插入、撤销、重做和导出。RDKit 核对 12 个基础用例和 21 个扩展用例，包含 10 个双键构型输入。33 对直接导出与 CCJS 重开导出的结构、坐标和字段均一致，另验两份界面导出。见 candidate-de/revision3/evidence.json。实装 ChemDraw 22.2.0.3300 对照完成。独立生成与 DE 第三版导出的顺反二氟乙烯、氟乙烷和甲苯，直接另存及冷重开删除撤销后另存均保留结构和双键构型。见 candidate-bq/attempts/cd04-de-alkene-r01。该版仍待专机原生复验。
+
+12 月 27 日 W25 新增 MOL/SDF 结构文本粘贴。BUG-199 修复前返回失败，修复后 11 项命令控制测试通过，详见 candidate-cz。CZ 首版在两种 Edge 模式中通过批量粘贴、拒绝错误输入、撤销与重做。RDKit 核验 24 条 SDF 的直接导出、重做、CCJS 重开均保持结构及字段。另发现整分子选区缺原子键，连续粘贴会重叠，见 candidate-cz/revision2/red.log、red2.log 与 original/red-ui02.log。CZ 第二版分开了分子，但误把空白页的预留区域判为已占用。首次粘贴落在可见画布外，第二版界面不通过。CZ 第三版按实际图形定位。两种 Edge 模式下两批结构均可见且不重叠，删除仅影响新批次，撤销、重做及拒绝错误输入通过。RDKit 核对 24 条记录直接导出、重做和 CCJS 重开均一致，781 项 Rust 测试和 17 项 JS 测试通过。证据见 candidate-cz/revision3，DA 专机 Windows 原生剪贴板粘贴双记录 SDF，删除仅移除新批次，撤销删除、撤销粘贴和重做通过。另存 CCJS 后用同版引擎重开，RDKit 核对 3 条结构的手性、电荷、同位素和自由基。见 candidate-da/attempts/da01-sdf-launch。
+
+12 月 27 日 W26 补齐单结构 MOL 打开和另存入口。CX 开发版引擎首轮 12 项及有损保存 6 项通过。多记录禁止导出为单个 MOL，保留原编辑状态。CX 重建后引擎及相关回归 462 项通过（已含首轮 12 项）。Edge 两种模式各 4 例 MOL 打开和另存，经 RDKit 回读手性、同位素、自由基、电荷及盐的结构均保持。CX 命令行 65 项、桌面服务 23 项通过，CLI 经 CCJS 回读 4 例并拦截多记录。发现 BUG-197，带电丙氨酸导入后画布缺氮、氧和电荷，碳-13 甲基自由基缺 H₃。详见 candidate-cx/hybrid/charged.png、iso.png。结构回读通过，画面未通过。实装 ChemDraw 22.2 打开 RDKit 与 CX 的手性 MOL，直接回存、冷重开后删除撤销再回存共 4 份 CDXML，均经 RDKit 核实为 R 构型、4 原子、3 键。见 candidate-bq/attempts/cd04-cx-chiral-r01。CX 第二版已恢复标签。两种 Edge 模式各 4 例、12 份 SVG 和 24 条 SDF 往返通过。发现 BUG-198，O⁻、N⁺、Cl⁻ 被误标为无效，见 candidate-cx/revision2/warning.log。第三版修复后 597 项 Rust 测试通过。双模式界面和 CLI 各 4 例、12 份 SVG、24 条 SDF 结构往返通过。正常离子打开与重开均无误报，故意改错电荷和增加过量化学键仍触发警告。见 candidate-cx/revision3。CY 专机桌面程序通过中文含空格路径冷启动 MOL、同进程再开 SDF、两次另存 CCJS。重开后标签和 RDKit 电荷、手性一致，丢失路径有提示且当前结构保留。证据见 candidate-cy/attempts/cy01-sdf-launch，安装验收另计。实装 ChemDraw 22.2 对照碳-13 甲基自由基。参照与 CX 第三版导出 MOL 各直接回存、冷重开删除撤销再回存。4 份 CDXML 均有 13、3 个氢及双重态标记，RDKit 读回 [13CH3]。见 candidate-bq/attempts/cd04-cx-iso-r01。BUG-203 多记录 SDF 误删其他分子，禁止将 CY、DA 作为可交付版本。DB 第一版多记录 SDF 定点删除及撤销重做 93 项通过。修复删除后画面残留，Edge 两种模式均只删第二个分子，导出和恢复后 RDKit 分别核到 4 和 5 条。见 candidate-db/edge08、hybrid01。DB 第二版 760 项 Rust、3 项渲染测试通过。SDF 和旧 CCJS 在两种 Edge 模式下删除、撤销、重做和导出均通过，24 条旧记录迁移后直接导出、再重开导出经 RDKit 核对一致。单选及多选化学检查、复制第二个分子的键和整分子到新画布通过。见 candidate-db/revision2，DC 专机原生打开五条 SDF，删除第二条、撤销、重做、恢复和另存 CCJS 通过。同版引擎重开两个文件，RDKit 确认四条和五条结构及字段，见 candidate-dc/attempts/dc04-sdf-launch/independent.json。
+
+12 月 27 日 W26 新增常用二维 V3000 SDF 读写，修复空标题错行及盐重开后分拆成多个记录。CV 第二版 460 项 Rust 测试通过，覆盖 1001 原子链。RDKit 24 条记录直接导出、CCJS 重开和三轮往返均保持结构、立体化学、字段与记录数。两种 Edge 模式各 6 条读写通过。查询、增强立体、三维等未支持输入明确报错。见 candidate-cv/revision2。待 ChemSema 安装版核验。12 月 27 日 W26 实装 ChemDraw 22.2 对照 RDKit V2000 与 CV 第二版 V3000 丙氨酸。直接回存、冷重开后全选删除撤销再回存，4 份 CDXML 经 RDKit 独立读取均为 S 构型，6 原子、5 键，氮 +1、氧 −1。见 candidate-bq/attempts/cd04-cv-alanine-r01。仅验证这个样例的格式互通。
+
+12 月 27 日 CT 专机 25 步通过。插行后 Ctrl+D 复制格内文字，撤销重做与另存后独立核对 CCJS 并用同版引擎重开。两份 Sample 12 均在第二行第一列，横纵偏移各 9.92 pt。见 candidate-ct/attempts/ct-copy-01。CT 测试安装包已生成，未签名，安装验收待做。
+
+12 月 27 日 W18 修复按内容调整大小后同一行的图形、箭头越过边框。CU 按共享行列的最大内容尺寸布局。732 项 Rust 测试、8 条界面路径、48 次转存重开及 24 份独立 CDXML 核对通过。见 candidate-cu，安装版待验。实装 ChemDraw 22.2.0.3300 两种格式回存的 4 份文件结构、位置一致。撤销后两格式画面有 4 个像素各差 1 级灰度。见 candidate-cu/native-fit.json。另有 60 次重开再调整无位置漂移。
+
+12 月 27 日 CR 专机 W18 跨格复验通过 26 步。插行后点空白取消整表选择，拖动文字、撤销重做、清空原格并保存。独立读回及同版重开确认 3×2 表中 Sample 12 只在首格一份。直接拖动选中的表会整体移动，见 candidate-cr/drag-probe 与 attempts/cr-cross-02。此项为桌面黑盒验证。
+
+12 月 27 日 CR 基于 CQ 第九版，npm run verify、Windows 桌面构建、NSIS 打包及 243 文件补丁重放通过。测试安装包未签名，SHA-256 为 48BCE99791A795442212C762D325D1EF1BDCEE121A6BB5C0458AAFE3268E1E61。不含 CS 复制修复。专机全量 0/94，安装验收待做。
+
+12 月 27 日 W18 修复 Ctrl+D 复制格内文字、箭头后副本未归格，以及复制化学键改动原分子的问题。CS 两种模式共 16 条复制、12 条重开清空与撤销重做通过。另有 18 条引擎粘贴、96 次格式往返及 48 份独立 CDXML 核对通过。见 candidate-cs。Windows 安装版待验。连续复制跨格或出表后清空原格，12 次重开通过。实装 ChemDraw 22.2.0.3300 打开 CS 的 CDXML、CDX，4 份回存结构与坐标匹配。两格式撤销后的截图有 4 个像素各差 1 级灰度，严格像素比对未通过。见 candidate-cs/native-copy.json。
+
+12 月 27 日 W18 修复跨格后清空原格误删对象以及 CDX 回填旧副本。CQ 第九版 12 条跨格、6 条拖出表格、180 次转存重开通过。60 份跨格 CDXML 独立核对通过。实装 ChemDraw 22.2.0.3300 核对跨格移动 C–OH 后清空原格，8 张截图及 4 份回存文件验证新格保留一份，旧格保持空白。见 candidate-cq/revision9/native-cross.json。Windows 实装验收待完成。
+
+12 月 27 日 W16、W18 修复整表移动撤销漏掉内容、CDX 插行在 ChemDraw 中错行、拖动格内文字或键或箭头时整表误动。CQ 第六版通过 28 条编辑和历史检查。第七版修正二进制页面顺序，实装 ChemDraw 22.2 两种格式首次打开、冷重开、全删和撤销后绘图区逐像素一致，四份回存核对通过。第八版通过 729 项 Rust、16 条拖动路径和 32 次转存重开。见 candidate-cq/revision7/native-order.json 和 revision8/moves.json。各版分开记录，尚待 ChemSema 安装版复验。
+
+12 月 27 日 W16、W18 修复单元格内箭头、形状插行不移动和清空残留，以及圆形转存后多出单元格偏移的问题。CQ 第五版在箭头、圆、矩形、圆角矩形、椭圆上通过 14 条浏览器操作、112 次 CDXML/CDX 转存重开和 56 份独立 XML 核对。Rust 1,093 项通过，2 项调试输出按原标记跳过。见 candidate-cq/revision5。待 Windows 安装版及 ChemDraw 对照。
+
+12 月 27 日 W18 新增混合绘图对照。CQ 第三版在左格画六元环，右格保留 C–OH 并画三键碳链，表外画并环。连续 4 步撤销和重做通过。实装 ChemDraw 22.2.0.3300 读取 CDX、CDXML，首次打开、另存后冷重开、全选删除和撤销共 8 张截图，两种格式同阶段绘图区像素一致。4 份回存文件的原子、键和归属通过独立检查。见 candidate-cq/revision3/native-combined.json。BQ 只提供测试环境。本轮未在 ChemDraw 逐原子改键。
+
+12 月 27 日 W18 补齐表格里的画环和画链操作。CP 专机原生界面完成建表、输入 Sample 12、前插一行、清空、撤销及另存。独立检查 CCJS 和同版引擎重开均为 3 行 2 列，唯一文字在第二行第一列，位置不变。见 candidate-cp/attempts/cp-w18-01。此项未覆盖 CQ 修复或安装验收。此前两种格式下共 12 条路径会改写已有 C–OH。CQ 第三版按起笔位置区分画布和单元格，接已有原子或键时沿用所属分子。725 项 Rust、两种浏览器配置下 24 条画环画链及 12 条并环、48 次转存重载和 24 份独立 XML 核对通过。见 candidate-cq/revision3。待 Windows 实装及 ChemDraw 对照，W18 仍部分通过。
+
+12 月 27 日 W18 表格实装复核。ChemDraw 22.2.0.3300 读取两种格式，分别首次另存和冷重开后另存。CO 第五版的隐藏、显示和第七版的插行、清空共 16 张截图、16 份文件复核通过。新行空白、旧行文字与分子归格、清空后无旧文字、相邻分子未重复。对照文字 CheckLine 位于表格外的独立对象中，增行后与边框相交，未用该区域判定单元格内容。ChemDraw 调整了外框包围盒，单元格边界和原子坐标保留。证据见 candidate-cq/native-table-summary.json 和 real-table.json。专机实装 ChemSema 的行列菜单操作仍待验。
+
+12 月 27 日 CD04 实装 ChemDraw 对照中，CM 第八版隐藏 C–OH 单独使用时，两种格式首次打开及冷重开共四张图均正确。混合组的四张图却都显示了应隐藏的 Catalyst、矩形和箭头。见 candidate-bq/attempts 下 cd04-cm-label-r01/visual-results.json 与 cd04-cm-mixture-r01/visual-failure.json。BUG-174 修后 CO 第一版四张截图的目标区域深色像素从 780 降至 0，对照文字始终为 210。ChemDraw 丢弃容器级属性，子对象保留隐藏状态，见 cd04-co-mixture-r01/visual-results.json。CO 第二版重新读取八份回存文件并通过显示、撤销、重做与 CDX 保存重开，见 candidate-co/revision2/native-return/checks.json。另发现隐藏图片、符号和表格导入时显示，移除源文件缓存后导出会丢失隐藏对象，见 BUG-175 与 candidate-co/revision2/no-source.log。CO 第二版保留和去掉源缓存的两批交换测试共 36 项通过，CCJS 10 项通过，9 条显示重开路径通过。另发现隐藏表格仍显示单元格内容，见 BUG-176 和 candidate-co/revision2/menu-edge/table-cdx-initial.png。
+
+12 月 27 日 CD04 混排样例已在实装 ChemDraw 22.2.0.3300 对照。CDX 和 CDXML 各另存、冷重开再另存，四份文件的中文粗体、空格、下标、换行、希腊字母斜体、上标及字号一致。证据见 candidate-bq/attempts/cd04-text-mixed-r01/independent-text.json。仅覆盖 BU 样例的字符属性，尚未完成 CD04 全项验收。
+
+同日 CD04 隐藏组对照发现差异。实装 ChemDraw 打开 CK 第五版 CDXML 时已显示组内化学键，CDXML 和 CDX 两条路径的四份另存文件均保留分组、两原子和一条键，但丢失组的隐藏标记。见 candidate-bq/attempts/cd04-hidden-group-r01 下的 reference-before.png 和 independent-group.json。此项未通过。
+
+CD04 单侧隐藏括号对照通过。实装 ChemDraw 22.2.0.3300 读入 CK 第六版两种格式后另存及冷重开，四份文件均保留圆括号、左右位置与可见性。见 candidate-bq/attempts/cd04-left-pair-r02/independent-pair.json。
+
+CD04 分子级隐藏也有差异。实装 ChemDraw 另存的四份文件均丢失分子级隐藏标志，见 candidate-bq/attempts/cd04-hidden-frag-r02/independent-frag.json。分享前请移除不希望接收方看到的内容。
+
+实装 ChemDraw 对照 CM 第三版实际保存的隐藏箭头，四份结果均保留可见性、起止坐标与方向。见 candidate-bq/attempts/cd04-hide-arrow-r01/independent-arrow.json。实验样例 cd04-hidden-parts-r01 表明三个子对象的隐藏标志在实装另存后保留，容器标志仍会丢失，不能计作产品通过。
+
+**隐藏分子与分组复核**　12 月 27 日 15:57，CM 第七版的两个单键样例经实装 ChemDraw 22.2.0.3300 分别打开 CDXML、CDX，另存并冷重开。八张截图均保持隐藏，八份文件的原子、键、连接及原有分组均保留。ChemDraw 去掉了全部容器级隐藏标记，但保留两个原子和一条键的隐藏标记。CM 第八版读回八份文件后，均可显示、撤销、重做并再次保存为 CDX。证据见 candidate-bq/attempts/cd04-cm-molecule-r01 和 cd04-cm-group-r01 下的 visual-results.json，以及 candidate-cm/revision8/native-return/checks.json。仅验证这些样例的画面和结构，混合对象、部分隐藏与带标签分子仍须单独对照。
+
+状态 **Windows 专用虚拟机实测进行中，六道总门禁均未关闭**
+本分支登记场景：**88**。本次 Windows QA 工作树已绑定 **94** 个 production 场景。
+
+| 候选 | 冻结身份 | Windows 实机进度 |
+|---|---|---|
+| BQ | `f26c2e54e51df92299d0db037677c307b0984df1b419f183f3b90cb5ddaad0a4` | 12 月 27 日 07:12 UTC，专机通过 94/94，失败 0，证据异常 0。官方复核 94 份报告通过，见 candidate-bq/official-production-qualification/bound-evidence-summary.json。仅适用于 BQ。 |
+| BT | `43d36092f0160883b69cc6e2861f7b2c0c7996016a48402caa46f2f3cb3b04be` | 计量单位、列宽及重开后改质量。全量构建验证、NSIS 打包、补丁重放、CLI 复核通过。专机 0/94。 |
+| BU | 源码 `47c656313b6bf7b2f2ed396fc70a4d1e1860aa6ca04d05a81bc329e06128f3eb` | 混排剪贴板、预编辑取消、草稿历史和工具栏，独立核对 15 份文件。构建验证的 Node 测试 226/227，package.json 与基线不符，未打包。专机 0/94。 |
+| BV | 源码 `ec9789b59a63c20ee85ea2f7619c80399b7dde4b36920d09ac5e1d05d8e0df7b` | 活动文字保存及回编并发修复。独立核对 17 份文件。与 BU 同一仓库校验失败，226/227，未打包。专机 0/94。 |
+| BW | 源码 `97d2b31f25ac4556361f45a7e2bc40d5e4405bcae168c9e38321e47d017bd0d4` | 修复有损导出清除未保存标记的问题。两种模式和独立文件检查通过，npm run verify、未签名安装包冻结和源码差异重放通过，专机 0/94。 |
+| BX | 源码 `7ceb06f860e820982342def1fa4840a8675a70304b60c10ef909920af11838ce` | 关闭取消、日志写入顺序、另存为和同模板隔离，23 项检查和七种关闭情形通过。npm run verify、安装包冻结及源码差异重放通过，专机 0/94。 |
+| BY | 源码 `d285af24b9c6fe46723816ee5bc880b2b35d02f464157ef1416be720511bcc13` | 同名文件恢复可选择原件或指定编辑。隔离 Edge 验证原标签保留和关闭两种情形，26 项保存恢复检查、npm run verify、安装包冻结及源码差异重放通过，专机 0/94。 |
+| BZ | 源码 `1df801f26328ee07d173b11489da4860bc9077e120e81334e36b469a1b53458b` | 新增未命名草稿恢复，修复连续绘图后恢复丢键与箭头。30 项保存恢复检查、两种 Edge 模式崩溃后独立读回及 npm run verify 通过。安装包冻结和差异重放通过，专机 0/94。 |
+| CA | 源码 `496a4d839f821cef427ae43e3606779a30ea6563e89944bd74bc4334314d412c` | 修复撤销后崩溃恢复多出化学键、重做后对象顺序改变。351 项引擎单元测试、52 项命令测试及两种浏览器模式八组对照通过。相邻流程已通过，全量验证通过，打包脚本误读旧测试名 draft04，未生成安装包，专机 0/94。 |
+| CB | 源码 `f8ac01ed89be1258c20c4fee053ba0d29ada881d4e37aa3aa1e5312e51907d65` | 具名图纸独立恢复、导入恢复文件、逐条清理和路径复用保护。六组 Edge 测试、八组历史对照、独立读回和相邻流程复验通过。全量验证通过，打包因旧测试名 draft04 中止，专机 0/94。 |
+| CC | 源码 `c1f5f2cfef76d3b5498015f8809679c2c3fe700b8caa99bf630ada5e438bcaff` | 绘图中断、工具切换和交错指针。Edge 合并复验 20/20，控制器与链接 7/7，独立恢复 6/6，历史恢复复核 8/8，含一次崩溃事件超时后复跑。全量验证通过，打包因证据路径错误中止，专机 0/94。 |
+| CD | 开发源码 `e82ae61e0f8899ca4e1f8575c6b504fa8e633e6cab736f5319f9b3a05fd2fb6f` | 新增选区生成副本。全量构建验证、NSIS 打包、源码补丁重放通过。四组无界面 Edge 操作和重开、351 项引擎及 52 项命令测试通过。专机 0/94。 |
+| CE | 开发源码 `a9671b163a6fe1deee18ee617bcd8d5acb74c3ab1aa8516be5f75b0625873bdf` | 新增交换箭头两端。全量构建验证、NSIS 打包、补丁重放及实装对照脚本预检通过。直箭头和镜像 270° 半箭头验证通过。351 项引擎、52 项命令、272 项绘图和 13 项分组测试通过。专机 0/94。 |
+| CF | 开发源码 `62e45504bec05a8ceb746557f10dba1e76fa020afe9689b56cefeee36b0fa99b` | 按类型批量选择。全量构建验证、NSIS 打包、差异重放通过。352 项引擎与 53 项命令测试通过。已修复选框缺失，Edge 两种配置核对选框位置、批量删除、撤销重做和重开后继续编辑。组合复制、解组删除与箭头方向联测通过。实装对照待做。详见 BUG-157。专机 0/94。 |
+| CG | 开发源码 `372438b6e3e3ac2949ffc834044f2932ad584045320eb99889db32647a9d5ed8` | 新增上下标及粗体、斜体、下划线快捷键。混合选区、撤销重做、CCJS 重开及 CDXML、CDX 格式往返通过。详见 BUG-158。实装对照待做。DD 复现多记录标签右键缺少字体、键型未勾选和编辑框高度不一致。字体、字号、粗斜体及下划线修改后实际渲染未变化。CCJS、CDXML、CDX 对照均复现。DD 第一版通过 24 个菜单与布局对照，Edge 确认第 1、5、2 个分子右键均有字体入口。选字体后实际显示仍为 Arial，DD 第二版通过 762 项 Rust 测试。两种 Edge 模式确认字体改变及撤销重做，CCJS、CDXML、CDX 重开保持两个分子的不同字体、字号和斜体。另测 6 个化学标签与 5 种样式的重复操作。实装 ChemDraw 22.2.0.3300 对照通过。控制文件和 ChemSema 生成的 CDXML 直接另存、冷重开删除撤销后另存，四个结果均保留两个 CO 结构和两处 OH 的 Arial 10 正体、Times New Roman 16 斜体。见 candidate-bq/attempts/cd04-dd-font-r01/independent-dd-font.json。见 BUG-206、BUG-207。专机 0/94。 |
+| CH | 开发源码 `78c3747f601a89f40ed895c8c044df6d8ea01b94aed56af7b444163979414409` | 修复工具栏无法退出上下标。四组重开续写通过，发现纯文字文件无法绘制第一根键。未打包，专机 0/94。 |
+| CI | 开发源码 `9af2226cfe5ba493e5a930b365d2e3e1c84a03955c3824dd436c099f6e37b63e` | 修复纯文字文件首次绘图。引擎测试覆盖取消、单键、六元环、元素和粘贴。两种 Edge 配置已验证 CDXML、CDX 首次画键、取消、撤销重做及重开。导入后恢复提示和撤销后残留分子资源已修复，两种格式 Edge 崩溃恢复对照通过，含 SDF 的文档与恢复测试 43/43。详见 BUG-160 至 BUG-162。专机 0/94。 |
+| CJ | `06fdd141049c681c87e014f90df3eeafe8149aef2adae7bc45269be3205fd2f0` | 两次崩溃之间续画，CDX、CDXML 各两组恢复通过，浏览器为 WASM。同 CI 源码。全量构建、安装包生成和差异重放通过。专机 0/94。 |
+| CK | 开发源码 `4e89c13b7fc6e1bbc4fe517872c6908baecca13aa6233a3010c7af6c6ae4c24b` | 锁定、隐藏和共享分子插入隔离已修。隐藏分子编号冲突已修。695 项 Rust 通过，独立核对 60 份浏览器保存文件及 60 份连续编辑文件。见 BUG-163、164。专机 0/94。 |
+| CK 第三版 | 开发源码 `baa329981d4c847a9a2a5bc1414b976befd64f2957bf03120a3102780bc75831` | 隐藏组拦截画键及右键命中。修复后同位置画键复核 24 份文件，另复验 60 份浏览器绘图文件和 60 份连续编辑文件。见 BUG-165。专机 0/94。 |
+| CK 第五版 | 开发源码 `732805998d5e256a4468596ca3fbb7f04cef2857c9dbe708196f202a7b2e844b` | 隐藏分子导出丢失，第四版仍漏写键。第五版修正后独立核对 6 个导出文件和 78 份重开文件，697 项 Rust 通过。锁定状态往返仍有差异。见 BUG-166 和 OBS-LOCK-CK。专机 0/94。 |
+| CK 第六版 | 源码 `c86cccece42ed41d1c3a32908f276ce14715dfdd6476dc15d4fded147baf6ed4` | BUG-167 成对括号单侧及整体可见性，CDX 和 CDXML 共 8 组往返通过。Rust 698 项通过，独立核对 6 份导出和 78 份重开文件。CL 基于此源码构建，专机 0/94。 |
+| CL | `9d6980a19dc112b929889f7fcebd6e3a199c56754113ec8486eabead92ace849` | 62 项前置检查、全量构建验证、安装包生成和差异重放通过。安装包未签名，见 candidate-cl/installer-document-print/package-set.json。专机 0/94。 |
+| CM | 源码 `1b411d3dea265a4e3ee778d819e856337e212d112a121b6fd18afad423515ad0` | BUG-168 隐藏箭头和直线保留。699 项 Rust、32 份保存文件和截图通过。专机 0/94。 |
+| CM 第二版 | 源码 `43f468e17a7baa25aa9714fd403e225b74ca8cfe847b2a2a4ecede1dc8935ee2` | BUG-169 隐藏曲线保留。700 项 Rust 通过，16 份文件和截图核对控制点、箭头及可见性。专机 0/94。 |
+| CM 第三版 | 源码 `56d41625b0a51ce7b53139ad26e9180d911ab9e51918ca19fccf567faadbbb4f` | 保存含隐藏对象的 CDXML 或 CDX 时提醒用户。23 项 Node 测试通过，Edge 两配置验证取消、确认写入、重开及可见对照。专机 0/94。该提醒不能保证第三方软件保留隐藏状态。 |
+| CM 第四版 | 源码 `29827d3f2551479c5e252570c7eca9d45ec2693405040e282508c8004161c43e` | BUG-170 隐藏矩形、圆角矩形、椭圆、轨道和 TLC 板。701 项 Rust 通过，20 份导出及 80 份浏览器文件复核通过。专机 0/94。 |
+| CM 第五版 | 源码 `d4d8b848786ae7244be9025c02f7d77f900765467624b103cdc14527c3bdd2d4` | 右键隐藏所选对象、显示未锁定对象、全部解锁。702 项 Rust 通过，Edge 两配置核对菜单、撤销重做及保存重开。专机 0/94。 |
+| CM 第六版 | 开发中止 | 首次读回四份 ChemDraw 文件正确，但显示后保存会恢复旧属性，见 BUG-172。 |
+| CM 第七版 | 开发验证 | 实装 ChemDraw 另存分子后，四张画面均正确隐藏，四份文件保留原子、键和连接，但分子级标记丢失。CDX 再次保存发现 BUG-173。专机全量 0/94。 |
+| CM 第八版 | 源码 `ca7a01827165121ddfc814e1443237d639f4baf8009b07745fdd7a3c65239193` | 705 项 Rust、78 份绘图文件和 22/22 条显示、撤销、重做、保存重开路径通过。Edge 两配置实际点击显示后另存 CDXML、CDX 并冷重开，矩形保持可见。实装 ChemDraw 的四份分子另存件均已在引擎读回，并通过隐藏与显示后两次 CDX 往返。见 candidate-cm/revision8/molecule-return/checks.json。专机全量 0/94。 |
+| CN | `fee90439ed3403eecb48c44535b604e2ce6f68179c7ae252b632f2e87d6a0f80` | CM 第八版整合，构建验证、打包和差异重放通过。安装包 SHA-256 为 `7E5FA1970E4450C76E1D44318DBAAC7F82FEB2053C695FCDF18C59F41064C6CD`。专机 0/94。 |
+| CO 第一版 | 源码 `a4ae2b9a27867315cf6b08d1b58a3cd96042f840acc29ff1911a593b94baede1` | BUG-174 混合组隐藏。706 项 Rust、双配置显示和撤销重做、实装 ChemDraw 双格式冷重开通过。专机全量 0/94。 |
+| CO 第二版 | 源码 `f4372608a7071601b2614c7bffaf429ba9d78459178bceb8de5c0181b6c614a3` | BUG-175 隐藏内容保存。707 项 Rust 和去源缓存的交换格式检查通过。表格边框隐藏时内容仍在，见 BUG-176。专机全量 0/94。 |
+| CO 第三版 | 源码 `692d70d44ad50b4686f03612e456f6b8ddba596cd802c364f88aac5c346db21f` | 隐藏表格内容已不显示，但显示全部后只恢复边框。见 candidate-co/revision3/menu-edge.log。专机全量 0/94。 |
+| CO 第四版 | 源码 `87b7a74b4543daac7cffe365c273767a2d660b6e450828c33d95f749b2822af3` | 显示全部时同步刷新单元格。八组截图比较通过，见 candidate-co/revision4/visual-checks.json。点击隐藏分子位置画键仍改动原分子，见 BUG-177。专机全量 0/94。 |
+| CO 第五版 | 源码 `b9433c94fcb42e3a1451da9ba66ffc06775c8a9c6f3530545004fb62fe7a931d` | BUG-176、177 的隐藏表格、显示刷新、原位置新画键通过。719 项 Rust、双配置 CDXML/CDX 四条点击路径、9 条对象显示重开和 8 组画面对照通过。见 candidate-co/revision5 下 pointer-checks.json、geometry-checks.json、visual-checks.json。尚未打包，专机全量 0/94。 |
+| CO 第六版 | 源码 `c59b9e30cec7b78d8fb80ff9793b7c85e073493641acee0664e3470f2d4d638e` | 新输入文字归入表格单元格，插入或删除行列时已有内容随格移动。交换格式仍有删除后旧文字重现，见 BUG-180。专机全量 0/94。 |
+| CO 第七版 | 源码 `fe50528c3a10c8d27ca9981f44f0eeb24efd914b65184380e4964122e6020830` | BUG-178 至 180。722 项 Rust、双配置 CDXML 与 CDX 真实菜单操作、32 份文件保存重开和 16 份独立 XML 解析通过。CO 第五版用实装 ChemDraw 完成可见和隐藏两种表格的双格式冷重开，CO 第七版读回全部 8 份另存件。见 candidate-co/revision7/independent.json、real-table.json 和 geometry-native.json。专机全量 0/94。 |
+| CP | 同 CO 第七版源码 | 62 项前置检查与 npm run verify 通过，Windows 桌面版编译中。专机全量 0/94。 |
+| CQ | 源码 `56ad175644dfe72cb0611755fb9cf9b83b41fb3838813aac1be5c9b0f4500600` | BUG-181 导入表格时补齐缺失、为零或重复的单元格页编号。723 项 Rust、四类异常输入的行操作和两类输入的中文希腊字母列操作通过，56 份导出重开，16 份 CDXML 独立检查。尚未打包，专机全量 0/94。 |
+| CQ 第二版 | 源码 `02956230a26ccd923fea6062a82192bc9a92506e86ced228c7445f2ac753486c` | BUG-182 在表格内外新画独立化学键不再误改已有分子。724 项 Rust，双配置 16 条操作、32 份交换文件重开和 16 份独立 XML 检查通过。尚未打包，专机全量 0/94。 |
+| AJ | `8006309c394dc528a2972218ed74ddd369bb120837d3ebecfdaac490c9b5903b` | 正式矩阵在首败后停于 59/94 已运行，58 通过、1 失败，证据异常 0。安装生命周期通过。碳链续画首败定位误差 21.42 pt，使用渲染键端点的独立同包复验通过，原记录保留。实装 Word 默认粘贴、两次冷开、双击回编及返回原图续画通过独立比对。 |
+| AL | `0a2da98b546c234358a3747b750115e833ff716522ab373a6da2af7c014bbde3`，源码闭包 `5d37da393ac3866031b2bc0a6c3078f2c615a51f76e3db1629d9f58038bfba75` | 0/94。自动队列在 AJ 首败后停在已安装实测之前。 |
+| AN | `113b7d6191eb74ee912fa74ee34a940d43a4ab687583b83fff6d6fe1ab59dc82` | 已冻结安装包。包内 CLI 验证 TLC CDX 的五组斑点尺寸往返。与实装 ChemDraw 22.2 分别打开并另存同一凝胶图，独立核对四角、10–100 值域及两条带的位置和尺寸。ChemSema 保存稿已在独立新进程重开。 |
+| AO | `925a66c14b0ebd458e76d0466d6b70339d7301a9f0832a5e8c1d6e1d28a4910f` | 安装包已冻结，`npm run verify` 和包内 CLI 65 项检查通过。安装、升级、卸载、重装八阶段及升级和重装后的 Explorer 关联已通过。截至 12 月 15 日 21:03，Windows 正式矩阵独立验证通过 35/94，失败和证据校验异常均为 0。W19 和凝胶对照排在矩阵之后。 |
+| AP | `b12adb12c98dfd2f0cd02c5db4d53c3a4ee0233bce5f4610db2bbcedacf5d020` | 安装包已冻结。谱图坐标轴编辑通过 19 项 Rust 测试及浏览器实操，核对保存稿坐标、7 个原始采样点、单步撤销重做及冷重开。色谱浏览器回归、`npm run verify` 及包内 CLI 65 项通过。实机、ChemDraw 和故障负载驱动已完成身份预检，排在 AO 之后。 |
+| AQ | `5dc74ce7acedea13bcefaf2b1bd534018a38d452a9aa800bb75af580a4826027` | 未签名 NSIS、全量构建检查、2,000 步状态模型和同包 CLI 65 项通过。W18 另行实操发现删中间行或列再补插会写出重复标识并导致保存稿回读校验失败，记为 BUG-076。首次失败和待机队列保留，AQ 排除最终验收资格。 |
+| AR | `c1e27c24835fff813a98ed5168be9ede79f250e55cbf83a78a2aa2c5dcf92f40` | 未签名 NSIS SHA-256 为 `8B7D80101DC56FA09CB126818902BC3C71DECB9CB4464EA159FEF985A31C2FEF`。全量构建检查、CLI 65 项和 2,000 步模型通过。同包 CLI 使用 AQ 原失败样本复验删插行列、重开、单位换算与撤销重做，锁定图形回归通过。AR 等待 AO 的安全交接点，实装矩阵当前 0/94。 |
+
+AL 测试安装包 SHA-256 为 `B987AAE2FE95DD1B47408DF9DD5A4F1D1EC21DB2F5C90FDB0FACF36073402356`，未签名。构建检查和同包 CLI 65/65 通过，TLC 和凝胶的拖动历史通过同包 WASM 浏览器复验。实装 ChemDraw 对照、九项 Windows 环境、四档负载、24 小时长稳和 1,000 次展示仍待同候选实机证据。历次交接旅程的 14 项通过和 17 项部分通过保留在历史记录中。用例与验收要求见 [SOL 交接](./handoffs/SOL_VM_QA.zh-CN.md)。
 
 本文是 GUI 测试工作的唯一总进度表。[长期架构文档](./gui-test-platform-and-demo-reliability.zh-CN.md)说明为什么和怎样测试；本文只回答四个问题：已经完成什么、还缺什么、下一步是什么、什么时候才算结束。
 
@@ -31,6 +134,22 @@
 - [ ] 最终安装包在干净 VM 上完成升级/卸载/重装，正式展示流程连续 1,000 次无失败；第一次失败不能被重跑抹去。
 
 ## 3. 总体工作包
+
+### 2026-12-27 功能补齐与明确剩余
+
+- W16 BUG-156。CE 新增 Swap Arrowheads。两种 Edge 配置均运行 WASM。独立读取 SVG 填充箭头至两端距离，确认实际换端。撤销、重做、再次交换、相同端点禁用、CCJS 重开和四份 CDX/CDXML 自身重开通过。候选证据见 candidate-ce/check-render.log、round1/round.json。专机和实装 ChemDraw 对照未完成。
+- W13 BUG-155。右键 Duplicate 与 Ctrl+D 使用同一引擎命令。混合选区、组合及单箭头见 candidate-cd/semantic.log。原始资源逐字段比较在重开时发现断开结构拆分，保留 inspect-r01.log。按世界坐标、原子键标识和连接、分组、箭头及撤销重做核对通过。文件写入使用测试替身，重开使用新浏览器上下文。CD07 实装对照未运行。
+- W14 BUG-153 和 BUG-154。CC 合并复验见 candidate-cc/view02/proof.json。18 项中断后放大、滚动、重新画键并撤销，2 项正常提交。两指针交错仅控制器测试，失焦及隐藏用了模拟事件。待专机和 ChemDraw 对照。
+
+- BUG-133 至 138 涉及混排文字、预编辑取消、撤销和保存。BV 通过两种 Edge 运行模式，三条保存路径的 CCJS 一致。见 candidate-bv/independent-r04.json。仍需专机微软拼音、真实剪贴板及实装 ChemDraw 对照。
+- BUG-139 和 140 涉及保存时继续编辑和 Office 回写乱序。复现见 candidate-bv/race-red/proof.json 和 office-red.log。修复后两种模式保留未保存状态，16 项接口测试通过。仍需实装 Word 和 PowerPoint 核对双击回编、重开、嵌入正文和预览。
+- BUG-141 见 candidate-bw/red2、edge-r02、hybrid-r02、round1。SD/SDF 导出保留完整图纸的未保存状态。三种格式重开已核对，仍需安装版、ChemDraw 及真实关闭提示。BW 沿用未更改的校验规则，40 项公开图例门禁相关测试通过。
+- BUG-142 至 145 见 candidate-bx。覆盖取消关闭、写入故障、日志并发和同模板恢复。尚需安装版真实故障重开、Office 回编与浏览器同名文件边界复验。
+- BUG-146 见 candidate-by/red、r03、cold。复现并修复浏览器不同目录同名文件串稿。另存为使用模拟目标，保存结果已独立读回，原生路径及实际故障重开待验。
+- BUG-147、148 见 candidate-bz/red、draft05、peer04、drawing01、drawing03、hybrid03 及 drawing-check.log。关闭原页面与浏览器重启、隔离渲染进程崩溃均已测。另存使用模拟文件目标，尚待安装版实际异常退出与重开。
+- BUG-149、150 见 candidate-ca/history-check.log。用独立 Edge 渲染进程崩溃，文件选择和保存目标模拟。每组与修复前后正常重开的全量 JSON 分别对照，两种配置均运行 WASM，Edge 未提供 Tauri 原生宿主。桌面原生脚本仅作离线检查。
+- BUG-151、152 见 candidate-cb。原件不可用时，浏览器可通过 Recover drafts 选择记录。含底稿的 .journal 可通过 Open 导入独立草稿，请按原始图纸的保密要求保存。旧日志若不含底稿仍需要匹配原件。桌面原生对话框待专机。
+- 以上结果分版本记录。尚未完成同版全部 94 项、安装验收、24 小时长稳与 1,000 次正式展示。
 
 ### A. 测试平台基础
 
@@ -66,7 +185,7 @@
 | 🟡 | Orbital | 七种模板、双向几何迁移、批量模板/样式/相位、历史、持久化 | 全颜色、全部 style×phase、原子/标签附着、变换、组合、格式与大文档 |
 | 🟡 | TLC/Gel Chromatography | 两种板、12 泳道、批量颜色、斑点/条带移动、历史、精确文件校验 | 泳道/标记增删、多标记、TLC 开关全值、凝胶标签/宽高/可见性/范围/单位、格式与大文档 |
 | 🟡 | Rings、Chain、Template Library | 六种平面环、双 Chair、Benzene、四键可变长度 Chain、Chain 端点附着续画、六元环 Bond 融合、端点附着及环顶点续画已取得真实输入、精确拓扑与持久化证据 | 其他长度/相位、每种公开库模板、属性、历史、其他格式、搜索/库切换 |
-| ⬜ | Biology-assisted drawing | 产品含 10 个 family、24 种公开 kind | 每种对象实际绘制、全部专有属性/控制柄、组合、保存、格式与规模矩阵 |
+| 🟡 | Biology-assisted drawing | AR 的 WASM 浏览器实操覆盖 10 个家族、22 个公开绘制选项，逐项创建、撤销、重做，另存后在新页面重开，CLI 独立结构检查通过。合成环形注释图编辑专项通过 | AR 同包 Windows 实装、每类专有属性和值域、控制柄、组合、格式与规模矩阵 |
 | 🟡 | Selection/Group/Lock/Clipboard | `0/1/2/many`、区域/追加、混合、嵌套组、锁定部分适用、跨文档粘贴 | 重叠/隐藏/视口外、所有对象族、套索、排序/对齐/分布、跨 group、系统/Office 边界、大文档 |
 | 🟡 | 文档生命周期 | CCJS Save As/Open/继续编辑、dirty close | 多标签、覆盖/权限/磁盘满、autosave/journal/crash recovery、所有格式、large/xlarge |
 | ⬜ | Image/Spectrum/Geometry/Constraint/Annotation/Stoichiometry 等 | 有产品或格式代码，但无完整 production GUI 族 | 创建、命中、编辑、属性、历史、关系、保存和导入导出全部待登记 |
@@ -89,9 +208,22 @@
 | ⬜ | 1,000 次展示资格 | 同一不可变最终候选连续 1,000 次正式展示流程零失败 |
 | ⬜ | 最终安装包资格 | 干净 VM 安装、冷启动、升级、卸载、重装、文件关联和回归闭包全部通过 |
 
-## 4. 已登记的 88 个场景
+## 4. 场景索引
 
-所有 88 个场景均已实现并进入 registry，当前为 88/88 reusable passed。第 88 场景在修复共享化学标签布局后由当前 Codex 直接以 production-black-box 真实输入重跑通过，并以 DOM、截图和独立保存文件同时验证可见方向与源语义。即使这一 registry 闭包全绿，也不表示对应功能族或本文列出的完整 GUI 矩阵已经覆盖。
+### 4.1 Windows QA 工作树的六项新增场景
+
+| 场景 | 当前验收 |
+|---|---|
+| `core.ring.shared-vertex-reshape-persistence.production` | 等待 AL 原生回归结果 |
+| `core.document.same-name-tabs-isolated-persistence.production` | 等待 AL 原生回归结果 |
+| `core.document.save-localized-copy-ccjs.production` | 等待 AL 原生回归结果 |
+| `core.document.save-localized-copy-ccjz.production` | 等待 AL 原生回归结果 |
+| `core.document.save-open-localized-ccjs.production` | 等待 AL 原生回归结果 |
+| `core.document.save-open-localized-ccjz.production` | 等待 AL 原生回归结果 |
+
+### 4.2 本分支登记的 88 个历史场景
+
+所有 88 个场景均已实现并进入 registry，2026-08-12 历史闭包为 88/88 reusable passed。第 88 场景在修复共享化学标签布局后直接以 production-black-box 真实输入重跑通过，并以 DOM、截图和独立保存文件同时验证可见方向与源语义。即使这一 registry 闭包全绿，也不表示对应功能族或本文列出的完整 GUI 矩阵已经覆盖。
 
 | 当前候选 | 场景 | 验证内容 |
 |---|---|---|

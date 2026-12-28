@@ -15,6 +15,14 @@
     "theme": "light",
     "runtime": "browser"
   },
+  "productionProfile": {
+    "pool": "interactive-isolated-worker",
+    "viewport": { "width": 1028, "height": 779 },
+    "dpi": 96,
+    "locale": "zh-CN",
+    "theme": "light",
+    "runtime": "production"
+  },
   "seed": 1,
   "actions": [
     {

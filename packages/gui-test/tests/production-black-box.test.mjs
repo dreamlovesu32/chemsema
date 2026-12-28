@@ -485,3 +485,77 @@ test("UI state oracle evaluates focus hover disabled styles geometry and DPI wit
   assert.equal(evaluateUiState(result.observed, { ...expectation, geometry: { relation: "matches-reference", tolerancePx: 2 } }).passed, true);
   assert.equal(evaluateUiState({ ...result.observed, unionRect: [0, 0, 30, 30] }, { ...expectation, geometry: { relation: "matches-reference", tolerancePx: 2 } }).passed, false);
 });
+
+test("a production drag starts at the resolved bond endpoint and ends in the canvas", async () => {
+  const driver = new ProductionBlackBoxDriver();
+  const canvas = { strategy: "automation-id", value: "viewer-container" };
+  const endpoint = { strategy: "bond-endpoint", value: "b_11:end" };
+  const resolved = [];
+  driver.resolve = async (target) => { resolved.push(target); };
+  driver.inputGeometry = async (target) => ({
+    rect: target === endpoint ? [109, 219, 111, 221] : [0, 0, 400, 300],
+    screen: ([x, y]) => [80 + x * 2, 120 + y * 2],
+  });
+  const { input } = await driver.resolveActionInput({
+    type: "drag",
+    target: canvas,
+    fromTarget: endpoint,
+    to: { x: 0.5, y: 0.5 },
+    steps: 8,
+  });
+  assert.deepEqual(resolved, [endpoint]);
+  assert.deepEqual(input, { kind: "drag", from: [300, 560], to: [480, 420], steps: 8, button: "left" });
+});
+
+test("copy evidence rejects original changes and persisted copy changes after reopen", async () => {
+  const original = { name: "反应 样本.ccjs" };
+  const copy = { name: "反应 修改副本.ccjs" };
+  const observed = new Map([[original, "original-hash"], [copy, "copy-hash"]]);
+  const driver = new ProductionBlackBoxDriver({
+    coordinator: {
+      async fetchDocumentOutput(output) { return { sha256: observed.get(output) }; },
+    },
+  });
+  const counts = { nodes: 4, bonds: 2, molecules: 2, objects: 2 };
+  driver.documentOutput = original;
+  driver.documentCopy = copy;
+  driver.savedDocument = { transfer: { sha256: "original-hash" } };
+  driver.savedCopy = {
+    transfer: { sha256: "copy-hash" },
+    reports: {
+      inspect: { summary: { format: { name: "chemsema", version: "0.2" }, counts } },
+      validation: { schema: "chemsema.validation-report.v1", ok: true, issues: [] },
+    },
+  };
+  const oracle = { kind: "document-copy-counts", expected: counts };
+  assert.equal((await driver.observe(oracle)).passed, true);
+  observed.set(original, "overwritten");
+  assert.equal((await driver.observe(oracle)).passed, false);
+  observed.set(original, "original-hash");
+  observed.set(copy, "changed-after-reopen");
+  assert.equal((await driver.observe(oracle)).passed, false);
+});
+
+test("saving one same-name tab detects an unexpected write to the other path", async () => {
+  const first = { name: "同名 样本.ccjs", guestPath: "first/同名 样本.ccjs" };
+  const second = { name: first.name, guestPath: "second/同名 样本.ccjs" };
+  const original = { transfer: { sha256: "a-before" } };
+  const copy = { transfer: { sha256: "b-before" } };
+  const driver = new ProductionBlackBoxDriver({
+    coordinator: {
+      async fetchDocumentOutput(output) {
+        return { sha256: output === first ? "a-overwritten" : "b-after" };
+      },
+    },
+  });
+  driver.documentOutput = first;
+  driver.documentCopy = second;
+  driver.savedDocument = original;
+  driver.savedCopy = copy;
+  await assert.rejects(
+    driver.waitForCompletion({ kind: "document-resaved", file: "copy", timeoutMs: 1000 }),
+    /changed the other tab/,
+  );
+  assert.equal(driver.savedDocument, original);
+  assert.equal(driver.savedCopy, copy);
+});

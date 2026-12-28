@@ -190,7 +190,9 @@ export class ProductionBlackBoxDriver {
     this.activeActionPhases = [];
   }
 
-  async prepare(profile) {
+  async prepare(profile, { documentOutputName = "roundtrip.ccjs", documentCopyName } = {}) {
+    this.documentCopyName = documentCopyName;
+    this.documentOutputName = documentOutputName;
     if (profile.pool !== "interactive-isolated-worker" || profile.runtime !== "production") {
       throw new Error("Production black-box scenarios require the interactive isolated production profile.");
     }
@@ -253,7 +255,10 @@ export class ProductionBlackBoxDriver {
     const trace = await this.coordinator.cdpBridge({ mode: "trace-start" });
     if (!trace?.started) throw new Error("WebView performance tracing did not start.");
     mark("performance-trace-started");
-    this.documentOutput = await this.coordinator.prepareDocumentOutput("roundtrip.ccjs");
+    this.documentOutput = await this.coordinator.prepareDocumentOutput(this.documentOutputName);
+    if (this.documentCopyName) {
+      this.documentCopy = await this.coordinator.prepareDocumentOutput(this.documentCopyName);
+    }
     mark("document-output-prepared");
   }
 
@@ -344,8 +349,10 @@ export class ProductionBlackBoxDriver {
           result: { kind: "text", textLength: action.text.length, ...(action.replaceExisting ? { replaceExisting: true } : {}) },
         };
       }
-      if (action.textSource !== "document-output-path" || !this.documentOutput?.guestPath) throw new Error("Document output path is unavailable for text input.");
-      return { input: { kind: "text", text: this.documentOutput.guestPath }, result: { kind: "text", textSource: action.textSource } };
+      const output = action.textSource === "document-copy-output-path" ? this.documentCopy
+        : action.textSource === "document-output-path" ? this.documentOutput : null;
+      if (!output?.guestPath) throw new Error("Document output path is unavailable for text input.");
+      return { input: { kind: "text", text: output.guestPath }, result: { kind: "text", textSource: action.textSource } };
     }
     const geometry = await this.inputGeometry(action.target);
     const [left, top, right, bottom] = geometry.rect;
@@ -357,7 +364,15 @@ export class ProductionBlackBoxDriver {
       return { input, result: { kind: "click", screen: [x, y], modifiers: input.modifiers || [] } };
     }
     if (action.type === "drag") {
-      const from = geometry.screen([left + (right - left) * action.from.x, top + (bottom - top) * action.from.y]);
+      let from;
+      if (action.fromTarget) {
+        await this.resolve(action.fromTarget);
+        const origin = await this.inputGeometry(action.fromTarget);
+        const [x1, y1, x2, y2] = origin.rect;
+        from = origin.screen([(x1 + x2) / 2, (y1 + y2) / 2]);
+      } else {
+        from = geometry.screen([left + (right - left) * action.from.x, top + (bottom - top) * action.from.y]);
+      }
       const to = geometry.screen([left + (right - left) * action.to.x, top + (bottom - top) * action.to.y]);
       const input = { kind: "drag", from, to, steps: action.steps, button: action.button || "left" };
       if (action.modifiers?.length) input.modifiers = [...action.modifiers];
@@ -387,7 +402,7 @@ export class ProductionBlackBoxDriver {
       }
     };
     const { input } = await this.resolveActionInput(action);
-    if (action.target.strategy === "uia-automation-id" || ["uia-visible", "document-saved"].includes(action.completion.kind) || input.kind === "text") {
+    if (action.target.strategy === "uia-automation-id" || ["uia-visible", "document-saved", "document-copy-saved", "document-resaved"].includes(action.completion.kind) || input.kind === "text") {
       const nativeTarget = action.target.strategy === "uia-automation-id";
       if (nativeTarget && !this.lastActionState) {
         throw new Error("Native dialog input requires a stable WebView state captured before the dialog opened.");
@@ -529,6 +544,36 @@ export class ProductionBlackBoxDriver {
       const document = await retry(() => this.ensureSavedDocument(), { timeoutMs: completion.timeoutMs, intervalMs: 250 });
       return { saved: true, size: document.transfer.size, sha256: document.transfer.sha256 };
     }
+    if (completion.kind === "document-copy-saved") {
+      if (!this.savedDocument || !this.documentCopy) throw new Error("Copy verification requires a captured original and a prepared copy path.");
+      const output = this.documentCopy;
+      const transfer = await retry(() => this.coordinator.fetchDocumentOutput(output), { timeoutMs: completion.timeoutMs, intervalMs: 250 });
+      const format = output.name.toLowerCase().endsWith(".ccjz") ? "ccjz" : "ccjs";
+      this.savedCopy = { transfer, reports: await inspectDocumentBytes(transfer.bytes, { format }) };
+      return { saved: true, size: transfer.size, sha256: transfer.sha256 };
+    }
+    if (completion.kind === "document-resaved") {
+      const primary = completion.file === "original";
+      const current = primary ? this.savedDocument : this.savedCopy;
+      const other = primary ? this.savedCopy : this.savedDocument;
+      const output = primary ? this.documentOutput : this.documentCopy;
+      const otherOutput = primary ? this.documentCopy : this.documentOutput;
+      if (!current || !other || output.guestPath === otherOutput.guestPath) {
+        throw new Error("Resave verification requires two independently saved document paths.");
+      }
+      const transfer = await retry(async () => {
+        const written = await this.coordinator.fetchDocumentOutput(output);
+        if (written.sha256 === current.transfer.sha256) throw new Error("Target document bytes have not changed.");
+        return written;
+      }, { timeoutMs: completion.timeoutMs, intervalMs: 250 });
+      const untouched = await this.coordinator.fetchDocumentOutput(otherOutput);
+      if (untouched.sha256 !== other.transfer.sha256) throw new Error("Saving one tab changed the other tab’s file.");
+      const format = output.name.toLowerCase().endsWith(".ccjz") ? "ccjz" : "ccjs";
+      const saved = { transfer, reports: await inspectDocumentBytes(transfer.bytes, { format }) };
+      if (primary) this.savedDocument = saved;
+      else this.savedCopy = saved;
+      return { previousSha256: current.transfer.sha256, sha256: transfer.sha256, untouchedSha256: untouched.sha256 };
+    }
     throw new Error(`Unsupported completion ${completion.kind}.`);
   }
 
@@ -543,6 +588,22 @@ export class ProductionBlackBoxDriver {
     if (oracle.kind === "document-counts") {
       const document = await this.ensureSavedDocument();
       return evaluateDocumentReports(document.reports, oracle.expected);
+    }
+    if (oracle.kind === "document-copy-counts") {
+      if (!this.savedCopy || !this.savedDocument) throw new Error("Missing original or copy evidence.");
+      const originalAfter = await this.coordinator.fetchDocumentOutput(this.documentOutput);
+      const copyAfter = await this.coordinator.fetchDocumentOutput(this.documentCopy);
+      const counts = evaluateDocumentReports(this.savedCopy.reports, oracle.expected);
+      const hashes = {
+        originalBefore: this.savedDocument.transfer.sha256,
+        originalAfter: originalAfter.sha256,
+        copyBeforeReopen: this.savedCopy.transfer.sha256,
+        copyAfterReopen: copyAfter.sha256,
+      };
+      const unchanged = hashes.originalBefore === hashes.originalAfter
+        && hashes.copyBeforeReopen === hashes.copyAfterReopen
+        && hashes.originalAfter !== hashes.copyAfterReopen;
+      return { passed: unchanged && counts.passed, observed: { ...counts.observed, hashes } };
     }
     if (oracle.kind === "document-bond-properties") {
       const document = await this.ensureSavedDocument();
@@ -594,7 +655,7 @@ export class ProductionBlackBoxDriver {
     const transfer = await this.coordinator.fetchDocumentOutput(this.documentOutput);
     this.savedDocument = { transfer, reports: null, inspectionError: null };
     try {
-      this.savedDocument.reports = await inspectDocumentBytes(transfer.bytes);
+      this.savedDocument.reports = await inspectDocumentBytes(transfer.bytes, { format: this.documentOutput.name?.toLowerCase().endsWith(".ccjz") ? "ccjz" : "ccjs" });
     } catch (error) {
       this.savedDocument.inspectionError = error;
       throw error;
@@ -643,7 +704,12 @@ export class ProductionBlackBoxDriver {
       bytes: Buffer.from(JSON.stringify(summarizePerformanceTrace(traceDocument), null, 2)),
     });
     if (this.savedDocument) {
-      payloads.push({ name: "saved-document.ccjs", mediaType: "application/vnd.chemsema.document+json", bytes: this.savedDocument.transfer.bytes });
+      const compressed = this.documentOutput?.name?.toLowerCase().endsWith(".ccjz");
+      payloads.push({
+        name: compressed ? "saved-document.ccjz" : "saved-document.ccjs",
+        mediaType: compressed ? "application/zip" : "application/vnd.chemsema.document+json",
+        bytes: this.savedDocument.transfer.bytes,
+      });
       payloads.push({
         name: this.savedDocument.inspectionError ? "saved-document-inspect-error.json" : "saved-document-inspect.json",
         mediaType: "application/json",
@@ -655,6 +721,19 @@ export class ProductionBlackBoxDriver {
             ? { error: this.savedDocument.inspectionError.message }
             : this.savedDocument.reports),
         }), "utf8"),
+      });
+    }
+    if (this.savedCopy) {
+      const { transfer, reports } = this.savedCopy;
+      const compressed = this.documentCopy.name.toLowerCase().endsWith(".ccjz");
+      payloads.push({
+        name: compressed ? "saved-copy.ccjz" : "saved-copy.ccjs",
+        mediaType: compressed ? "application/zip" : "application/vnd.chemsema.document+json",
+        bytes: transfer.bytes,
+      }, {
+        name: "saved-copy-inspect.json",
+        mediaType: "application/json",
+        bytes: Buffer.from(JSON.stringify({ size: transfer.size, sha256: transfer.sha256, ...reports }), "utf8"),
       });
     }
     return payloads;

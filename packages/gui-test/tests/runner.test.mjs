@@ -38,6 +38,26 @@ test("the fake driver uses the same exact DOM text completion contract", async (
   );
 });
 
+test("the shared single-bond scenario selects the isolated profile for production only", async () => {
+  const scenario = await readValidatedDocument(join(guiTestsDir, "scenarios", "core", "draw-single-bond.json"));
+  for (const [name, profile] of [["fake", scenario.profile], ["production-black-box", scenario.productionProfile]]) {
+    const driver = new FakeDriver();
+    driver.name = name;
+    const prepare = driver.prepare.bind(driver);
+    let observed;
+    driver.prepare = async (selected, options) => {
+      observed = selected;
+      return prepare(selected, options);
+    };
+    const { report } = await runScenario({ scenario, driver });
+    assert.equal(report.status, "passed");
+    assert.deepEqual(observed, profile);
+  }
+  const wrongProfile = structuredClone(scenario);
+  wrongProfile.productionProfile.pool = "background-worker";
+  await assert.rejects(assertValidDocument(wrongProfile, wrongProfile.id));
+});
+
 test("artifact collection failure fails the run but still shuts the driver down", async () => {
   const scenario = await readValidatedDocument(join(guiTestsDir, "scenarios", "core", "draw-single-bond.json"));
   const driver = new FakeDriver();
@@ -570,6 +590,7 @@ test("coverage audit binds every registered source and scenario", async () => {
     join(guiTestsDir, "scenarios", "core", "ring-bond-fusion-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "ring-endpoint-attachment-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "ring-vertex-bond-continuation-persistence-production.json"),
+    join(guiTestsDir, "scenarios", "core", "ring-shared-vertex-reshape-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "atom-charge-symbol-attachment-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "atom-electron-symbol-attachment-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "atom-lone-pair-symbol-attachment-persistence-production.json"),
@@ -634,6 +655,11 @@ test("coverage audit binds every registered source and scenario", async () => {
     join(guiTestsDir, "scenarios", "core", "chromatography-tlc-gel-mark-color-history-production.json"),
     join(guiTestsDir, "scenarios", "core", "nested-mixed-group-clipboard-production.json"),
     join(guiTestsDir, "scenarios", "core", "save-open-roundtrip-production.json"),
+    join(guiTestsDir, "scenarios", "core", "save-open-localized-ccjs-production.json"),
+    join(guiTestsDir, "scenarios", "core", "save-open-localized-ccjz-production.json"),
+    join(guiTestsDir, "scenarios", "core", "save-localized-copy-ccjs-production.json"),
+    join(guiTestsDir, "scenarios", "core", "save-localized-copy-ccjz-production.json"),
+    join(guiTestsDir, "scenarios", "core", "same-name-tabs-isolated-persistence-production.json"),
     join(guiTestsDir, "scenarios", "core", "frontend-focus-hover-disabled-production.json"),
     join(guiTestsDir, "scenarios", "core", "frontend-selection-geometry-production.json"),
   ];
@@ -641,7 +667,7 @@ test("coverage audit binds every registered source and scenario", async () => {
   const result = await auditCoverage({ registry, scenarios, scenarioPaths });
   assert.equal(result.valid, true, result.errors.join("\n"));
   assert.equal(result.summary.entries, 58);
-  assert.equal(result.summary.scenarios, 88);
+  assert.equal(result.summary.scenarios, 94);
   assert.equal(result.summary.gaps, 0);
 
   const invalidScenarios = structuredClone(scenarios);
@@ -820,8 +846,9 @@ test("the ring vertex continuation matrix kills vertex-miss and disconnected-bon
   const continuation = scenario.actions.find((action) => action.id === "continue-single-bond-from-ring-vertex");
   assert.equal(ringAttachment.completion.value, 7);
   assert.equal(continuation.completion.value, 8);
-  assert.ok(Math.abs(continuation.from.x - 0.43772) < Number.EPSILON);
-  assert.ok(continuation.to.x > continuation.from.x);
+  assert.deepEqual(ringAttachment.target, { strategy: "bond-endpoint", value: "b_3:end" });
+  assert.deepEqual(continuation.fromTarget, { strategy: "bond-endpoint", value: "b_11:end" });
+  assert.equal(continuation.from, undefined);
   assert.deepEqual(scenario.oracles.find((oracle) => oracle.kind === "document-counts").expected, {
     nodes: 8,
     bonds: 8,
@@ -1416,9 +1443,9 @@ test("the Group 15 and 16 free-placement matrix kills cross-column, late-row, ba
     ["antimony", "Sb", 51, "n_2", 0.37, 0.34, 3, "SbH3"],
     ["bismuth", "Bi", 83, "n_3", 0.59, 0.34, 3, "BiH3"],
     ["moscovium", "Mc", 115, "n_4", 0.81, 0.34, 3, "McH3"],
-    ["selenium", "Se", 34, "n_5", 0.15, 0.64, 2, "SeH2"],
-    ["tellurium", "Te", 52, "n_6", 0.37, 0.64, 2, "TeH2"],
-    ["polonium", "Po", 84, "n_7", 0.59, 0.64, 2, "PoH2"],
+    ["selenium", "Se", 34, "n_5", 0.15, 0.64, 2, "H2Se", "SeH2"],
+    ["tellurium", "Te", 52, "n_6", 0.37, 0.64, 2, "H2Te", "TeH2"],
+    ["polonium", "Po", 84, "n_7", 0.59, 0.64, 2, "H2Po", "PoH2"],
     ["livermorium", "Lv", 116, "n_8", 0.81, 0.64, 2, "LvH2"],
   ];
   assert.equal(scenario.actions.some((action) => action.id === "activate-single-bond-tool"), false);
@@ -1432,7 +1459,7 @@ test("the Group 15 and 16 free-placement matrix kills cross-column, late-row, ba
   );
   assert.deepEqual(
     scenario.oracles.find((oracle) => oracle.id === "saved-group-fifteen-sixteen-semantics").expected,
-    expectedValues.map(([, element, atomicNumber, id, , , numHydrogens, labelText]) => ({ id, element, atomicNumber, charge: 0, numHydrogens, labelText, labelSourceText: labelText })),
+    expectedValues.map(([, element, atomicNumber, id, , , numHydrogens, labelText, labelSourceText = labelText]) => ({ id, element, atomicNumber, charge: 0, numHydrogens, labelText, labelSourceText })),
   );
   assert.deepEqual(scenario.oracles.find((oracle) => oracle.id === "saved-group-fifteen-sixteen-counts").expected, {
     nodes: 8,
@@ -1445,7 +1472,7 @@ test("the Group 15 and 16 free-placement matrix kills cross-column, late-row, ba
 test("the remaining Group 17 free-placement cell kills missing-row, swapped-value, bare-symbol, wrong-valence, collapsed-object, and accidental-bond mutants", async () => {
   const scenario = await readValidatedDocument(join(guiTestsDir, "scenarios", "core", "atom-periodic-group-seventeen-free-placement-production.json"));
   const expectedValues = [
-    ["astatine", "At", 85, "n_1", 0.35, 0.49, "AtH"],
+    ["astatine", "At", 85, "n_1", 0.35, 0.49, "HAt", "AtH"],
     ["tennessine", "Ts", 117, "n_2", 0.65, 0.49, "TsH"],
   ];
   assert.equal(scenario.actions.some((action) => action.id === "activate-single-bond-tool"), false);
@@ -1459,7 +1486,7 @@ test("the remaining Group 17 free-placement cell kills missing-row, swapped-valu
   );
   assert.deepEqual(
     scenario.oracles.find((oracle) => oracle.id === "saved-group-seventeen-semantics").expected,
-    expectedValues.map(([, element, atomicNumber, id, , , labelText]) => ({ id, element, atomicNumber, charge: 0, numHydrogens: 1, labelText, labelSourceText: labelText })),
+    expectedValues.map(([, element, atomicNumber, id, , , labelText, labelSourceText = labelText]) => ({ id, element, atomicNumber, charge: 0, numHydrogens: 1, labelText, labelSourceText })),
   );
   assert.deepEqual(scenario.oracles.find((oracle) => oracle.id === "saved-group-seventeen-counts").expected, {
     nodes: 2,
@@ -2127,7 +2154,8 @@ test("the continued-chain matrix kills endpoint-miss and disconnected-chain muta
   const continuedDrag = scenario.actions.find((action) => action.id === "drag-continued-four-bond-chain-from-endpoint");
   assert.equal(baseDrag.completion.value, 4);
   assert.equal(continuedDrag.completion.value, 8);
-  assert.ok(Math.abs((continuedDrag.to.x - continuedDrag.from.x) - 0.145) < Number.EPSILON);
+  assert.deepEqual(continuedDrag.fromTarget, { strategy: "bond-endpoint", value: "b_9:end" });
+  assert.equal(continuedDrag.from, undefined);
   assert.deepEqual(scenario.oracles.find((oracle) => oracle.kind === "document-counts").expected, {
     nodes: 9,
     bonds: 8,

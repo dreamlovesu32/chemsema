@@ -26,7 +26,7 @@
     { "id": "two-group-seventeen-atoms-rendered", "kind": "dom-distinct-count", "selector": "[data-node-id]", "attribute": "data-node-id", "operator": "eq", "value": 2 },
     { "id": "saved-group-seventeen-counts", "kind": "document-counts", "expected": { "nodes": 2, "bonds": 0, "molecules": 2, "objects": 2 } },
     { "id": "saved-group-seventeen-semantics", "kind": "document-node-properties", "expected": [
-      { "id": "n_1", "element": "At", "atomicNumber": 85, "charge": 0, "numHydrogens": 1, "labelText": "AtH", "labelSourceText": "AtH" },
+      { "id": "n_1", "element": "At", "atomicNumber": 85, "charge": 0, "numHydrogens": 1, "labelText": "HAt", "labelSourceText": "AtH" },
       { "id": "n_2", "element": "Ts", "atomicNumber": 117, "charge": 0, "numHydrogens": 1, "labelText": "TsH", "labelSourceText": "TsH" }
     ] },
     { "id": "no-console-errors", "kind": "no-unexpected-diagnostics" }

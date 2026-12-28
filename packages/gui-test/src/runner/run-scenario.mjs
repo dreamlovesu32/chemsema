@@ -39,7 +39,7 @@ function oraclePassed(oracle, observed, expectedDiagnostics) {
   if (oracle.kind === "no-unexpected-diagnostics") {
     return observed.every((diagnostic) => expectedDiagnostics.some((expected) => diagnostic.includes(expected)));
   }
-  if (["ui-state", "document-counts", "document-bond-properties", "document-node-properties", "document-arrow-properties", "document-text-properties", "document-shape-properties", "document-orbital-properties", "document-chromatography-properties", "document-symbol-properties", "document-bracket-properties", "document-table-properties"].includes(oracle.kind)) return observed?.passed === true;
+  if (["ui-state", "document-counts", "document-copy-counts", "document-bond-properties", "document-node-properties", "document-arrow-properties", "document-text-properties", "document-shape-properties", "document-orbital-properties", "document-chromatography-properties", "document-symbol-properties", "document-bracket-properties", "document-table-properties"].includes(oracle.kind)) return observed?.passed === true;
   return false;
 }
 
@@ -69,7 +69,10 @@ export async function runScenario({ scenario, driver, candidate = {}, componentC
   let status = "passed";
   let failure = null;
   try {
-    await driver.prepare(scenario.profile);
+    const profile = driver.name === "production-black-box" && scenario.productionProfile
+      ? scenario.productionProfile
+      : scenario.profile;
+    await driver.prepare(profile, { documentOutputName: scenario.documentOutputName, documentCopyName: scenario.documentCopyName });
     await driver.launch(candidate);
     for (const action of scenario.actions) {
       const actionStarted = Date.now();

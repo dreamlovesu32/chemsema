@@ -381,8 +381,10 @@ test("document output coordinator rejects unsafe names before guest execution", 
     environment: { LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local" },
     executor: () => { invoked = true; return result({}); },
   });
-  await assert.rejects(coordinator.prepareDocumentOutput("..\\escape.ccjs"), /safe CCJS filename/);
-  await assert.rejects(coordinator.prepareDocumentOutput("roundtrip.cdx"), /safe CCJS filename/);
+  await assert.rejects(coordinator.prepareDocumentOutput("..\\escape.ccjs"), /safe ChemSema filename/);
+  await assert.rejects(coordinator.prepareDocumentOutput("roundtrip.cdx"), /safe ChemSema filename/);
+  await assert.rejects(coordinator.prepareDocumentOutput("Con.extra.ccjz"), /safe ChemSema filename/);
+  await assert.rejects(coordinator.prepareDocumentOutput("反应 样本.ccjz:stream"), /safe ChemSema filename/);
   assert.equal(invoked, false);
 });
 
@@ -637,4 +639,24 @@ test("interactive agent attestation requires the dedicated unlocked session", as
     }),
   });
   assert.equal((await coordinator.attestInteractiveAgent()).agent.interactiveReady, true);
+});
+
+
+test("interactive agent failures preserve the cause and reject attestation", async () => {
+  const profile = await readValidatedDocument(profilePath);
+  const coordinator = new HyperVCoordinator(profile, {
+    environment: { LOCALAPPDATA: "C:\\Users\\tester\\AppData\\Local" },
+    executor: () => result({
+      operation: "agent-attest-interactive",
+      agent: {
+        schema: "chemsema.gui.guest-agent.v1",
+        status: "failed",
+        message: "SetProcessDpiAwarenessContext failed with Windows error 5",
+      },
+    }),
+  });
+  await assert.rejects(
+    coordinator.attestInteractiveAgent(),
+    /Interactive guest agent reported failure: SetProcessDpiAwarenessContext failed with Windows error 5/,
+  );
 });

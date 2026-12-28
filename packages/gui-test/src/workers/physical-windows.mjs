@@ -531,7 +531,7 @@ export class PhysicalWindowsCoordinator {
   }
 
   async prepareDocumentOutput(name = "roundtrip.ccjs") {
-    if (!/^[a-z0-9][a-z0-9._-]{0,95}\.ccjs$/.test(name)) throw new Error("Document output name must be a bounded safe CCJS filename.");
+    if (!/^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ .]|$))[a-zA-Z0-9\u3400-\u9FFF][a-zA-Z0-9._ \u3400-\u9FFF]{0,95}\.ccj[sz]$/i.test(name)) throw new Error("Document output name must be a bounded safe ChemSema filename.");
     const id = randomUUID().replaceAll("-", "");
     const directory = join(this.testRoot, "documents", id);
     await rm(directory, { recursive: true, force: true });
@@ -540,7 +540,7 @@ export class PhysicalWindowsCoordinator {
   }
 
   async fetchDocumentOutput(output) {
-    if (!/^[a-f0-9]{32}$/.test(output?.id || "") || !/^[a-z0-9][a-z0-9._-]{0,95}\.ccjs$/.test(output?.name || "")) throw new Error("Document output receipt is invalid.");
+    if (!/^[a-f0-9]{32}$/.test(output?.id || "") || !/^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ .]|$))[a-zA-Z0-9\u3400-\u9FFF][a-zA-Z0-9._ \u3400-\u9FFF]{0,95}\.ccj[sz]$/i.test(output?.name || "")) throw new Error("Document output receipt is invalid.");
     const expected = resolve(join(this.testRoot, "documents", output.id, output.name));
     if (resolve(output.guestPath).toLowerCase() !== expected.toLowerCase()) throw new Error("Document output escaped the physical worker root.");
     const deadline = Date.now() + 30000;

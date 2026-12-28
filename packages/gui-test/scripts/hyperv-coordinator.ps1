@@ -706,7 +706,7 @@ function Receive-GuestArtifacts {
 
 function Assert-DocumentOutputIdentity {
   if ($DocumentOutputId -notmatch '^[a-f0-9]{32}$') { throw 'Document output identity must be 32 lowercase hexadecimal characters.' }
-  if ($DocumentOutputName -notmatch '^[a-z0-9][a-z0-9._-]{0,95}\.ccjs$' -or [IO.Path]::GetFileName($DocumentOutputName) -ne $DocumentOutputName) {
+  if ($DocumentOutputName -notmatch '^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ .]|$))[a-zA-Z0-9\u3400-\u9FFF][a-zA-Z0-9._ \u3400-\u9FFF]{0,95}\.ccj[sz]$' -or [IO.Path]::GetFileName($DocumentOutputName) -ne $DocumentOutputName) {
     throw 'Document output name must be a bounded safe CCJS filename.'
   }
   $documentsRoot = [IO.Path]::GetFullPath((Join-Path $GuestTestRoot 'documents')).TrimEnd('\') + '\'

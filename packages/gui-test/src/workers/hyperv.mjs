@@ -25,9 +25,18 @@ export function expandWindowsEnvironment(template, environment = process.env) {
   });
 }
 
+function spawnWindowsPowerShell(args, options = {}) {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"),
+  );
+  // Windows PowerShell must resolve its own modules when Node is started
+  // from PowerShell 7. Its Utility module cannot load in Windows PowerShell.
+  return spawn("powershell.exe", args, { windowsHide: true, shell: false, ...options, env });
+}
+
 function defaultExecutor(args, { timeoutMs = 120000 } = {}) {
   return new Promise((resolve) => {
-    const child = spawn("powershell.exe", args, { windowsHide: true, shell: false });
+    const child = spawnWindowsPowerShell(args);
     let stdout = "";
     let stderr = "";
     let failure = null;
@@ -65,13 +74,13 @@ class PersistentActionExecutor {
     if (this.child) return this.ready;
     const credentialPath = expandWindowsEnvironment(this.profile.credential.pathTemplate, this.environment);
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
-    this.child = spawn("powershell.exe", [
+    this.child = spawnWindowsPowerShell([
       "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
       "-File", actionBrokerPath,
       "-CoordinatorPath", scriptPath,
       "-VmId", this.profile.vm.id,
       "-CredentialPath", credentialPath,
-    ], { windowsHide: true, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+    ], { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdout.on("data", (chunk) => this.onStdout(chunk.toString("utf8")));
     this.child.stderr.on("data", (chunk) => { this.stderr = `${this.stderr || ""}${chunk.toString("utf8")}`.slice(-65536); });
     this.child.on("error", (error) => this.failAll(error));
@@ -436,8 +445,8 @@ export class HyperVCoordinator {
   }
 
   async prepareDocumentOutput(name = "roundtrip.ccjs") {
-    if (!/^[a-z0-9][a-z0-9._-]{0,95}\.ccjs$/.test(name)) {
-      throw new Error("Document output name must be a bounded safe CCJS filename.");
+    if (!/^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ .]|$))[a-zA-Z0-9\u3400-\u9FFF][a-zA-Z0-9._ \u3400-\u9FFF]{0,95}\.ccj[sz]$/i.test(name)) {
+      throw new Error("Document output name must be a bounded safe ChemSema filename.");
     }
     const id = randomUUID().replaceAll("-", "");
     const result = await this.execute("prepare-document-output", ["-DocumentOutputId", id, "-DocumentOutputName", name]);
@@ -449,7 +458,7 @@ export class HyperVCoordinator {
   }
 
   async fetchDocumentOutput(output) {
-    if (!/^[a-f0-9]{32}$/.test(output?.id || "") || !/^[a-z0-9][a-z0-9._-]{0,95}\.ccjs$/.test(output?.name || "")) {
+    if (!/^[a-f0-9]{32}$/.test(output?.id || "") || !/^(?!(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[ .]|$))[a-zA-Z0-9\u3400-\u9FFF][a-zA-Z0-9._ \u3400-\u9FFF]{0,95}\.ccj[sz]$/i.test(output?.name || "")) {
       throw new Error("Document output receipt is invalid.");
     }
     const hostRoot = await mkdtemp(join(tmpdir(), "chemsema-gui-document-"));
@@ -576,6 +585,10 @@ export class HyperVCoordinator {
 
   async attestInteractiveAgent() {
     const result = await this.execute("agent-attest-interactive");
+    if (result.agent?.schema === "chemsema.gui.guest-agent.v1" && result.agent.status === "failed") {
+      const message = typeof result.agent.message === "string" ? result.agent.message.slice(0, 512) : "No failure message";
+      throw new Error(`Interactive guest agent reported failure: ${message}`);
+    }
     const agent = cleanAgentAttestation(result.agent);
     await assertValidDocument(agent, "interactive agent attestation");
     const failures = [];

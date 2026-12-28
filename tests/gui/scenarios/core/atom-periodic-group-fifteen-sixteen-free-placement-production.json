@@ -48,9 +48,9 @@
       { "id": "n_2", "element": "Sb", "atomicNumber": 51, "charge": 0, "numHydrogens": 3, "labelText": "SbH3", "labelSourceText": "SbH3" },
       { "id": "n_3", "element": "Bi", "atomicNumber": 83, "charge": 0, "numHydrogens": 3, "labelText": "BiH3", "labelSourceText": "BiH3" },
       { "id": "n_4", "element": "Mc", "atomicNumber": 115, "charge": 0, "numHydrogens": 3, "labelText": "McH3", "labelSourceText": "McH3" },
-      { "id": "n_5", "element": "Se", "atomicNumber": 34, "charge": 0, "numHydrogens": 2, "labelText": "SeH2", "labelSourceText": "SeH2" },
-      { "id": "n_6", "element": "Te", "atomicNumber": 52, "charge": 0, "numHydrogens": 2, "labelText": "TeH2", "labelSourceText": "TeH2" },
-      { "id": "n_7", "element": "Po", "atomicNumber": 84, "charge": 0, "numHydrogens": 2, "labelText": "PoH2", "labelSourceText": "PoH2" },
+      { "id": "n_5", "element": "Se", "atomicNumber": 34, "charge": 0, "numHydrogens": 2, "labelText": "H2Se", "labelSourceText": "SeH2" },
+      { "id": "n_6", "element": "Te", "atomicNumber": 52, "charge": 0, "numHydrogens": 2, "labelText": "H2Te", "labelSourceText": "TeH2" },
+      { "id": "n_7", "element": "Po", "atomicNumber": 84, "charge": 0, "numHydrogens": 2, "labelText": "H2Po", "labelSourceText": "PoH2" },
       { "id": "n_8", "element": "Lv", "atomicNumber": 116, "charge": 0, "numHydrogens": 2, "labelText": "LvH2", "labelSourceText": "LvH2" }
     ] },
     { "id": "no-console-errors", "kind": "no-unexpected-diagnostics" }

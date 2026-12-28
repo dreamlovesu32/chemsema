@@ -552,15 +552,19 @@ export function validationLevelForDocumentBytes(bytes) {
   }
 }
 
-export async function inspectDocumentBytes(bytes, { cliPath = defaultCliPath } = {}) {
+export async function inspectDocumentBytes(bytes, { cliPath = defaultCliPath, format = "ccjs" } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > 64 * 1024 * 1024) {
-    throw new Error("Independent document oracle requires a nonempty CCJS payload up to 64 MiB.");
+    throw new Error("Independent document oracle requires a nonempty ChemSema payload up to 64 MiB.");
+  }
+  if (format !== "ccjs" && format !== "ccjz") throw new Error("Unsupported ChemSema document oracle format.");
+  if (format === "ccjz" && !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
+    throw new Error("Saved CCJZ output does not have a ZIP local file header.");
   }
   const root = await mkdtemp(join(tmpdir(), "chemsema-document-oracle-"));
   try {
-    const documentPath = join(root, "saved-document.ccjs");
+    const documentPath = join(root, `saved-document.${format}`);
     await writeFile(documentPath, bytes, { flag: "wx" });
-    const validationLevel = validationLevelForDocumentBytes(bytes);
+    const validationLevel = format === "ccjz" ? "roundtrip" : validationLevelForDocumentBytes(bytes);
     const [inspect, validation] = await Promise.all([
       runCli(cliPath, ["inspect", documentPath, "--include", "summary,objects,molecules,resources"]),
       runCli(cliPath, ["validate", documentPath, "--level", validationLevel]),

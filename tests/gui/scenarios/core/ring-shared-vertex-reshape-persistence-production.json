@@ -1,0 +1,113 @@
+{
+  "schema": "chemsema.gui.scenario.v1",
+  "id": "core.ring.shared-vertex-reshape-persistence.production",
+  "title": "Promote a side-chain bond and move a shared ring atom without breaking any attachment",
+  "risk": "critical",
+  "owner": "editor-core",
+  "originatingDefect": null,
+  "capabilities": [
+    "gui.public-input",
+    "editor.bond.draw",
+    "editor.ring.insert",
+    "document.save-as",
+    "oracle.document-file",
+    "desktop.production"
+  ],
+  "drivers": [
+    "production-black-box"
+  ],
+  "profile": {
+    "pool": "interactive-isolated-worker",
+    "viewport": {
+      "width": 1028,
+      "height": 779
+    },
+    "dpi": 96,
+    "locale": "zh-CN",
+    "theme": "light",
+    "runtime": "production"
+  },
+  "seed": 135,
+  "actions": [
+    {"id":"activate-single-bond-tool","type":"click","target":{"strategy":"role","value":"button","name":"Single bond","scope":{"role":"complementary","name":"Main Drawing Rail"}},"completion":{"kind":"dom-count","selector":"button[data-tool=\"bond\"].is-active","operator":"eq","value":1,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"draw-ring-continuation-target-bond","type":"drag","target":{"strategy":"automation-id","value":"viewer-container"},"button":"left","from":{"x":0.34,"y":0.46},"to":{"x":0.42,"y":0.46},"steps":8,"completion":{"kind":"dom-distinct-count","selector":"[data-bond-id]","attribute":"data-bond-id","operator":"eq","value":1,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"activate-rings-tool","type":"click","target":{"strategy":"selector","value":"button[data-tool=\"templates\"][data-tool-rail=\"main\"]"},"completion":{"kind":"dom-count","selector":"button[data-secondary-value^=\"ring-\"]","operator":"eq","value":6,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"choose-ring-6","type":"click","target":{"strategy":"role","value":"button","name":"6-membered ring","scope":{"role":"toolbar","name":"Secondary toolbar"}},"completion":{"kind":"dom-count","selector":"button[data-secondary-value=\"ring-6\"].is-selected","operator":"eq","value":1,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"attach-ring-6-at-target-endpoint","type":"click","target":{"strategy":"bond-endpoint","value":"b_3:end"},"button":"left","completion":{"kind":"dom-distinct-count","selector":"[data-bond-id]","attribute":"data-bond-id","operator":"eq","value":7,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"reactivate-single-bond-tool","type":"click","target":{"strategy":"role","value":"button","name":"Single bond","scope":{"role":"complementary","name":"Main Drawing Rail"}},"completion":{"kind":"dom-count","selector":"button[data-tool=\"bond\"].is-active","operator":"eq","value":1,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"continue-single-bond-from-ring-vertex","type":"drag","target":{"strategy":"automation-id","value":"viewer-container"},"button":"left","fromTarget":{"strategy":"bond-endpoint","value":"b_11:end"},"to":{"x":0.51,"y":0.46},"steps":8,"completion":{"kind":"dom-distinct-count","selector":"[data-bond-id]","attribute":"data-bond-id","operator":"eq","value":8,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"open-save-as-dialog","type":"click","target":{"strategy":"role","value":"button","name":"Save as"},"completion":{"kind":"uia-visible","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"timeoutMs":15000},"budgetMs":30000},
+    {"id":"focus-save-filename","type":"click","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"select-save-filename","type":"key","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"key":"Control+A","completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"type-save-path","type":"text","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"textSource":"document-output-path","completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"confirm-save","type":"key","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"key":"Enter","completion":{"kind":"document-saved","timeoutMs":30000},"budgetMs":90000},
+    {"id":"promote-original-side-chain-to-double","type":"click","target":{"strategy":"selector","value":"[data-bond-id=\"b_3\"]"},"button":"left","completion":{"kind":"dom-count","selector":"[data-bond-id=\"b_3\"]","operator":"eq","value":2,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"activate-box-selection","type":"click","target":{"strategy":"role","value":"button","name":"Box selection","scope":{"role":"complementary","name":"Main Drawing Rail"}},"completion":{"kind":"dom-count","selector":"button[data-tool=\"select\"].is-active","operator":"eq","value":1,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"clear-selection-before-shared-node-drag","type":"click","target":{"strategy":"world-geometry","value":"page-background"},"button":"left","completion":{"kind":"dom-count","selector":"[data-layer=\"editor-overlay\"] > *","operator":"eq","value":0,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"move-shared-ring-atom","type":"drag","target":{"strategy":"automation-id","value":"viewer-container"},"button":"left","modifiers":["Alt"],"fromTarget":{"strategy":"bond-endpoint","value":"b_11:end"},"to":{"x":0.52,"y":0.56},"steps":8,"completion":{"kind":"dom-distinct-count","selector":"[data-bond-id]","attribute":"data-bond-id","operator":"eq","value":8,"timeoutMs":8000},"budgetMs":30000},
+    {"id":"copy-open-save-as-dialog","type":"click","target":{"strategy":"role","value":"button","name":"Save as"},"completion":{"kind":"uia-visible","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"timeoutMs":15000},"budgetMs":30000},
+    {"id":"copy-focus-save-filename","type":"click","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"copy-select-save-filename","type":"key","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"key":"Control+A","completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"copy-type-save-path","type":"text","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"textSource":"document-copy-output-path","completion":{"kind":"actionable","timeoutMs":8000},"budgetMs":30000},
+    {"id":"copy-confirm-save","type":"key","target":{"strategy":"uia-automation-id","value":"1001","controlType":"ControlType.Pane","className":"Edit"},"key":"Enter","completion":{"kind":"document-copy-saved","timeoutMs":30000},"budgetMs":90000}
+  ],
+  "oracles": [
+    {"id":"ring-with-one-continued-bond-rendered","kind":"dom-distinct-count","selector":"[data-bond-id]","attribute":"data-bond-id","operator":"eq","value":8},
+    {"id":"saved-ring-vertex-continuation-topology-counts","kind":"document-counts","expected":{"nodes":8,"bonds":8,"molecules":1,"objects":1}},
+    {"id":"saved-ring-vertex-continuation-single-bond-semantics","kind":"document-bond-properties","expected":[{"id":"b_16","order":1,"mainLineStyle":"solid","leftLineStyle":"solid","rightLineStyle":"solid","mainLineWeight":"normal","stereoKind":null,"wideEnd":null}]},
+    {"id":"saved-copy-keeps-ring-connectivity-counts","kind":"document-copy-counts","expected":{"nodes":8,"bonds":8,"molecules":1,"objects":1}},
+    {"id":"no-console-errors","kind":"no-unexpected-diagnostics"}
+  ],
+  "expectedDiagnostics": [],
+  "coverage": {
+    "classification": "real-user-path",
+    "features": [
+      "editor.bond.draw",
+      "editor.ring.insert",
+      "editor.ring.attach-endpoint",
+      "editor.ring.continue-from-vertex",
+      "document.save-as",
+      "oracle.document-file",
+      "desktop.production"
+    ],
+    "objectTypes": [
+      "bond",
+      "molecule"
+    ],
+    "cardinalities": [
+      "1",
+      "many"
+    ],
+    "states": [
+      "blank-document",
+      "existing-bond",
+      "endpoint-attached-ring",
+      "ring-vertex-hover",
+      "continued-bond",
+      "saved-document",
+      "double-bond",
+      "reshaped-shared-atom",
+      "saved-copy"
+    ],
+    "inputModes": [
+      "mouse",
+      "keyboard",
+      "native-dialog"
+    ],
+    "properties": [
+      "ring.member-count",
+      "bond.order",
+      "bond.connectivity",
+      "bond.vertex-attachment",
+      "atom.position",
+      "bond.connectivity-after-reshape"
+    ],
+    "persistenceBoundaries": [
+      "runtime",
+      "filesystem",
+      "native-dialog"
+    ]
+  },
+  "documentOutputName": "Ring before.ccjs",
+  "documentCopyName": "Ring after.ccjs"
+}
