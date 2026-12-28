@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchBrowser } from "./playwright-browser.mjs";
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const host = "127.0.0.1";
@@ -180,7 +180,7 @@ async function main() {
   const server = await ensureServer();
   let browser = null;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchBrowser({ headless: true });
     const { page, errors, phase } = await openViewer(browser);
     const documentData = makeLargeChainDocument(nodeCount);
     phase.name = "load";

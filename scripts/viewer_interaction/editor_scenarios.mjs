@@ -16,15 +16,17 @@ export function createEditorInteractionScenarios(scope) {
     await insertDialog.locator('input[name="rows"]').fill("3");
     await insertDialog.locator('input[name="columns"]').fill("4");
     await insertDialog.locator('button[type="submit"]').click();
-    await page.waitForFunction(() => {
-      const doc = JSON.parse(window.__chemsemaDebug?.state?.editorEngine?.documentJson?.() || "null");
+    await page.waitForFunction(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug?.state?.editorEngine?.documentJson?.());
       return doc?.objects?.some((object) => object.type === "table"
         && object.payload?.table?.rows === 3
         && object.payload?.table?.columns === 4);
     });
 
-    const cell = await page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    const cell = await page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson());
       const table = doc.objects.find((object) => object.type === "table");
       const data = table.payload.table;
       const x = table.transform.translate[0] + (data.columnGuides[0] + data.columnGuides[1]) * 0.5;
@@ -43,8 +45,9 @@ export function createEditorInteractionScenarios(scope) {
     await page.locator('.canvas-context-menu:not([hidden]) [data-canvas-context-command="table-edit"]')
       .filter({ hasText: "Add Row After" })
       .click();
-    await page.waitForFunction((tableId) => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    await page.waitForFunction(async (tableId) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson());
       return doc.objects.find((object) => object.id === tableId)?.payload?.table?.rows === 4;
     }, cell.id);
 
@@ -58,8 +61,9 @@ export function createEditorInteractionScenarios(scope) {
     await bordersDialog.locator('input[name="width"]').fill("1.25");
     await bordersDialog.locator('input[name="color"]').fill("#204080");
     await bordersDialog.locator('button[type="submit"]').click();
-    await page.waitForFunction((tableId) => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    await page.waitForFunction(async (tableId) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson());
       const cellData = doc.objects
         .find((object) => object.id === tableId)
         ?.payload?.table?.cells?.find((candidate) => candidate.row === 0 && candidate.column === 0);
@@ -119,8 +123,9 @@ export function createEditorInteractionScenarios(scope) {
   }
   
   async function visibleEndpointTarget(page) {
-    return page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    return page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const objectType = (object) => object?.type || object?.objectType || object?.object_type;
       const visit = (object, out = []) => {
@@ -156,8 +161,9 @@ export function createEditorInteractionScenarios(scope) {
   }
   
   async function documentBondCount(page) {
-    return page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    return page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const objectType = (object) => object?.type || object?.objectType || object?.object_type;
       const visit = (object, out = []) => {
@@ -195,8 +201,9 @@ export function createEditorInteractionScenarios(scope) {
     await page.mouse.move(center.x + 95, center.y - 48, { steps: 8 });
     await page.mouse.up();
     await page.waitForTimeout(180);
-    return page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    return page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const objectType = (object) => object?.type || object?.objectType || object?.object_type;
       const visit = (object, out = []) => {
@@ -243,8 +250,9 @@ export function createEditorInteractionScenarios(scope) {
   }
   
   async function firstEndpointWithAdjacentBond(page) {
-    return page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    return page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const objectType = (object) => object?.type || object?.objectType || object?.object_type;
       const visit = (object, out = []) => {
@@ -564,8 +572,9 @@ export function createEditorInteractionScenarios(scope) {
       { timeout: 2500 },
     );
   
-    const alignment = await page.evaluate((objectId) => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null");
+    const alignment = await page.evaluate(async (objectId) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.());
       const object = doc.objects.find((candidate) => candidate.id === objectId);
       const translate = object?.transform?.translate || [0, 0];
       const points = object?.payload?.points || [];
@@ -958,10 +967,11 @@ export function createEditorInteractionScenarios(scope) {
   
     for (const item of cases) {
       await page.locator(`button[data-tool="${item.tool}"]`).click();
-      const before = await page.evaluate(() => {
+      const before = await page.evaluate(async () => {
+        const { inflateChemSemaDocument } = await import("/viewer/engine_bridge.js");
         const flatten = (objects) => objects.flatMap((object) => [object, ...flatten(object.children || [])]);
         return {
-          objectCount: flatten(window.__chemsemaDebug.engineState.document.objects || [])
+          objectCount: flatten(inflateChemSemaDocument(window.__chemsemaDebug.engineState.document)?.objects || [])
             .filter((object) => (object.type || object.objectType || object.object_type) !== "molecule")
             .length,
           shieldActive: document.querySelector(".canvas-pointer-shield")?.classList.contains("is-active") || false,
@@ -1030,7 +1040,8 @@ export function createEditorInteractionScenarios(scope) {
         await page.keyboard.press("Escape");
         await page.waitForTimeout(50);
       }
-      const after = await page.evaluate(() => {
+      const after = await page.evaluate(async () => {
+        const { inflateChemSemaDocument } = await import("/viewer/engine_bridge.js");
         const flatten = (objects) => objects.flatMap((object) => [object, ...flatten(object.children || [])]);
         const command = JSON.parse(window.__chemsemaDebug.state.editorEngine.lastCommandResultJson?.() || "null");
         const objectIds = command?.targets?.objects?.length
@@ -1041,7 +1052,7 @@ export function createEditorInteractionScenarios(scope) {
           targets: command?.targets || null,
           created: command?.created || null,
           objectIds,
-          objectCount: flatten(window.__chemsemaDebug.engineState.document.objects || [])
+          objectCount: flatten(inflateChemSemaDocument(window.__chemsemaDebug.engineState.document)?.objects || [])
             .filter((object) => (object.type || object.objectType || object.object_type) !== "molecule")
             .length,
           shieldActive: document.querySelector(".canvas-pointer-shield")?.classList.contains("is-active") || false,
@@ -1095,12 +1106,13 @@ export function createEditorInteractionScenarios(scope) {
       await page.waitForTimeout(80);
     }
   
-    const beforeDelete = await page.evaluate(() => {
+    const beforeDelete = await page.evaluate(async () => {
+      const { inflateChemSemaDocument } = await import("/viewer/engine_bridge.js");
       const flatten = (objects) => objects.flatMap((object) => [object, ...flatten(object.children || [])]);
       const shapeButton = document.querySelector('.tool-button[data-tool="shape"]');
       return {
         activeTool: window.__chemsemaDebug.editorState.activeTool,
-        objectCount: flatten(window.__chemsemaDebug.engineState.document.objects || [])
+        objectCount: flatten(inflateChemSemaDocument(window.__chemsemaDebug.engineState.document)?.objects || [])
           .filter((object) => (object.type || object.objectType || object.object_type) !== "molecule")
           .length,
         secondaryShapeButtons: document.querySelectorAll('#secondary-toolbar [data-secondary-value^="shape-"]').length,
@@ -1150,9 +1162,10 @@ export function createEditorInteractionScenarios(scope) {
       `Clicking secondary toolbar while delete was active did not restore the previous tool: ${JSON.stringify(restoredToolState)}`,
     );
   
-    const shapeSelectionTarget = await page.evaluate(() => {
+    const shapeSelectionTarget = await page.evaluate(async () => {
+      const { inflateChemSemaDocument } = await import("/viewer/engine_bridge.js");
       const flatten = (objects) => objects.flatMap((object) => [object, ...flatten(object.children || [])]);
-      const shapeIds = flatten(window.__chemsemaDebug.engineState.document.objects || [])
+      const shapeIds = flatten(inflateChemSemaDocument(window.__chemsemaDebug.engineState.document)?.objects || [])
         .filter((object) => (object.type || object.objectType || object.object_type) === "shape")
         .map((object) => object.id);
       for (const objectId of shapeIds) {
@@ -1175,11 +1188,12 @@ export function createEditorInteractionScenarios(scope) {
     await page.locator('button[data-tool="delete"]').click();
     await page.mouse.click(shapeSelectionTarget.center.x, shapeSelectionTarget.center.y);
     await page.waitForTimeout(160);
-    const unselectedInteriorDeleteState = await page.evaluate((objectId) => {
+    const unselectedInteriorDeleteState = await page.evaluate(async (objectId) => {
+      const { inflateChemSemaDocument } = await import("/viewer/engine_bridge.js");
       const flatten = (objects) => objects.flatMap((object) => [object, ...flatten(object.children || [])]);
       return {
         activeTool: window.__chemsemaDebug.editorState.activeTool,
-        objectExists: flatten(window.__chemsemaDebug.engineState.document.objects || []).some((object) => object.id === objectId),
+        objectExists: flatten(inflateChemSemaDocument(window.__chemsemaDebug.engineState.document)?.objects || []).some((object) => object.id === objectId),
         lastCommand: JSON.parse(window.__chemsemaDebug.state.editorEngine.lastCommandResultJson?.() || "null"),
       };
     }, shapeSelectionTarget.objectId);
@@ -1205,8 +1219,9 @@ export function createEditorInteractionScenarios(scope) {
       await page.waitForTimeout(120);
     }
   
-    const documentStructureState = async () => page.evaluate(() => {
-      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const documentStructureState = async () => page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const doc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         if (!object) {
@@ -1479,8 +1494,9 @@ export function createEditorInteractionScenarios(scope) {
     await page.keyboard.press("Escape");
     await page.locator('button[data-tool="select"]').click();
     await page.waitForFunction(() => document.querySelector('button[data-tool="select"]')?.classList.contains("is-active"));
-    const bracketCursorTargets = await page.evaluate(() => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const bracketCursorTargets = await page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         out.push(object);
@@ -1572,8 +1588,9 @@ export function createEditorInteractionScenarios(scope) {
       ["default"],
       "Unselected bracket endpoint",
     );
-    const bracketDragBefore = await page.evaluate(({ sideObjectId, siblingObjectId }) => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const bracketDragBefore = await page.evaluate(async ({ sideObjectId, siblingObjectId }) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         out.push(object);
@@ -1607,8 +1624,9 @@ export function createEditorInteractionScenarios(scope) {
       const arrowObjects = selection.arrowObjects || selection.arrow_objects || [];
       return arrowObjects.length === 1 && arrowObjects[0] === sideObjectId;
     }, bracketCursorTargets.sideObjectId);
-    const bracketDragAfter = await page.evaluate(({ sideObjectId, siblingObjectId }) => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const bracketDragAfter = await page.evaluate(async ({ sideObjectId, siblingObjectId }) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         out.push(object);

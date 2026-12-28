@@ -103,12 +103,12 @@ try {
   await page.mouse.up();
   await page.waitForFunction(() => {
     const documentValue = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
-    return documentValue.objects?.some((object) =>
+    return documentValue.entities.scene?.some((object) =>
       object.payload?.bioShape?.kind === "one-substrate-enzyme");
   });
   const bioShapeObject = await page.evaluate(() => {
     const documentValue = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
-    return documentValue.objects.find((object) =>
+    return documentValue.entities.scene.find((object) =>
       object.payload?.bioShape?.kind === "one-substrate-enzyme");
   });
   assert.ok(bioShapeObject, "BioDraw creation should produce a typed BioShape object");
@@ -142,7 +142,7 @@ try {
   await bioShapeDialog.waitFor({ state: "detached" });
   await page.waitForFunction((objectId) => {
     const documentValue = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
-    const object = documentValue.objects?.find((entry) => entry.id === objectId);
+    const object = documentValue.entities.scene?.find((entry) => entry.id === objectId);
     return object?.payload?.bioShape?.fillType === "solid"
       && object.payload.bioShape.lineType === "bold"
       && object.payload.bioShape.lineWidth === 1.25
@@ -190,13 +190,13 @@ try {
 
   await page.waitForFunction(() => {
     const documentValue = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
-    return documentValue.objects?.some((object) =>
+    return documentValue.entities.scene?.some((object) =>
       object.payload?.plasmidMap?.numberBasePairs === 12000);
   });
   const firstDocument = await page.evaluate(
     () => JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson()),
   );
-  const mapObject = firstDocument.objects.find((object) => object.payload?.plasmidMap);
+  const mapObject = firstDocument.entities.scene.find((object) => object.payload?.plasmidMap);
   assert.ok(mapObject, "creation should produce a native plasmid object");
   assert.equal(mapObject.payload.plasmidMap.regions[0].start, 1000);
   assert.equal(mapObject.payload.plasmidMap.regions[0].end, 11000);
@@ -228,7 +228,7 @@ try {
   await dialog.locator("form").evaluate((form) => form.requestSubmit());
   await page.waitForFunction(() => {
     const documentValue = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
-    return documentValue.objects?.some((object) =>
+    return documentValue.entities.scene?.some((object) =>
       object.payload?.plasmidMap?.showBasePairs === false);
   });
 
@@ -256,6 +256,82 @@ try {
     selectionBeforeRailSwitch,
     "rail switching must preserve the current document selection",
   );
+
+  // A loaded region can cross the origin even though new reversed inputs are sorted.
+  const wrappedDocument = structuredClone(firstDocument);
+  const wrappedMap = wrappedDocument.entities.scene.find((object) => object.id === mapObject.id).payload.plasmidMap;
+  const wrappedRegion = wrappedMap.regions[0];
+  wrappedMap.markers[0].regionId = wrappedRegion.id;
+  wrappedRegion.start = 11000;
+  wrappedRegion.end = 1000;
+  await page.evaluate((documentValue) => {
+    const debug = window.__chemsemaDebug;
+    debug.state.editorEngine.loadDocumentJson(JSON.stringify(documentValue));
+    debug.syncDocument();
+  }, wrappedDocument);
+  await page.mouse.click(center.x, center.y);
+  await page.mouse.click(center.x, center.y, { button: "right" });
+  await editItem.click();
+  await dialog.waitFor({ state: "visible" });
+  assert.equal(await region.locator('[name="start"]').inputValue(), "11000");
+  assert.equal(await region.locator('[name="end"]').inputValue(), "1000");
+  await marker.locator('[name="label"]').fill("ori2");
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: "detached" });
+  const readMap = () => page.evaluate((id) => {
+    const current = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    return current.entities.scene.find((object) => object.id === id).payload.plasmidMap;
+  }, mapObject.id);
+  const waitForLabel = (label) => page.waitForFunction(({ id, label }) => {
+    const current = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    const map = current.entities.scene.find((object) => object.id === id).payload.plasmidMap;
+    return map.markers[0].label === label;
+  }, { id: mapObject.id, label });
+  await waitForLabel("ori2");
+  const updatedMap = await readMap();
+  assert.equal(updatedMap.markers[0].label, "ori2");
+  assert.deepEqual(updatedMap.regions, wrappedMap.regions, "renaming a marker must preserve the cross-origin region");
+  await page.keyboard.press("Control+z");
+  await waitForLabel("ori");
+  assert.deepEqual(await readMap(), wrappedMap);
+  await page.keyboard.press("Control+y");
+  await waitForLabel("ori2");
+  assert.deepEqual(await readMap(), updatedMap);
+  const savedDocument = await page.evaluate(() => window.__chemsemaDebug.state.editorEngine.documentJson());
+  await page.reload();
+  await page.waitForFunction(() => !!window.__chemsemaDebug?.state?.editorEngine && !!window.__chemsemaDebug?.document);
+  await page.evaluate((serialized) => {
+    const debug = window.__chemsemaDebug;
+    debug.state.editorEngine.loadDocumentJson(serialized);
+    debug.syncDocument();
+  }, savedDocument);
+  assert.deepEqual(await readMap(), updatedMap);
+
+  assert.equal(updatedMap.markers[0].regionId, wrappedRegion.id);
+  const reopenMap = async () => {
+    await page.mouse.click(center.x, center.y);
+    await page.mouse.click(center.x, center.y, { button: "right" });
+    await editItem.click();
+    await dialog.waitFor({ state: "visible" });
+  };
+  await reopenMap();
+  await region.locator('[name="id"]').fill("promoter");
+  await marker.locator('[name="label"]').fill("  ori  ");
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: "detached" });
+  assert.equal((await readMap()).markers[0].regionId, "promoter");
+  assert.equal((await readMap()).markers[0].label, "  ori  ");
+  await reopenMap();
+  await region.locator("[data-plasmid-remove]").click();
+  await dialog.locator('[data-plasmid-add="region"]').click();
+  await region.locator('[name="id"]').fill("promoter");
+  await dialog.locator('button[type="submit"]').click();
+  await dialog.waitFor({ state: "detached" });
+  const detached = (await readMap()).markers[0];
+  assert.equal(detached.regionId, undefined);
+  assert.equal(detached.label, "  ori  ");
+  await page.keyboard.press("Control+z");
+  assert.equal((await readMap()).markers[0].regionId, "promoter");
 
   assert.deepEqual(errors, [], `browser errors: ${errors.join("\n")}`);
   console.log("[plasmid-map-regression] ok");

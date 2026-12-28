@@ -101,6 +101,8 @@
     "regression:gui": "node scripts/gui-regression.mjs",
     "regression:shell-isolation": "node scripts/shell-isolation-regression.mjs",
     "regression:stability-user-paths": "node scripts/stability-user-paths.mjs",
+    "regression:save-revision": "node scripts/save-revision-regression.mjs && node scripts/office-write-order-regression.mjs",
+    "regression:text-clipboard": "node scripts/text-clipboard-regression.mjs",
     "regression:text-editor": "node scripts/text-editor-regression.mjs",
     "regression:toolbar": "node scripts/toolbar-regression.mjs",
     "regression:runtime-gate": "node scripts/runtime-gate-regression.mjs",

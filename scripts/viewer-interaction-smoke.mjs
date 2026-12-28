@@ -123,7 +123,7 @@ async function waitForLargeCdxmlContent(page) {
 async function openLargeCdxmlViewer(browser) {
   const opened = await openViewer(browser);
   const popupPromise = opened.page.waitForEvent("popup", { timeout: 5000 }).catch(() => null);
-  await opened.page.locator('input[type="file"]').setInputFiles(largeCdxml);
+  await opened.page.locator('input[type="file"][accept*=".cdxml"]').setInputFiles(largeCdxml);
   const popup = await popupPromise;
   if (!popup) {
     await waitForLargeCdxmlContent(opened.page);

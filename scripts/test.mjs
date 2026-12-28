@@ -28,6 +28,7 @@ run(process.execPath, [
   "scripts/tests/engine-host-history.test.mjs",
   "scripts/tests/editor-context-menu-position.test.mjs",
   "scripts/tests/editor-command-history.test.mjs",
+  "scripts/tests/paste-smiles.test.mjs",
   "scripts/tests/editor-arrow-properties.test.mjs",
   "scripts/tests/editor-viewport-host.test.mjs",
   "scripts/tests/link-interaction.test.mjs",

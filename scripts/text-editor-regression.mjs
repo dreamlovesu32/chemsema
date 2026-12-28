@@ -47,6 +47,21 @@ function assertBoxesClose(actual, expected, label, tolerance = 1) {
   }
 }
 
+async function textRangeBox(locator) {
+  return locator.evaluate((element) => {
+    const range = document.createRange();
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const first = walker.nextNode();
+    if (!first) return null;
+    let last = first;
+    while (walker.nextNode()) last = walker.currentNode;
+    range.setStart(first, 0);
+    range.setEnd(last, last.length);
+    const { x, y, width, height } = range.getBoundingClientRect();
+    return { x, y, width, height };
+  });
+}
+
 async function clickTool(tool) {
   await page.click(`.tool-button[data-tool="${tool}"]`);
 }
@@ -135,14 +150,10 @@ const reopenedLabelTextBox = await page.locator(".text-editor-svg text").first()
 const reopenedLabelEditorBox = await page.locator(".text-editor").boundingBox();
 assert(reopenedLabelEditorBox, "reopened label editor is not visible");
 assertBoxesClose(reopenedLabelTextBox, labelBox, "label reopen geometry");
-assert(
-  Math.abs(reopenedLabelEditorBox.x - reopenedLabelTextBox.x) <= 1,
-  `label editor root should align with text x: ${reopenedLabelEditorBox.x} vs ${reopenedLabelTextBox.x}`,
-);
-assert(
-  Math.abs(reopenedLabelEditorBox.y - reopenedLabelTextBox.y) <= 1,
-  `label editor root should align with text y: ${reopenedLabelEditorBox.y} vs ${reopenedLabelTextBox.y}`,
-);
+// SVG text bounds include the browser's ascent and descent, which can
+// extend outside the editor's line box. Compare the two viewport boxes.
+const reopenedLabelSvgBox = await page.locator(".text-editor-svg").boundingBox();
+assertBoxesClose(reopenedLabelSvgBox, reopenedLabelEditorBox, "label editor viewport");
 
 logStep("zoom-editor");
 const editorBeforeZoom = await page.locator(".text-editor").boundingBox();
@@ -151,7 +162,12 @@ await page.$eval("#zoom-input", (input) => {
   input.value = "200";
   input.dispatchEvent(new Event("change", { bubbles: true }));
 });
-await page.waitForTimeout(150);
+await page.waitForFunction(({ width, height }) => {
+  const editor = document.querySelector(".text-editor")?.getBoundingClientRect();
+  const svg = document.querySelector(".text-editor-svg")?.getBoundingClientRect();
+  return editor && svg && editor.width > width * 1.5 && editor.height > height * 1.5
+    && Math.abs(editor.width - svg.width) < 1 && Math.abs(editor.height - svg.height) < 1;
+}, editorBeforeZoom, { timeout: 3000 });
 const editorAfterZoom = await page.locator(".text-editor").boundingBox();
 assert(editorAfterZoom, "text editor is not visible after zoom");
 assert(
@@ -174,7 +190,8 @@ assert.equal(await page.evaluate(() => window.__chemsemaDebug.insertEditorText("
 assert.equal(await currentEditorText(), "Hello");
 const hasScriptedRuns = await page.evaluate(() => document.querySelector('.text-editor-display [data-script="subscript"], .text-editor-display [data-script="superscript"]') !== null);
 assert.equal(hasScriptedRuns, false, "plain text editor unexpectedly applied chemical scripts");
-const plainEditorTextBox = await page.locator(".text-editor-svg text").first().boundingBox();
+// Compare the complete visible text range across editing and commit.
+const plainEditorTextBox = await textRangeBox(page.locator(".text-editor-svg text").first());
 
 logStep("commit-plain-text");
 const secondBlankPoint = pointInBox(visibleCanvasBox, 0.72, 0.18);
@@ -188,15 +205,47 @@ const plainTextNode = page.locator("#viewer-svg text").filter({ hasText: "Hello"
 await plainTextNode.waitFor();
 const plainTextBox = await plainTextNode.boundingBox();
 assert(plainTextBox, "committed plain text is not visible");
-assertBoxesClose(plainTextBox, plainEditorTextBox, "plain text edit-to-commit geometry");
+const plainTextRange = await textRangeBox(plainTextNode);
+assertBoxesClose(plainTextRange, plainEditorTextBox, "plain text edit-to-commit geometry");
 await page.mouse.click(plainTextBox.x + plainTextBox.width / 2, plainTextBox.y + plainTextBox.height / 2);
 await page.waitForFunction(() => document.querySelector(".text-editor-display")?.textContent?.includes("Hello"));
 assert.equal(await selectedEditorText(), "Hello");
-const reopenedPlainTextBox = await page.locator(".text-editor-svg text").first().boundingBox();
-assertBoxesClose(reopenedPlainTextBox, plainTextBox, "plain text reopen geometry");
+const reopenedPlainTextBox = await textRangeBox(page.locator(".text-editor-svg text").first());
+assertBoxesClose(reopenedPlainTextBox, plainTextRange, "plain text reopen geometry");
 
 logStep("screenshot");
 await page.screenshot({ path: output, fullPage: true });
+logStep("text-format-shortcuts");
+await page.keyboard.press("Control+a");
+const runs = () => page.evaluate(() => window.__chemsemaDebug.activeTextEditor.sourceRuns);
+const initialRuns = await runs();
+for (const [shortcut, field, expected, button] of [
+  ["Control+=", "script", "subscript", "subscript"],
+  ["Control+Shift+=", "script", "superscript", "superscript"],
+  ["Control+b", "fontWeight", 700, "bold"],
+  ["Control+i", "fontStyle", "italic", "italic"],
+  ["Control+u", "underline", true, "underline"],
+]) {
+  await page.keyboard.press(shortcut);
+  const changed = await runs();
+  assert(changed.length && changed.every((run) => run[field] === expected), shortcut);
+  assert.equal(await page.locator(`[data-secondary-value="text-${button}"].is-selected`).count(), 1);
+  await page.keyboard.press("Control+z");
+  assert.deepEqual(await runs(), initialRuns);
+  await page.keyboard.press("Control+y");
+  assert.deepEqual(await runs(), changed);
+  await page.keyboard.press(shortcut);
+  assert.deepEqual(await runs(), initialRuns);
+}
+for (const [button, shortcut] of [["subscript", "Control+="], ["superscript", "Control+Shift+="]]) {
+  const tool = page.locator(`[data-secondary-value="text-${button}"]`);
+  await page.keyboard.press(shortcut);
+  await tool.click();
+  assert.deepEqual(await runs(), initialRuns, "toolbar clears keyboard script");
+  await tool.click();
+  await page.keyboard.press(shortcut);
+  assert.deepEqual(await runs(), initialRuns, "keyboard clears toolbar script");
+}
 await browser.close();
 
 if (consoleMessages.length) {

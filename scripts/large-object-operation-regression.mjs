@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchBrowser } from "./playwright-browser.mjs";
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const host = "127.0.0.1";
@@ -468,8 +468,23 @@ async function drawBondWithMouseKeepsPreviewUntilPatch(page) {
   await page.mouse.down();
   await page.mouse.move(drag.end.x, drag.end.y, { steps: 6 });
   await page.waitForFunction(() => (
-    document.querySelector(".canvas-drag-preview-svg")?.childElementCount > 0
-  ));
+    document.querySelector('[data-layer="document-bond-creation-preview"]')?.childElementCount > 0
+  )).catch(async (error) => {
+    const state = await page.evaluate(({ start, end }) => {
+      const canvas = document.querySelector("#viewer-container").getBoundingClientRect();
+      return {
+        start,
+        end,
+        canvas: canvas.toJSON(),
+        tool: window.__chemsemaDebug.editorState.activeTool,
+        hit: document.elementFromPoint(start.x, start.y)?.outerHTML.slice(0, 300),
+        previewLayers: [...document.querySelectorAll('[data-layer]')]
+          .map(layer => [layer.getAttribute("data-layer"), layer.childElementCount]),
+      };
+    }, drag);
+    console.error("Live bond preview state:", JSON.stringify(state));
+    throw error;
+  });
   await resetRenderStats(page);
   await resetCommitStats(page);
   await page.evaluate(() => {
@@ -482,7 +497,7 @@ async function drawBondWithMouseKeepsPreviewUntilPatch(page) {
       }
       probe.samples.push({
         t: performance.now(),
-        previewCount: document.querySelector(".canvas-drag-preview-svg")?.childElementCount || 0,
+        previewCount: document.querySelector('[data-layer="document-bond-creation-preview"]')?.childElementCount || 0,
         bondCount: document.querySelectorAll('[data-layer="document-content"] [data-bond-id]').length,
         shieldActive: !!document.querySelector(".canvas-pointer-shield.is-active"),
       });
@@ -588,19 +603,13 @@ async function assertObjectEditPreviewVisible(page, objectId, label) {
 }
 
 async function drawCurvedArrow(page) {
+  // At Fit All on the large fixture, the arrowhead handle can project to less than one CSS pixel.
+  await page.locator("#zoom-input").selectOption("50");
   await page.locator('button[data-tool="arrow"]').click();
   await page.waitForFunction(() => getComputedStyle(document.querySelector("#viewer-svg")).pointerEvents === "none");
-  await page.evaluate(() => {
-    window.__chemsemaDebug.state.editorEngine.setArrowEndpointOptions(
-      "curved",
-      "small",
-      "120",
-      "full",
-      "none",
-      "none",
-      false,
-    );
-  });
+  await page.locator('[data-secondary-value="arrow-type-curved"]').click();
+  await page.locator('[data-secondary-value="arrow-curve-120"]').click();
+  await page.locator('[data-secondary-value="arrow-head-full"]').click();
   await resetRenderStats(page);
   await resetCommitStats(page);
   await page.mouse.move(930, 210);
@@ -655,32 +664,28 @@ async function findArrowHandle(page, objectId, action) {
     if (!rect) {
       return null;
     }
-    rect.width = rect.right - rect.left;
-    rect.height = rect.bottom - rect.top;
-    const svg = elements[0]?.ownerSVGElement;
-    const matrix = svg?.getScreenCTM?.()?.inverse?.();
-    if (!matrix) {
-      return null;
-    }
-    const candidates = [];
-    const divisions = 10;
-    for (let row = 0; row <= divisions; row += 1) {
-      for (let column = 0; column <= divisions; column += 1) {
-        candidates.push({
-          x: rect.left + (rect.width * column) / divisions,
-          y: rect.top + (rect.height * row) / divisions,
-        });
-      }
-    }
-    for (const point of candidates) {
-      const world = new DOMPoint(point.x, point.y).matrixTransform(matrix);
-      if (window.__chemsemaDebug.state.editorEngine.hoverArrowAction(world.x, world.y) === expectedAction) {
-        return point;
+    const debug = window.__chemsemaDebug;
+    const padding = 8;
+    const step = 3;
+    for (let y = rect.top - padding; y <= rect.bottom + padding; y += step) {
+      for (let x = rect.left - padding; x <= rect.right + padding; x += step) {
+        const world = debug.clientPointToWorld(x, y);
+        if (world && debug.state.editorEngine.hoverArrowAction(world.x, world.y) === expectedAction) {
+          return { x, y };
+        }
       }
     }
     return null;
   }, { id: objectId, expectedAction: action });
-  assert(handle, `Could not find ${action} handle for ${objectId}`);
+  if (!handle) {
+    const diagnostic = await page.evaluate(id => {
+      const debug = window.__chemsemaDebug;
+      const object = debug.document.objects.find(item => item.id === id);
+      return { payload: object?.payload, transform: object?.transform,
+        selection: debug.engineState.selection, tool: debug.editorState.activeTool };
+    }, objectId);
+    throw new Error(`Could not find ${action} handle for ${objectId}: ${JSON.stringify(diagnostic)}`);
+  }
   return handle;
 }
 
@@ -1042,12 +1047,20 @@ async function assertSquareBracketHandleDrag(page) {
 }
 
 async function assertBracketInteriorDoesNotHitBracket(page) {
-  const setup = await page.evaluate(async (doc) => {
-    await window.__chemsemaDebug.loadDocumentForTest(doc);
+  await page.evaluate((doc) => window.__chemsemaDebug.loadDocumentForTest(doc), makeWideBracketSideDocument());
+  await page.locator('[data-command="fit"]').click();
+  await page.evaluate(() => new Promise((resolve) => {
+    const watchdog = setTimeout(() => resolve(), 250);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      clearTimeout(watchdog);
+      resolve();
+    }));
+  }));
+  const setup = await page.evaluate(async () => {
     await window.__chemsemaDebug.state.editorEngine.clearSelection?.();
     await window.__chemsemaDebug.state.editorEngine.clearInteraction?.();
     document.querySelector('[data-layer="editor-overlay"]')?.replaceChildren();
-    const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    const documentData = window.__chemsemaDebug.document;
     const objects = [];
     const visit = (object) => {
       objects.push(object);
@@ -1069,7 +1082,8 @@ async function assertBracketInteriorDoesNotHitBracket(page) {
     const betweenSides = window.__chemsemaDebug.worldToClient(100, 55);
     const leftStroke = window.__chemsemaDebug.worldToClient(40.5, 55);
     return { before, leftInterior, leftDragEnd, betweenSides, leftStroke };
-  }, makeWideBracketSideDocument());
+  });
+  assert(setup.before.left.length === 2 && setup.before.right.length === 2, "Bracket fixture lacks required transforms");
   assert(setup.leftInterior && setup.betweenSides && setup.leftStroke, `Bracket hit setup failed: ${JSON.stringify(setup)}`);
   await page.locator('button[data-tool="select"]').click();
   await page.waitForFunction(() => document.querySelector('button[data-tool="select"]')?.classList.contains("is-active"));
@@ -1109,7 +1123,7 @@ async function assertBracketInteriorDoesNotHitBracket(page) {
   await page.mouse.up();
   await page.waitForTimeout(150);
   const result = await page.evaluate((before) => {
-    const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    const documentData = window.__chemsemaDebug.document;
     const objects = [];
     const visit = (object) => {
       objects.push(object);
@@ -1146,7 +1160,7 @@ let server = null;
 let browser = null;
 try {
   server = await ensureServer();
-  browser = await chromium.launch({ headless: true });
+  browser = await launchBrowser({ headless: true });
   const { page, errors } = await openViewer(browser);
   await drawBondUsesPrimitivePatch(page);
   await drawBondWithMouseKeepsPreviewUntilPatch(page);

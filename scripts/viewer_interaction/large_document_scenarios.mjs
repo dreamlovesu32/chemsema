@@ -476,7 +476,8 @@ export function createLargeDocumentInteractionScenarios(scope) {
       commandTargets.changed && commandTargets.nodeIncluded,
       `${kind} drag commit did not report the moved node for incremental rendering: ${JSON.stringify({ target, commandTargets })}`,
     );
-    const documentSync = await page.evaluate((nodeId) => {
+    const documentSync = await page.evaluate(async (nodeId) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
       const worldPositionForNode = (doc, wantedNodeId) => {
         const objectType = (object) => object?.type || object?.objectType || object?.object_type;
         const visit = (object, inheritedTranslate = [0, 0]) => {
@@ -522,7 +523,7 @@ export function createLargeDocumentInteractionScenarios(scope) {
         }
         return null;
       };
-      const engineDoc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null");
+      const engineDoc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.());
       const frontendDoc = window.__chemsemaDebug.document;
       const engine = worldPositionForNode(engineDoc, nodeId);
       const frontend = worldPositionForNode(frontendDoc, nodeId);
@@ -544,9 +545,10 @@ export function createLargeDocumentInteractionScenarios(scope) {
       document.querySelector('[data-layer="editor-overlay"]')?.replaceChildren();
     });
     await page.locator('button[data-tool="select"]').click();
-    const selected = await page.evaluate((regionTarget) => {
+    const selected = await page.evaluate(async (regionTarget) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
       const engine = window.__chemsemaDebug.state.editorEngine;
-      const doc = JSON.parse(engine.documentJson());
+      const doc = parseEngineJson(engine.documentJson());
       const objectTypeById = new Map();
       const visit = (object) => {
         if (!object) {
@@ -584,7 +586,8 @@ export function createLargeDocumentInteractionScenarios(scope) {
       `Large CDXML region selection did not include target node: ${JSON.stringify({ target, selected })}`,
     );
   
-    const moved = await page.evaluate((regionTarget) => {
+    const moved = await page.evaluate(async (regionTarget) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
       const engine = window.__chemsemaDebug.state.editorEngine;
       const nodePosition = (doc, nodeId) => {
         for (const resource of Object.values(doc.resources || {})) {
@@ -615,13 +618,13 @@ export function createLargeDocumentInteractionScenarios(scope) {
         }
         return out;
       };
-      const beforeDoc = JSON.parse(engine.documentJson());
+      const beforeDoc = parseEngineJson(engine.documentJson());
       const beforeNode = nodePosition(beforeDoc, regionTarget.id);
       const beforeGroups = groupTransforms(beforeDoc);
       const began = engine.beginSelectionMove(regionTarget.worldX, regionTarget.worldY, false, false);
       const updated = engine.updateSelectionMove(regionTarget.worldX + 10, regionTarget.worldY, false);
       const finished = engine.finishSelectionMove(regionTarget.worldX + 10, regionTarget.worldY, false);
-      const afterDoc = JSON.parse(engine.documentJson());
+      const afterDoc = parseEngineJson(engine.documentJson());
       const afterNode = nodePosition(afterDoc, regionTarget.id);
       const afterGroups = groupTransforms(afterDoc);
       const command = JSON.parse(engine.lastCommandResultJson?.() || "null");
@@ -661,7 +664,24 @@ export function createLargeDocumentInteractionScenarios(scope) {
   async function verifyLargeFileSelectionLatency(page, target) {
     await page.locator('button[data-tool="select"]').click();
     await page.waitForFunction(() => getComputedStyle(document.querySelector("#viewer-svg")).pointerEvents === "none");
-    const blank = { x: 1180, y: 820 };
+    // Fit and zoom can put a selectable atom under any fixed screen coordinate.
+    const blank = await page.evaluate(({ x: targetX, y: targetY }) => {
+      const engine = window.__chemsemaDebug.state.editorEngine;
+      const canvas = document.querySelector("#viewer-container");
+      const rect = canvas.getBoundingClientRect();
+      const inverse = document.querySelector("#viewer-svg").getScreenCTM().inverse();
+      for (let row = 0; row < 8; row++) {
+        for (let col = 0; col < 8; col++) {
+          const x = Math.floor(Math.min(innerWidth, rect.right) - 32 - col * 37);
+          const y = Math.floor(Math.min(innerHeight, rect.bottom) - 32 - row * 37);
+          if (Math.hypot(x - targetX, y - targetY) < 64 || document.elementFromPoint(x, y) !== canvas) continue;
+          const world = new DOMPoint(x, y).matrixTransform(inverse);
+          if (JSON.parse(engine.contextHitTestJson(world.x, world.y)).kind === "canvas") return { x, y };
+        }
+      }
+      return null;
+    }, target);
+    assert(blank, "Large CDXML has no verified blank click target in the canvas search area.");
   
     await page.mouse.move(target.x, target.y);
     let stepStarted = Date.now();
@@ -845,8 +865,9 @@ export function createLargeDocumentInteractionScenarios(scope) {
       document.querySelector('[data-layer="editor-overlay"]')?.replaceChildren();
     });
     await page.locator('button[data-tool="select"]').click();
-    const targets = await page.evaluate(() => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const targets = await page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         if (!object) {
@@ -944,8 +965,9 @@ export function createLargeDocumentInteractionScenarios(scope) {
       document.querySelector('[data-layer="editor-overlay"]')?.replaceChildren();
     });
     await page.locator('button[data-tool="select"]').click();
-    const target = await page.evaluate(() => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const target = await page.evaluate(async () => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const objectType = (object) => object?.type || object?.objectType || object?.object_type;
       const payloadValue = (object, key) => object?.payload?.[key] || object?.payload?.extra?.[key] || "";
@@ -1022,8 +1044,9 @@ export function createLargeDocumentInteractionScenarios(scope) {
       console.log("[viewer-interaction-smoke] skipping imported bracket side drag; no visible imported bracket pair");
       return;
     }
-    const before = await page.evaluate(({ sideObjectId, siblingObjectId }) => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const before = await page.evaluate(async ({ sideObjectId, siblingObjectId }) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         if (!object) {
@@ -1047,8 +1070,9 @@ export function createLargeDocumentInteractionScenarios(scope) {
     await page.mouse.move(target.x + 18, target.y + 9, { steps: 4 });
     await page.mouse.up();
     await page.waitForTimeout(250);
-    const after = await page.evaluate(({ sideObjectId, siblingObjectId }) => {
-      const documentData = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null")
+    const after = await page.evaluate(async ({ sideObjectId, siblingObjectId }) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
+      const documentData = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.())
         || window.__chemsemaDebug.document;
       const visit = (object, out = []) => {
         if (!object) {
@@ -1211,7 +1235,8 @@ export function createLargeDocumentInteractionScenarios(scope) {
     assert(moved > 12, `${kind} did not follow mixed molecule drag preview: ${JSON.stringify({ before, during, moved, structureTarget, objectTarget })}`);
     assert(during.transforming > 0, `${kind} mixed drag did not use object preview transform: ${JSON.stringify({ before, during, objectTarget })}`);
     assert(during.staleCenters === 0, `${kind} left stale object primitives at the drag origin: ${JSON.stringify({ before, during, structureTarget, objectTarget })}`);
-    const documentSync = await page.evaluate((objectId) => {
+    const documentSync = await page.evaluate(async (objectId) => {
+      const { parseEngineJson } = await import("/viewer/engine_bridge.js");
       const translateForObject = (doc, wantedObjectId) => {
         const visit = (object) => {
           if (!object) {
@@ -1240,7 +1265,7 @@ export function createLargeDocumentInteractionScenarios(scope) {
         }
         return null;
       };
-      const engineDoc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson?.() || "null");
+      const engineDoc = parseEngineJson(window.__chemsemaDebug.state.editorEngine.documentJson?.());
       const frontendDoc = window.__chemsemaDebug.document;
       const engine = translateForObject(engineDoc, objectId);
       const frontend = translateForObject(frontendDoc, objectId);
@@ -1543,6 +1568,11 @@ export function createLargeDocumentInteractionScenarios(scope) {
       bondPreviewBeforeUp?.dragChildren > 0 || bondPreviewBeforeUp?.creationPreviewChildren > 0,
       `Large CDXML bond drag did not expose a preview before pointerup: ${JSON.stringify(bondPreviewBeforeUp)}`,
     );
+    const bondTiming = await page.evaluate(() => ({
+      commit: window.__chemsemaDebug?.creationCommitStats?.last,
+      calls: window.__viewerSmokeEngineTimings?.slice(-12),
+    }));
+    console.log("[viewer-interaction-smoke] bond cleanup", JSON.stringify({ bondCleanupBeforeCommit, bondTiming }));
     assert(
       bondCleanupBeforeCommit
         && bondCleanupBeforeCommit.elapsedMs < 120,

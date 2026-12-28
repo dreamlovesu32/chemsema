@@ -79,3 +79,29 @@ test("out-of-order patch is rejected without mutating the document", () => {
   assert.equal(applied, false);
   assert.equal(view.objects[0].children[0].name, undefined);
 });
+
+test("local resource patches preserve stacking order at the root and inside groups", () => {
+  const doc = sampleDocument();
+  doc.entities.scene.push({ id: "molecule", type: "molecule" }, { id: "arrow", type: "line" });
+  doc.hierarchy.roots.unshift("molecule");
+  doc.hierarchy.children.group.push("arrow");
+  const view = inflateChemSemaDocument(doc);
+  const expected = structuredClone(doc.hierarchy);
+  assert.equal(applyChemSemaDocumentPatch(view, {
+    beforeRevision: 0, revision: 1,
+    upsertEntities: [
+      { entity: { id: "molecule", name: "updated" } },
+      { entity: { id: "child", name: "first" }, parentId: "group" },
+    ],
+  }), true);
+  assert.deepEqual(view.hierarchy, expected);
+  assert.equal(view.objects[0].name, "updated");
+  assert.equal(view.objects[1].children[0].name, "first");
+  assert.equal(applyChemSemaDocumentPatch(view, {
+    beforeRevision: 1, revision: 2,
+    hierarchyRoots: ["group", "molecule", "child"],
+    upsertEntities: [{ entity: { id: "child", name: "moved" } }],
+  }), true);
+  assert.deepEqual(view.hierarchy.children.group, ["arrow"]);
+  assert.deepEqual(view.hierarchy.roots, ["group", "molecule", "child"]);
+});

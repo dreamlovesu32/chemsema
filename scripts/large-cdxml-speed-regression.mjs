@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchBrowser } from "./playwright-browser.mjs";
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const host = "127.0.0.1";
@@ -248,7 +248,7 @@ async function main() {
   const server = await ensureServer();
   let browser = null;
   try {
-    browser = await chromium.launch({
+    browser = await launchBrowser({
       headless: true,
       executablePath: existsSync(edgePath) ? edgePath : undefined,
     });

@@ -116,16 +116,10 @@ async function clickCanvas(page, tool, point) {
 }
 
 async function documentSnapshot(page) {
-  return page.evaluate(() => {
-    const parse = (text) => {
-      try {
-        return JSON.parse(text || "null");
-      } catch {
-        return null;
-      }
-    };
+  return page.evaluate(async () => {
+    const { parseEngineJson } = await import("/viewer/engine_bridge.js");
     const debug = window.__chemsemaDebug;
-    const doc = parse(debug?.state?.editorEngine?.documentJson?.()) || debug?.document || null;
+    const doc = parseEngineJson(debug?.state?.editorEngine?.documentJson?.()) || debug?.document || null;
     const objects = [];
     const visit = (object, parentId = null) => {
       if (!object) {
@@ -171,7 +165,8 @@ async function documentSnapshot(page) {
 }
 
 async function documentGeometrySnapshot(page) {
-  return page.evaluate(() => {
+  return page.evaluate(async () => {
+    const { parseEngineJson } = await import("/viewer/engine_bridge.js");
     const parse = (text) => {
       try {
         return JSON.parse(text || "null");
@@ -181,7 +176,7 @@ async function documentGeometrySnapshot(page) {
     };
     const debug = window.__chemsemaDebug;
     const engine = debug?.state?.editorEngine;
-    const doc = parse(engine?.documentJson?.()) || debug?.document || null;
+    const doc = parseEngineJson(engine?.documentJson?.()) || debug?.document || null;
     const engineState = parse(engine?.stateJson?.()) || null;
     const nodes = [];
     const bonds = [];
@@ -327,7 +322,8 @@ async function selectionBoundsClientCenter(page) {
 }
 
 async function firstVisibleNodeTarget(page) {
-  return page.evaluate(() => {
+  return page.evaluate(async () => {
+    const { parseEngineJson } = await import("/viewer/engine_bridge.js");
     const candidates = [...document.querySelectorAll('[data-layer="document-content"] [data-node-id]')]
       .filter((element) => !element.classList.contains("document-diagnostic-marker"))
       .map((element) => {
@@ -347,15 +343,8 @@ async function firstVisibleNodeTarget(page) {
     if (candidates[0]) {
       return candidates[0];
     }
-    const parse = (text) => {
-      try {
-        return JSON.parse(text || "null");
-      } catch {
-        return null;
-      }
-    };
     const debug = window.__chemsemaDebug;
-    const doc = parse(debug?.state?.editorEngine?.documentJson?.()) || debug?.document || null;
+    const doc = parseEngineJson(debug?.state?.editorEngine?.documentJson?.()) || debug?.document || null;
     if (!doc || typeof debug?.worldToClient !== "function") {
       return null;
     }

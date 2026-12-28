@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { createDocumentFlow } from "../../viewer/document_flow.js";
+import { createDocumentTabStateHost } from "../../viewer/document_tab_state_host.js";
 import { resolveLayout } from "../../viewer/document_layout_host.js";
 import { buildImagePagesPdf } from "../../viewer/export_preview.js";
 import {
@@ -180,4 +182,68 @@ test("paper view and PDF share one header, footer, and trim-mark rule", () => {
     assert(y1 >= page.y && y1 <= page.y + page.height);
     assert(y2 >= page.y && y2 <= page.y + page.height);
   }
+});
+
+test("restoring saved magnification after opening keeps the fitted world center", async () => {
+  const document = {
+    format: { name: "chemsema", version: "0.2" },
+    document: { layout: { magnificationPercent: 100 } },
+    objects: [],
+    resources: {},
+  };
+  const state = {};
+  const centeredAt = { x: 112, y: -38 };
+  const commands = [];
+  const flow = createDocumentFlow({
+    state,
+    engineHost: { createEngineSession: () => ({ loadDocumentJson() {} }) },
+    finishActiveTextEditor() {},
+    clearZoomHandoffs() {},
+    syncEngineToolState() {},
+    syncDocumentFromEngine() { state.currentDocument = document; },
+    viewerTitle: {},
+    fitView() { commands.push("fit"); return centeredAt; },
+    renderDocument() { commands.push("render"); },
+    setZoomPercent(value, options) { commands.push([value, options]); },
+  });
+
+  await flow.loadJsonDocumentIntoEditor(document, "original.ccjs");
+  assert.deepEqual(commands, ["fit", "render", [100, { exact: true, centerWorld: centeredAt }]]);
+});
+
+
+test("switching tabs renders edits that precede the deferred snapshot refresh", async () => {
+  const first = { id: "a", title: "sample.ccjs", editorEngine: { bonds: 2 }, coreRenderList: ["a-1"] };
+  const second = { id: "b", title: "sample.ccjs", editorEngine: { bonds: 3 }, coreRenderList: ["b-1", "b-2"] };
+  const state = { editorEngine: first.editorEngine, coreRenderList: first.coreRenderList };
+  let active = first.id;
+  const observed = [];
+  const tabs = createDocumentTabStateHost({
+    state,
+    documentTabs: [first, second],
+    tabStateKeys: ["editorEngine", "coreRenderList"],
+    getActiveDocumentTabId: () => active,
+    setActiveDocumentTabId: (value) => { active = value; },
+    textEditorLayer: { replaceChildren() {} },
+    setActiveTextEditor() {},
+    setActiveSelectionGesture() {},
+    getZoomPercent: () => 100,
+    setStoredZoomPercent() {},
+    syncWindowTitle() {},
+    syncEngineToolState() {},
+    syncZoomControl() {},
+    renderSecondaryToolbar() {},
+    finishActiveTextEditor() {},
+    async syncDocumentFromEngine() {
+      state.coreRenderList = Array.from({ length: state.editorEngine.bonds }, (_, index) => index);
+    },
+    renderDocument() { observed.push([active, state.coreRenderList.length]); },
+  });
+
+  await tabs.activateDocumentTab(second.id);
+  await tabs.activateDocumentTab(first.id);
+
+  assert.deepEqual(observed, [["b", 3], ["a", 2]]);
+  assert.equal(first.editorEngine.bonds, 2);
+  assert.equal(second.editorEngine.bonds, 3);
 });

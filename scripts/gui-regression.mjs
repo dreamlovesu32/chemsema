@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -228,6 +228,45 @@ async function waitForSaveWrite(page, index) {
   return (await saveWrites(page))[index];
 }
 
+async function verifyCompactDesktopDrawingRail(browser, errors) {
+  const context = await browser.newContext();
+  try {
+    await context.addInitScript(() => {
+      window.__TAURI__ = {
+        core: {
+          invoke: async (command) =>
+            command.includes("recent") || command === "desktop_take_startup_open_paths" ? [] : null,
+        },
+        event: { listen: async () => () => {} },
+      };
+    });
+    for (const viewport of [{ width: 1024, height: 720 }, { width: 820, height: 576 }]) {
+      const page = await openViewer(context, errors);
+      await page.setViewportSize(viewport);
+      const rail = page.locator(".tool-rail");
+      const railBox = await rail.boundingBox();
+      assert(railBox, "The desktop drawing rail must be visible.");
+      assert(await page.locator("body.desktop-shell").count(), "The desktop title bar must take up its normal space.");
+      await page.mouse.move(railBox.x + railBox.width / 2, railBox.y + railBox.height / 2);
+      await page.mouse.wheel(0, 520);
+      await page.waitForFunction(() => document.querySelector(".tool-rail").scrollTop > 0, null, { timeout: 3000 });
+
+      const switchButton = page.locator("[data-tool-rail-toggle]");
+      const switchBox = await switchButton.boundingBox();
+      assert(switchBox, "Scrolling must reach the biology rail switch.");
+      const x = switchBox.x + switchBox.width / 2;
+      const y = switchBox.y + switchBox.height / 2;
+      assert(y >= railBox.y && y <= railBox.y + railBox.height, "The switch must be inside the visible drawing rail.");
+      await page.mouse.click(x, y);
+      await page.waitForFunction(() => document.querySelector(".tool-rail").dataset.toolRailMode === "biology");
+      assert.equal(await rail.locator('button[data-bio-family]:not([hidden])').count(), 10);
+      await page.close();
+    }
+  } finally {
+    await context.close();
+  }
+}
+
 async function verifyToolbarAndCursor(page) {
   const tools = [
     { tool: "bond", minSecondary: 11 },
@@ -286,7 +325,7 @@ async function verifyDocumentLayoutControls(page) {
     && document.querySelector('[data-layer="paper-layout"]')
   ));
   const pageState = await page.evaluate(() => ({
-    pageCount: document.querySelectorAll('[data-layer="paper-layout"] [data-page-number]').length,
+    pageCount: document.querySelectorAll('[data-layer="paper-layout"] rect[data-page-number]').length,
     layout: JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson()).document.layout,
   }));
   assert(pageState.pageCount >= 1, `paper view did not draw pages: ${JSON.stringify(pageState)}`);
@@ -296,8 +335,38 @@ async function verifyDocumentLayoutControls(page) {
   await page.waitForSelector(".document-layout-quick-menu");
   const quickMenu = (await page.locator(".document-layout-quick-menu").textContent()) || "";
   assert(quickMenu.includes("A4") && quickMenu.includes("Document Layout"), `paper quick menu is incomplete: ${quickMenu}`);
+  const paperMenu = page.locator(".document-layout-quick-menu");
+  const assertPaperMenuDismissed = async () => {
+    assert.equal(await paperMenu.count(), 0, "Escape left the paper menu open");
+    assert(await paperButton.evaluate((node) => node === document.activeElement), "Paper button did not regain focus");
+  };
+  await page.keyboard.press("Escape");
+  await assertPaperMenuDismissed();
+  await page.keyboard.press("Shift+F10");
+  await paperMenu.waitFor();
+  await page.keyboard.press("ArrowDown");
+  assert(await paperMenu.getByRole("menuitem").nth(1).evaluate((node) => node === document.activeElement));
+  await page.keyboard.press("Escape");
+  await assertPaperMenuDismissed();
+  await paperButton.click({ button: "right" });
+  await paperMenu.waitFor();
+  await page.keyboard.press("End");
+  assert(await paperMenu.getByRole("menuitem").last().evaluate((node) => node === document.activeElement));
   await page.getByRole("menuitem", { name: /Document Layout/ }).click();
   await page.waitForSelector(".document-layout-dialog");
+  const checkLayoutSection = async (key) => {
+    const current = page.locator('.document-layout-tabs [aria-current="page"]');
+    assert.equal(await current.count(), 1);
+    assert.equal(await current.getAttribute("data-layout-tab"), key);
+    assert.equal(await page.locator(".document-layout-page:visible").getAttribute("data-layout-page"), key);
+    const underlined = await page.locator(".document-layout-tabs button").evaluateAll((buttons) =>
+      buttons.filter((button) => getComputedStyle(button).textDecorationLine.includes("underline"))
+        .map((button) => button.dataset.layoutTab));
+    assert.deepEqual(underlined, [key]);
+  };
+  const originalColors = await page.evaluate(() => matchMedia("(forced-colors: active)").matches);
+  await page.emulateMedia({ forcedColors: "active" });
+  await checkLayoutSection("layout");
   for (const field of [
     "paperWidth",
     "paperHeight",
@@ -316,6 +385,7 @@ async function verifyDocumentLayoutControls(page) {
   await page.locator('[name="widthPages"]').fill("2");
   await page.locator('[name="printTrimMarks"]').check();
   await page.locator('[data-layout-tab="header-footer"]').click();
+  await checkLayoutSection("header-footer");
   assert.equal(await page.locator('[name="header"]').count(), 1);
   assert.equal(await page.locator('[name="footer"]').count(), 1);
   await page.locator('[name="header"]').fill("&lChemSema&cPage &p&r&f");
@@ -323,6 +393,7 @@ async function verifyDocumentLayoutControls(page) {
   await page.locator('[name="footer"]').fill("&cLayout verified");
   await page.locator('[name="footerPosition"]').fill("25");
   await page.locator('[data-layout-tab="view"]').click();
+  await checkLayoutSection("view");
   assert.equal(await page.locator('[name="magnificationPercent"]').count(), 1);
   assert.equal(await page.locator('[name="pageDefinition"]').count(), 1);
   assert.equal(await page.locator('[name="splitters"]').count(), 1);
@@ -334,6 +405,8 @@ async function verifyDocumentLayoutControls(page) {
     { id: "702", position: null, pageDefinition: "user-defined" },
   ]));
   await page.locator('[data-layout-tab="embedding"]').click();
+  await checkLayoutSection("embedding");
+  await page.emulateMedia({ forcedColors: originalColors ? "active" : "none" });
   assert.equal(await page.locator('[name="fixInPlaceExtentX"]').count(), 1);
   assert.equal(await page.locator('[name="fixInPlaceGapY"]').count(), 1);
   const invalidLayoutFields = await page.evaluate(() => (
@@ -400,6 +473,51 @@ async function verifyDocumentLayoutControls(page) {
     ],
   );
   assert.equal(renderedPageDecorations.trimMarks, 16);
+  await paperButton.focus();
+  await page.keyboard.press("Shift+F10");
+  const exportPdf = page.getByRole("menuitem", { name: "Export PDF…" });
+  await exportPdf.waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await paperButton.evaluate(button => document.activeElement === button), true);
+  await page.keyboard.press("Shift+F10");
+  await exportPdf.waitFor();
+  await page.keyboard.press("End");
+  assert.equal(await exportPdf.evaluate(button => document.activeElement === button), true);
+  const [pdfDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.keyboard.press("Enter"),
+  ]);
+  const pdf = readFileSync(await pdfDownload.path()).toString("latin1");
+  assert.match(pdf, /^%PDF-/);
+  assert.equal((pdf.match(/\/Type\s*\/Page\b/g) || []).length, 2, "paper export should contain two physical pages");
+  const preview = page.getByRole("dialog", { name: "Print preview" });
+  await paperButton.focus();
+  await page.keyboard.press("Shift+F10");
+  await page.getByRole("menuitem", { name: "Print preview…" }).waitFor();
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Enter");
+  await preview.getByRole("img", { name: "Page 2 of 2" }).waitFor();
+  await page.waitForSelector('[data-print-command="print"]:enabled');
+  const printed = (await page.pdf({ preferCSSPageSize: true })).toString("latin1");
+  assert.equal((printed.match(/\/Type\s*\/Page\b/g) || []).length, 2, "printing should contain the two document pages");
+  const mediaSizes = (bytes) => [...bytes.matchAll(/\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/g)]
+    .map(([, width, height]) => [Number(width), Number(height)]);
+  const printedSizes = mediaSizes(printed);
+  const exportedSizes = mediaSizes(pdf);
+  assert.equal(printedSizes.length, exportedSizes.length);
+  for (const [index, [width, height]] of printedSizes.entries()) {
+    assert(Math.abs(exportedSizes[index][0] - width) < 0.75, "printed paper width should match PDF export");
+    assert(Math.abs(exportedSizes[index][1] - height) < 0.75, "printed paper height should match PDF export");
+  }
+  await page.keyboard.press("Escape");
+  await preview.waitFor({ state: "hidden" });
+  assert.equal(await paperButton.evaluate(button => document.activeElement === button), true);
+  assert.equal(await preview.locator("img").count(), 0);
+  await page.keyboard.press("Control+p");
+  await preview.getByRole("img", { name: "Page 2 of 2" }).waitFor();
+  await preview.getByRole("button", { name: "Close" }).click();
+  assert.equal(await paperButton.evaluate(button => document.activeElement === button), true);
   await paperButton.click();
   await page.waitForFunction(() => (
     document.querySelector("#paper-layout-mode-button")?.getAttribute("aria-pressed") === "false"
@@ -484,13 +602,19 @@ async function verifySelectionOverlayConsistency(page) {
   await page.mouse.down();
   await page.mouse.move(geometry.end.x + margin, geometry.end.y + margin, { steps: 8 });
   await page.mouse.up();
-  await page.waitForFunction(() => document.querySelector('[data-role="selection-box"]'));
+  await page.waitForFunction(() => {
+    const { selection } = JSON.parse(window.__chemsemaDebug.state.editorEngine.stateJson());
+    return selection.region && selection.nodes.length === 2 && selection.bonds.length === 1
+      && document.querySelector('[data-role="selection-bond"]')
+      && !document.querySelector('[data-role="selection-bond-dot"]');
+  });
   const boxRoles = await selectionOverlayRoles(page);
-  assert(boxRoles.some((entry) => entry.role === "selection-box"), `Box-select did not render the component selection box: ${JSON.stringify(boxRoles)}`);
-  const componentBox = boxRoles.find((entry) => entry.role === "selection-box");
+  const bondBoxes = boxRoles.filter((entry) => entry.role === "selection-bond");
+  assert.equal(bondBoxes.length, 1, "A region around one complete bond retains its bond selection box.");
+  assert(!boxRoles.some((entry) => entry.role === "selection-box"), "One bond does not add a component selection box.");
   assert(
-    componentBox.screenWidth >= 2.9 && componentBox.screenHeight >= 2.9,
-    `Component selection box lost its endpoint-focus-diameter minimum size: ${JSON.stringify(componentBox)}`,
+    bondBoxes[0].screenWidth >= 2.9 && bondBoxes[0].screenHeight >= 2.9,
+    "The complete bond's selection box retains the endpoint focus diameter.",
   );
   assert(
     !boxRoles.some((entry) => entry.role === "selection-bond-dot"),
@@ -1070,7 +1194,9 @@ async function createOpenFixture(context, errors) {
   const documentJson = await page.evaluate(() => window.__chemsemaDebug.state.editorEngine.documentJson());
   await page.close();
   const fixturePath = join(tmpDir, "gui-open-source.ccjs");
-  writeFileSync(fixturePath, `${JSON.stringify(JSON.parse(documentJson), null, 2)}\n`, "utf8");
+  const fixture = JSON.parse(documentJson);
+  fixture.document.layout = { ...fixture.document.layout, magnificationPercent: 85 };
+  writeFileSync(fixturePath, `${JSON.stringify(fixture, null, 2)}\n`, "utf8");
   return fixturePath;
 }
 
@@ -1092,6 +1218,12 @@ async function verifyOpenButton(context, errors, fixturePath) {
   const opened = await documentSummary(openedPage);
   assert.equal(opened.currentFileName, "gui-open-source.ccjs", `Open did not preserve the file name: ${JSON.stringify(opened)}`);
   assert(opened.renderedBonds > 0 && opened.resourceBonds > 0, `Open did not render the saved document: ${JSON.stringify(opened)}`);
+  await openedPage.waitForFunction(() => document.querySelector("#zoom-input")?.value === "85");
+  const zoom = openedPage.locator("#zoom-input");
+  assert.equal(await zoom.locator("option:checked").textContent(), "85%");
+  await openedPage.getByRole("button", { name: "Zoom in", exact: true }).click();
+  assert.equal(await zoom.inputValue(), "100");
+  assert.equal(await zoom.locator('option[value="85"]').count(), 0);
   await openedPage.close();
   if (popup) {
     await page.close().catch(() => {});
@@ -1340,6 +1472,8 @@ try {
     await verifyAnnotationDialog(page);
     await page.close();
   } else if (documentLayoutOnly) {
+    const fixturePath = await createOpenFixture(context, errors);
+    await verifyOpenButton(context, errors, fixturePath);
     const page = await openViewer(context, errors);
     await verifyDocumentLayoutControls(page);
     await page.close();
@@ -1349,6 +1483,7 @@ try {
     await page.close();
   } else if (!exactTieOnly) {
     const page = await openViewer(context, errors);
+    await verifyCompactDesktopDrawingRail(browser, errors);
     await verifyToolbarAndCursor(page);
     await verifySelectionOverlayConsistency(page);
     await verifyDeleteToolFocusedBondCenter(page);
