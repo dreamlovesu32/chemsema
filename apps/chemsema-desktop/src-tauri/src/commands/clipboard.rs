@@ -264,12 +264,15 @@ fn native_clipboard_read(app: &tauri::AppHandle) -> Result<NativeClipboardReadPa
         .as_deref()
         .and_then(chemsema_fragment_from_clipboard_html);
     let mut payload = NativeClipboardReadPayload {
+        sdf: read_registered("chemical/x-mdl-molfile")?
+            .filter(|text| !text.is_empty())
+            .or(read_registered("chemical/x-mdl-sdfile")?),
         chemsema_fragment_json: read_registered(FORMAT_CHEMSEMA_FRAGMENT)?.or(html_fragment),
         chemsema_document_json: read_registered(FORMAT_CHEMSEMA_DOCUMENT_JSON)?,
-        cdxml: read_registered(FORMAT_CHEMDRAW_INTERCHANGE)
-            .ok()
-            .flatten()
-            .or(read_registered(FORMAT_CDXML_MIME)?),
+        cdxml: direct_clipboard_cdxml(
+            read_registered(FORMAT_CHEMDRAW_INTERCHANGE).ok().flatten(),
+            read_registered(FORMAT_CDXML_MIME)?,
+        ),
         svg: read_registered(FORMAT_SVG_MIME)?.or(read_registered(FORMAT_SVG)?),
         text,
         image_mime_type,
@@ -300,6 +303,19 @@ fn native_clipboard_read(app: &tauri::AppHandle) -> Result<NativeClipboardReadPa
         payload.text = payload.text.or(ole.text);
     }
     Ok(payload)
+}
+
+#[cfg(target_os = "windows")]
+fn direct_clipboard_cdxml(
+    interchange: Option<String>,
+    explicit_cdxml: Option<String>,
+) -> Option<String> {
+    // The registered ChemDraw format can contain binary CDX. The UTF-8
+    // clipboard reader stops at its first zero byte. Use decoded CDXML from
+    // the Office clipboard reader instead of the truncated signature.
+    interchange
+        .filter(|text| !text.starts_with("VjCD0100"))
+        .or(explicit_cdxml)
 }
 
 #[cfg(target_os = "windows")]
@@ -491,6 +507,24 @@ impl Drop for ClipboardCloseGuard {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn binary_chemdraw_clipboard_text_does_not_hide_decoded_cdxml() {
+        let raw = Some("VjCD0100\x04\x03\x02\x01".into());
+        let decoded = Some("<CDXML><page/></CDXML>".into());
+
+        assert_eq!(
+            super::direct_clipboard_cdxml(raw.clone(), None).or(decoded.clone()),
+            decoded
+        );
+        assert_eq!(super::direct_clipboard_cdxml(raw, decoded.clone()), decoded);
+        assert_eq!(
+            super::direct_clipboard_cdxml(decoded.clone(), None),
+            decoded
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -36,7 +36,7 @@ const WM_OLE_EDIT_SESSION_CHANGED: u32 = 0x80CC;
 struct DesktopState {
     service: Mutex<DesktopDocumentService>,
     pending_open_paths: Mutex<Vec<String>>,
-    pending_detached_documents: Mutex<BTreeMap<String, DesktopDetachedDocumentPayload>>,
+    pending_detached_documents: Mutex<BTreeMap<String, PendingDetachedDocument>>,
 }
 
 fn current_timestamp_ms() -> u128 {
@@ -99,6 +99,11 @@ struct DesktopOpenPathsPayload {
     drop_position_physical: Option<[f64; 2]>,
 }
 
+struct PendingDetachedDocument {
+    document: Option<DesktopDetachedDocumentPayload>,
+    loaded: std::sync::mpsc::Sender<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopDetachedDocumentPayload {
@@ -107,6 +112,8 @@ struct DesktopDetachedDocumentPayload {
     file_path: Option<String>,
     document_json: String,
     saved_document_json: Option<String>,
+    #[serde(default)]
+    dirty: bool,
     zoom_percent: Option<f64>,
 }
 
@@ -131,6 +138,7 @@ struct OleEditNotifyPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeClipboardReadPayload {
+    sdf: Option<String>,
     chemsema_fragment_json: Option<String>,
     chemsema_document_json: Option<String>,
     cdxml: Option<String>,
@@ -188,6 +196,7 @@ pub fn run() {
             desktop_engine_snapshot_json,
             desktop_engine_document_cdxml,
             desktop_engine_document_sdf,
+            desktop_engine_document_mol,
             desktop_engine_document_svg,
             desktop_engine_document_colors_json,
             desktop_engine_set_tool,
@@ -295,6 +304,7 @@ pub fn run() {
             desktop_engine_paste_document_json,
             desktop_engine_insert_document_template_json_at,
             desktop_engine_paste_cdxml,
+            desktop_engine_paste_sdf,
             desktop_engine_paste_cdx,
             desktop_engine_replace_hovered_endpoint_label,
             desktop_engine_begin_text_edit,
@@ -329,6 +339,7 @@ pub fn run() {
             desktop_window_is_maximized,
             desktop_window_detach_document,
             desktop_window_take_detached_document,
+            desktop_window_finish_detached_document,
             desktop_clipboard_write,
             desktop_clipboard_read,
             desktop_trace_event,
@@ -352,6 +363,10 @@ pub fn run() {
         })
         .setup(move |app| {
             install_native_menu(app)?;
+            #[cfg(target_os = "windows")]
+            if let Some(window) = app.get_webview_window("main") {
+                fit_new_editor_window_to_work_area(&window);
+            }
             if let Some(state) = app.try_state::<DesktopState>() {
                 if let Ok(mut pending) = state.pending_open_paths.lock() {
                     pending.extend(startup_paths.iter().cloned());

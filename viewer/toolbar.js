@@ -724,9 +724,10 @@ export function syncToolRailMode(editorState, root = document) {
   }
 }
 
-function toolbarButton(value, title, svg, selected = false) {
+function toolbarButton(value, title, svg, selected = false, shortcut = "") {
+  const tip = shortcut ? `${title} (${shortcut})` : title;
   return `
-    <button class="secondary-button${selected ? " is-selected" : ""}" type="button" data-secondary-value="${value}" aria-label="${title}" title="${title}">
+    <button class="secondary-button${selected ? " is-selected" : ""}" type="button" data-secondary-value="${value}" aria-label="${title}" title="${tip}">
       ${svg}
     </button>
   `;
@@ -795,6 +796,7 @@ export const BOND_TOOL_ICON_TYPES = [
   "triple",
   "dashed",
   "dashed-double",
+  "crossed-double",
   "bold",
   "bold-dashed",
   "wedge",
@@ -827,6 +829,9 @@ const BOND_TOOL_ICON_SPECS = {
   },
   dashed: {
     title: "Dashed bond",
+  },
+  "crossed-double": {
+    title: "Crossed double bond (unknown E/Z)",
   },
   "dashed-double": {
     title: "Dashed-solid double bond",
@@ -861,6 +866,7 @@ function staticBondToolIconSvg(type = "single") {
     double: `${bondLine(9.5)}${bondLine(14.5)}`,
     triple: `${bondLine(8)}${bondLine(12)}${bondLine(16)}`,
     dashed: bondLine(12, "cc-stroke", ` stroke-dasharray="2.2 2"`),
+    "crossed-double": '<path class="cc-stroke" d="M4 9.5 20 14.5M4 14.5 20 9.5"/>',
     "dashed-double": `${bondLine(9.5, "cc-stroke", ` stroke-dasharray="2.2 2"`)}${bondLine(14.5)}`,
     bold: bondLine(12, "cc-stroke cc-arrow-bold"),
     "bold-dashed": slashes,
@@ -1734,15 +1740,15 @@ function textToolbarHtml(editorState) {
     ${toolbarButton("text-align-right", "Align right", `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14"/><path d="M10 10h9"/><path d="M7 14h12"/><path d="M11 18h8"/></svg>`, editorState.textAlign === "right")}
     ${toolbarButton("text-align-justify", "Justify", `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14"/><path d="M5 10h14"/><path d="M5 14h14"/><path d="M5 18h14"/></svg>`, editorState.textAlign === "justify")}
     ${secondaryDivider()}
-    ${toolbarButton("text-bold", "Bold", textFormatIconSvg("bold", editorState), editorState.textBold)}
-    ${toolbarButton("text-italic", "Italic", textFormatIconSvg("italic", editorState), editorState.textItalic)}
-    ${toolbarButton("text-underline", "Underline", textFormatIconSvg("underline", editorState), editorState.textUnderline)}
+    ${toolbarButton("text-bold", "Bold", textFormatIconSvg("bold", editorState), editorState.textBold, "Ctrl+B")}
+    ${toolbarButton("text-italic", "Italic", textFormatIconSvg("italic", editorState), editorState.textItalic, "Ctrl+I")}
+    ${toolbarButton("text-underline", "Underline", textFormatIconSvg("underline", editorState), editorState.textUnderline, "Ctrl+U")}
     ${toolbarButton("text-outline", "Outline", textFormatIconSvg("outline", editorState), editorState.textOutline)}
     ${toolbarButton("text-shadow", "Shadow", textFormatIconSvg("shadow", editorState), editorState.textShadow)}
     ${secondaryDivider()}
     ${toolbarButton("text-chemical", "Chemical", textFormatIconSvg("chemical", editorState), editorState.textScript === "chemical")}
-    ${toolbarButton("text-subscript", "Subscript", textFormatIconSvg("subscript", editorState), editorState.textScript === "subscript")}
-    ${toolbarButton("text-superscript", "Superscript", textFormatIconSvg("superscript", editorState), editorState.textScript === "superscript")}
+    ${toolbarButton("text-subscript", "Subscript", textFormatIconSvg("subscript", editorState), editorState.textScript === "subscript", "Ctrl+=")}
+    ${toolbarButton("text-superscript", "Superscript", textFormatIconSvg("superscript", editorState), editorState.textScript === "superscript", "Ctrl+Shift+=")}
   `;
 }
 

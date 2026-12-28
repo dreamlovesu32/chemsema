@@ -263,11 +263,13 @@ pub(super) unsafe fn payload_from_storage(
     let mut payload = OleObjectPayload::blank();
     let mut populated = false;
 
-    if let Ok(document) = storage_read_stream(storage, OLE_STREAM_DOCUMENT).and_then(|bytes| {
-        String::from_utf8(bytes)
-            .map_err(|error| format!("ChemSemaDocument stream is not UTF-8: {error}"))
-    }) {
+    if let Some(document) = storage_read_stream(storage, OLE_STREAM_DOCUMENT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|text| chemsema_engine::parse_document_json(text).is_ok())
+    {
         payload.chemsema_document_json = document;
+        payload.document_was_supplied = true;
         populated = true;
     } else if let Ok(contents) = storage_read_stream(storage, OLE_STREAM_CONTENTS) {
         if contents.starts_with(b"VjCD0100") {

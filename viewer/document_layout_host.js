@@ -17,6 +17,8 @@ export function createDocumentLayoutHost(options) {
     renderDocument,
     activateTemplateTool,
     setZoomPercent,
+    exportPdf,
+    printPreview,
     transientNotificationHost,
   } = options;
 
@@ -43,11 +45,9 @@ export function createDocumentLayoutHost(options) {
     if (!spec?.data || !Number.isFinite(numeric) || near(spec.data.magnificationPercent, numeric)) {
       return false;
     }
-    const layout = structuredClone(spec.data);
-    layout.magnificationPercent = numeric;
     await commandEngine.executeEngineCommand({
-      type: "set-document-layout",
-      layout,
+      type: "store-document-magnification",
+      percent: numeric,
     });
     await syncDocumentFromEngine();
     return true;
@@ -76,7 +76,7 @@ export function createDocumentLayoutHost(options) {
       if (!spec) {
         throw new Error("The layout engine did not provide a dialog.");
       }
-      const next = await new DocumentLayoutDialog({ root, spec }).open();
+      const next = await new DocumentLayoutDialog({ root, spec, returnFocus: paperButton }).open();
       if (next) {
         await executeLayout(next);
       }
@@ -112,24 +112,39 @@ export function createDocumentLayoutHost(options) {
     await executeLayout(layout);
   }
 
+  let quickMenu = null;
+  let menuGeneration = 0;
+
+  function dismissOutsideMenu(event) {
+    if (!quickMenu?.contains(event.target)) closeMenu();
+  }
+
   function closeMenu() {
-    document.querySelector(".document-layout-quick-menu")?.remove();
+    menuGeneration++;
+    document.removeEventListener("pointerdown", dismissOutsideMenu, true);
+    quickMenu?.remove();
+    quickMenu = null;
   }
 
   async function openQuickMenu(event) {
     event.preventDefault();
     event.stopPropagation();
     closeMenu();
+    const generation = menuGeneration;
     const spec = await dialogSpec();
-    if (!spec) {
+    if (!spec || generation !== menuGeneration) {
       return;
     }
     const menu = document.createElement("div");
     menu.className = "document-layout-quick-menu";
     menu.setAttribute("role", "menu");
-    menu.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - 230))}px`;
-    menu.style.bottom = `${Math.max(44, window.innerHeight - event.clientY)}px`;
-    const add = (label, action, checked = false) => {
+    const openedByKeyboard = event.type === "keydown";
+    const anchor = paperButton.getBoundingClientRect();
+    const x = openedByKeyboard ? anchor.left : event.clientX;
+    const y = openedByKeyboard ? anchor.top : event.clientY;
+    menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 230))}px`;
+    menu.style.bottom = `${Math.max(44, window.innerHeight - y)}px`;
+    const add = (label, action, checked = false, failureMessage = "Could not change document layout") => {
       const button = document.createElement("button");
       button.type = "button";
       button.setAttribute("role", "menuitem");
@@ -138,7 +153,7 @@ export function createDocumentLayoutHost(options) {
         closeMenu();
         Promise.resolve(action()).catch((error) => {
           transientNotificationHost?.show?.(
-            `Could not change document layout: ${error instanceof Error ? error.message : String(error)}`,
+            `${failureMessage}: ${error instanceof Error ? error.message : String(error)}`,
             { error: true, duration: 4200 },
           );
         });
@@ -162,14 +177,40 @@ export function createDocumentLayoutHost(options) {
     add("Poster", () => applyQuickChange({ drawingSpace: "poster" }), data.drawingSpace === "poster");
     menu.appendChild(divider());
     add("Document Layout…", openDialog);
+    if (printPreview) {
+      add("Print preview…", () => printPreview(paperButton), false, "Could not show print preview");
+    }
+    if (exportPdf) {
+      add("Export PDF…", exportPdf, false, "Could not export PDF");
+    }
     root.appendChild(menu);
-    const dismiss = (dismissEvent) => {
-      if (!menu.contains(dismissEvent.target)) {
+    const items = [...menu.querySelectorAll('[role="menuitem"]')];
+    menu.addEventListener("keydown", (keyboardEvent) => {
+      const current = items.indexOf(document.activeElement);
+      const last = items.length - 1;
+      if (keyboardEvent.key === "Escape") {
+        keyboardEvent.preventDefault();
+        keyboardEvent.stopPropagation();
         closeMenu();
-        document.removeEventListener("pointerdown", dismiss, true);
+        paperButton.focus();
+        return;
       }
-    };
-    queueMicrotask(() => document.addEventListener("pointerdown", dismiss, true));
+      const target = {
+        ArrowDown: current >= last ? 0 : current + 1,
+        ArrowUp: current <= 0 ? last : current - 1,
+        Home: 0,
+        End: last,
+      }[keyboardEvent.key];
+      if (target !== undefined && items[target]) {
+        keyboardEvent.preventDefault();
+        keyboardEvent.stopPropagation();
+        items[target].focus();
+      }
+    });
+    quickMenu = menu;
+    document.addEventListener("pointerdown", dismissOutsideMenu, true);
+    // The menu owns Escape and arrow navigation for both pointer and keyboard entry.
+    items[0]?.focus({ preventScroll: true });
   }
 
   function syncButtons() {
@@ -187,6 +228,11 @@ export function createDocumentLayoutHost(options) {
 
   paperButton?.addEventListener("click", () => void togglePaperView());
   paperButton?.addEventListener("contextmenu", (event) => void openQuickMenu(event));
+  paperButton?.addEventListener("keydown", (event) => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      void openQuickMenu(event);
+    }
+  });
   templateButton?.addEventListener("click", () => {
     void activateTemplateTool?.();
   });
@@ -276,21 +322,25 @@ export function createDocumentLayoutHost(options) {
 }
 
 class DocumentLayoutDialog {
-  constructor({ root, spec }) {
+  constructor({ root, spec, returnFocus }) {
     this.root = root;
     this.spec = spec;
+    this.returnFocus = returnFocus;
     this.data = structuredClone(spec.data);
   }
 
   open() {
-    document.querySelector(".document-layout-dialog")?.remove();
+    if (this.root.querySelector(".document-layout-dialog[open]")) return Promise.resolve(null);
     return new Promise((resolve) => {
       this.resolve = resolve;
-      this.backdrop = document.createElement("div");
+      this.backdrop = document.createElement("dialog");
       this.backdrop.className = "numeric-dialog document-layout-dialog";
+      this.backdrop.setAttribute("aria-labelledby", "document-layout-dialog-title");
       this.backdrop.innerHTML = this.markup();
       this.root.appendChild(this.backdrop);
       this.bind();
+      this.backdrop.showModal();
+      this.backdrop.querySelector('[name="paperPreset"]')?.focus();
     });
   }
 
@@ -302,7 +352,7 @@ class DocumentLayoutDialog {
       <div class="desktop-modal-window-drag-strip" data-desktop-window-drag-region aria-hidden="true"></div>
       <div class="numeric-dialog-backdrop" data-layout-close></div>
       <form class="numeric-dialog-panel document-layout-dialog-panel" aria-label="${escapeHtml(this.spec.title)}">
-        <div class="numeric-dialog-title" data-desktop-window-drag-region>${escapeHtml(this.spec.title)}</div>
+        <div id="document-layout-dialog-title" class="numeric-dialog-title" data-desktop-window-drag-region>${escapeHtml(this.spec.title)}</div>
         <nav class="document-layout-tabs" aria-label="Document layout sections">
           ${tabButton("layout", "Layout", true)}
           ${tabButton("header-footer", "Header / Footer")}
@@ -382,13 +432,19 @@ class DocumentLayoutDialog {
       const tab = event.target.closest("[data-layout-tab]");
       if (tab) {
         const key = tab.dataset.layoutTab;
-        this.backdrop.querySelectorAll("[data-layout-tab]").forEach((node) => node.classList.toggle("is-active", node === tab));
+        this.backdrop.querySelectorAll("[data-layout-tab]").forEach((node) => {
+          node.classList.toggle("is-active", node === tab);
+          if (node === tab) node.setAttribute("aria-current", "page");
+          else node.removeAttribute("aria-current");
+        });
         this.backdrop.querySelectorAll("[data-layout-page]").forEach((node) => node.classList.toggle("is-active", node.dataset.layoutPage === key));
       }
     });
-    this.backdrop.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") this.close(null);
+    this.backdrop.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      this.close(null);
     });
+    this.backdrop.addEventListener("keydown", (event) => event.stopPropagation());
     const preset = this.backdrop.querySelector('[name="paperPreset"]');
     preset?.addEventListener("change", () => {
       const match = (this.spec.paperPresets || []).find((entry) => entry.key === preset.value);
@@ -458,7 +514,9 @@ class DocumentLayoutDialog {
   }
 
   close(value) {
-    this.backdrop?.remove();
+    this.backdrop.close();
+    this.backdrop.remove();
+    this.returnFocus?.focus();
     this.resolve?.(value);
   }
 }
@@ -609,7 +667,7 @@ function validateLayout(layout) {
   return "";
 }
 function tabButton(key, label, active = false) {
-  return `<button type="button" data-layout-tab="${key}" class="${active ? "is-active" : ""}">${label}</button>`;
+  return `<button type="button" data-layout-tab="${key}"${active ? ' aria-current="page"' : ""} class="${active ? "is-active" : ""}">${label}</button>`;
 }
 function numberField(name, label, value, step, unit = "", minimum = null, maximum = null) {
   const range = `${minimum == null ? "" : ` min="${minimum}"`}${maximum == null ? "" : ` max="${maximum}"`}`;

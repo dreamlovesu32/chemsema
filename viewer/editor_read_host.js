@@ -151,6 +151,10 @@ export function createEditorReadHost(scope) {
     return cache.parsedDocument || state.currentDocument;
   }
 
+  // Pointer feedback invalidates transient reads, but a displayed frame
+  // still has the immutable document bounds supplied by its Rust render.
+  const frameBounds = new WeakMap();
+
   function currentEditorRenderList() {
     const cache = currentEditorEngineReadCache();
     if (!cache) {
@@ -161,6 +165,21 @@ export function createEditorReadHost(scope) {
         window.__chemsemaDebug.renderStats.renderListJsonCount += 1;
         if (window.__chemsemaDebug.renderStats.captureRenderListStacks) {
           window.__chemsemaDebug.renderStats.lastRenderListJsonStack = new Error().stack || "";
+        }
+      }
+      if (typeof state.editorEngine.renderListWithDocumentBoundsJson === "function") {
+        const snapshot = parseEngineJson(state.editorEngine.renderListWithDocumentBoundsJson());
+        if (Array.isArray(snapshot?.primitives)) {
+          cache.renderList = snapshot.primitives;
+          if (typeof cache.engine.revision === "function") {
+            frameBounds.set(cache.renderList, {
+              engine: cache.engine,
+              revision: cache.revision,
+              bounds: snapshot.documentBounds,
+            });
+          }
+          cache.boundsByScope.set("document", snapshot.documentBounds);
+          return cache.renderList;
         }
       }
       cache.renderListJson = state.editorEngine.renderListJson?.() || "[]";
@@ -187,6 +206,12 @@ export function createEditorReadHost(scope) {
       return null;
     }
     if (!cache.boundsByScope.has(scope)) {
+      if (scope === "document") {
+        const frame = frameBounds.get(state.coreRenderList);
+        if (frame?.engine === cache.engine && frame.revision === cache.revision) {
+          return frame.bounds;
+        }
+      }
       const json = scope === "selection" && state.editorEngine.selectionBoundsJson
         ? state.editorEngine.selectionBoundsJson()
         : state.editorEngine.renderBoundsJson?.(scope);

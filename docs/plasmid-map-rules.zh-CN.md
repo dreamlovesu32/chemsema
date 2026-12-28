@@ -22,6 +22,7 @@
 - `showBasePairs`、`labelFont`、`labelSize`、`labelFace`、`color`：完整保存中央标签与样式。
 - region：独立保存 `start/end/offset/arrowAtStart/arrowAtEnd/fill/width/color/alpha`。
 - marker：独立保存 `position/label/offset/labelAngle/color`。`labelAngle` 可空；为空时跟随碱基位置，有值时表示用户已经独立移动标签。
+- marker 的可选字段 `regionId` 表示所属区域。独立标记不写此字段。即使多个区域共用同一个端点，也只根据文件层级识别归属。引用的区域必须存在。
 - region 与 marker 的 ID 必须非空并在同一质粒图内唯一。所有数值均要求有限；不合法输入直接报错，不进入 fallback。
 
 ## 坐标与换算
@@ -45,7 +46,8 @@
 
 - 左侧 BioDraw 工具进入顶部 BioDraw 工具栏；当前首个子工具为 Plasmid Map。
 - 单击或拖拽创建后，内核发出质粒编辑对话框描述。对话框可编辑总碱基数、圆半径、显示开关、字体/线宽样式、region 和 marker。
-- region 反向输入按 ChemDraw 行为排序数值端点；起点/终点箭头开关保持独立。
+- 新建或修改端点时，反向输入按 ChemDraw 行为排序。仅修改名称、样式等字段时，保留已有跨起点区间。起点和终点的箭头开关保持独立。
+- 修改区域 ID 时，其标记跟随新 ID。删除区域后，原有标记保留为独立标记，复用同名 ID 不会自动建立关联。撤销恢复原有归属。
 - 新建对话框取消时回滚创建；确认时创建与最终参数合并为一个撤销步骤。右键 `Plasmid Map...` 编辑现有对象时只产生一个普通编辑步骤。
 - 新增 ID 使用当前对象内的最小可用递增编号，不使用随机数或时间戳。
 
@@ -53,6 +55,7 @@
 
 - CDXML 原生写回 `<plasmidmap>`，包含中央文本、圆环 graphic、regions、markers 及其标签/引线。
 - 通用 graphic/text/arrow 导入器会跳过 `plasmidmap` 内部派生子对象，避免一份语义被导入两次。
+- 读取和写回 CDXML、CDX 时，区域标记嵌套在对应的 `plasmidregion` 下，独立标记直接放在 `plasmidmap` 下。标签保留样式段内的空格。
 - CDX 对象标签：map `0x8026`、marker `0x8027`、region `0x8028`。
 - CDX 专用属性：map 的 `NumberBasePairs=0x1300`、`RingRadius=0x1307`；marker 的 `MarkerOffset=0x1302`、`MarkerAngle=0x1303`；region 的 `RegionStart=0x1304`、`RegionEnd=0x1305`、`RegionOffset=0x1306`。
 - 保存再打开必须保留总碱基数、区域范围和箭头端、标记位置及显式标签几何；CDX 中重新分配对象 ID 不构成语义差异。

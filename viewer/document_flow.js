@@ -1,9 +1,11 @@
+import { withOfficeWrite } from "./office_write_queue.js";
 import {
   CHEMSEMA_COMPRESSED_EXTENSION,
   CHEMSEMA_COMPRESSED_MIME,
   CHEMSEMA_TEXT_EXTENSION,
   CHEMSEMA_TEXT_MIME,
   CHEMDRAW_CDX_MIME,
+  MDL_MOL_MIME,
   MDL_SDF_MIME,
   baseNameWithoutDocumentExtension,
   chemsemaOpenAcceptTypes,
@@ -23,6 +25,7 @@ import {
 import {
   pdfPreviewBase64FromSvg,
   pdfPreviewBase64FromSvgPages,
+  svgPageSizePt,
 } from "./export_preview.js";
 import {
   pageTextAnnotations,
@@ -107,13 +110,15 @@ export function createDocumentFlow(options) {
       options.state.runtimeViewBox = null;
       options.viewerTitle.textContent = options.state.currentDocument?.document?.title || fileName || titleFallback;
       updateDocumentMeta();
-      options.fitView();
+      const fittedCenter = options.fitView();
       options.renderDocument();
       const savedMagnification = Number(
         options.state.currentDocument?.document?.layout?.magnificationPercent,
       );
       if (Number.isFinite(savedMagnification) && savedMagnification > 0) {
-        options.setZoomPercent?.(savedMagnification, { exact: true });
+        // Fit All queues scrolling for the next frame. Reuse its world center
+        // instead of reading the scroll position left by the previous view.
+        options.setZoomPercent?.(savedMagnification, { exact: true, centerWorld: fittedCenter });
       }
       options.markCurrentDocumentSaved?.();
       traceEvent("documentFlow.replaceEngine.rendered", {
@@ -127,27 +132,42 @@ export function createDocumentFlow(options) {
     }
   }
 
-  async function loadJsonDocumentIntoEditor(documentData, fileName = null, filePath = null) {
+  async function loadJsonDocumentIntoEditor(documentData, fileName = null, filePath = null, { restoreRecovery = true } = {}) {
     await waitForRuntimeReady();
     validateChemSemaJsonDocument(documentData);
     await options.finishActiveTextEditor(false);
-    const recovery = await options.recoverDocument?.(documentData, fileName, filePath);
-    const recoveredDocument = recovery?.document || documentData;
-    validateChemSemaJsonDocument(recoveredDocument);
-    const json = JSON.stringify(recoveredDocument);
+    const json = JSON.stringify(documentData);
+    await loadWithRecovery("json", next => next.loadDocumentJson(json), { jsonLength: json.length },
+      fileName, filePath, "Untitled", restoreRecovery, documentData);
+  }
+
+  // Imported drawings also receive journal patches. Match them against the
+  // freshly loaded engine snapshot before replacing the active document.
+  async function loadWithRecovery(format, load, detail, fileName, filePath, title,
+    restoreRecovery = true, documentData = null) {
+    let recovery;
     const engine = await createLoadedEditorEngine(
-      "json",
-      (nextEngine) => nextEngine.loadDocumentJson(json),
-      { jsonLength: json.length, fileName, filePath },
+      format,
+      async (nextEngine) => {
+        await load(nextEngine);
+        if (!restoreRecovery || !options.recoverDocument) return;
+        if (!documentData && !fileName && !filePath) return;
+        const base = documentData ?? JSON.parse(await nextEngine.documentJson());
+        recovery = await options.recoverDocument(base, fileName, filePath, nextEngine);
+        if (recovery?.recovered) {
+          validateChemSemaJsonDocument(recovery.document);
+          await nextEngine.loadDocumentJson(JSON.stringify(recovery.document));
+        }
+      },
+      { ...detail, fileName, filePath },
     );
-    await replaceEditorDocumentEngine(engine, fileName, filePath, "Untitled");
+    await replaceEditorDocumentEngine(engine, fileName, filePath, title);
     if (recovery?.recovered) {
       options.markCurrentDocumentRecovered?.(recovery);
     }
   }
 
   async function currentDocumentJsonForSave() {
-    await prepareCurrentDocumentForOutput();
     if (options.state.editorEngine?.documentJson) {
       const json = await options.state.editorEngine.documentJson();
       if (json && String(json).trim()) {
@@ -214,6 +234,7 @@ export function createDocumentFlow(options) {
       case "ccjs": return CHEMSEMA_TEXT_EXTENSION;
       case "cdxml": return ".cdxml";
       case "cdx": return ".cdx";
+      case "mol": return ".mol";
       case "sdf": return ".sdf";
       case "svg": return ".svg";
       default: return CHEMSEMA_COMPRESSED_EXTENSION;
@@ -235,6 +256,9 @@ export function createDocumentFlow(options) {
   }
 
   function lossyExportWarningMessage(format) {
+    if (format === "mol") {
+      return "MOL saves a single molecular structure. Data fields, annotations and page layout will be omitted. Use SDF for multiple records or ChemSema for the complete drawing.";
+    }
     if (format === "sdf") {
       return "SDF is a molecular structure exchange format. Exporting to SDF will save molecule structures and mappable data fields only; text, arrows, shapes, orbitals, colors, line widths, fonts, page layout, and other drawing styles will not be written. To preserve the full editable document appearance, save as ChemSema, CDXML, or CDX.";
     }
@@ -244,8 +268,29 @@ export function createDocumentFlow(options) {
     return "";
   }
 
+  function isExportOnly(format) {
+    return ["mol", "sdf", "svg", "emf"].includes(format);
+  }
+
+  async function confirmHiddenContentForChemDraw(save) {
+    // A hydrated document or a just-finished edit can be newer than the viewer snapshot.
+    const engine = options.state.editorEngine;
+    const json = await engine?.documentJson?.();
+    if (!save.valid()) return false;
+    const document = json ? JSON.parse(json) : options.state.currentDocument;
+    const scene = document?.entities?.scene ?? document?.objects ?? [];
+    const hidden = objects => objects.some(object =>
+      object.visible === false || (Array.isArray(object.children) && hidden(object.children))
+    );
+    if (!hidden(scene)) return true;
+    return window.confirm(
+      "This drawing contains hidden objects. ChemDraw may show them when the file opens. " +
+      "Remove sensitive content before sharing. Save a ChemSema copy to preserve visibility. Continue saving?"
+    );
+  }
+
   async function confirmLossyExportIfNeeded(format) {
-    if (!["sdf", "svg", "emf"].includes(format) || currentHasCleanCompleteDocumentSave()) {
+    if (!isExportOnly(format) || currentHasCleanCompleteDocumentSave()) {
       return true;
     }
     const message = lossyExportWarningMessage(format);
@@ -274,6 +319,9 @@ export function createDocumentFlow(options) {
         mimeType: CHEMDRAW_CDX_MIME,
       };
     }
+    if (format === "mol") {
+      return { content: await currentDocumentMolForSave(), mimeType: MDL_MOL_MIME };
+    }
     if (format === "sdf") {
       return {
         content: await currentDocumentSdfForSave(),
@@ -293,16 +341,65 @@ export function createDocumentFlow(options) {
     };
   }
 
-  async function saveCurrentDocument() {
-    if (options.desktopFileHost?.available && options.state.currentFilePath) {
-      return saveCurrentDocumentToDesktopPath(options.state.currentFilePath);
-    }
-    return saveCurrentDocumentAs();
+  // A picker, compression or a slow write can outlive the tab or revision.
+  // Never clear a newer edit or its recovery journal on an older write.
+  const saving = new Set();
+  function guardedSave(action) {
+    return async () => {
+      const engine = options.state.editorEngine;
+      const tab = options.activeDocumentTab?.();
+      const owner = tab || engine;
+      if (saving.has(owner)) {
+        options.notifySave?.("A save is already in progress.");
+        return false;
+      }
+      const current = () => engine === options.state.editorEngine && tab === options.activeDocumentTab?.();
+      let revision;
+      let originalKey;
+      const save = {
+        async prepare(format) {
+          if (!current()) return false;
+          await prepareCurrentDocumentForOutput();
+          if (!current()) return false;
+          revision = engine?.revision?.();
+          originalKey = options.currentRecoveryDocumentKey?.();
+          if (format === "cdx" || format === "cdxml") {
+            return await confirmHiddenContentForChemDraw(save) && save.valid();
+          }
+          return true;
+        },
+        async checkpoint() {
+          // Save As can change the recovery key. Retire the old edits only
+          // after a complete write of this revision, never after an export.
+          const keys = new Set([options.currentRecoveryDocumentKey?.()]);
+          if (originalKey) keys.add(originalKey);
+          await Promise.all([...keys].map(key => options.compactRecoveryJournal?.(key)));
+        },
+        valid() {
+          if (current() && revision === engine?.revision?.() && !options.activeTextEditorIsDirty?.()) return true;
+          options.notifySave?.("The document changed during saving. Check the original tab and save again.");
+          return false;
+        },
+      };
+      saving.add(owner);
+      try {
+        return await action(save);
+      } finally {
+        saving.delete(owner);
+      }
+    };
   }
 
-  async function saveCurrentDocumentNative() {
+  async function saveCurrentDocument(save) {
+    if (options.desktopFileHost?.available && options.state.currentFilePath) {
+      return saveCurrentDocumentToDesktopPath(save, options.state.currentFilePath);
+    }
+    return saveCurrentDocumentAs(save);
+  }
+
+  async function saveCurrentDocumentNative(save) {
     if (options.desktopFileHost?.available) {
-      return saveCurrentDocumentAs();
+      return saveCurrentDocumentAs(save);
     }
     const suggestedName = `${saveAsBaseName()}${CHEMSEMA_COMPRESSED_EXTENSION}`;
     if (window.showSaveFilePicker) {
@@ -313,23 +410,27 @@ export function createDocumentFlow(options) {
           accept: { [CHEMSEMA_COMPRESSED_MIME]: [CHEMSEMA_COMPRESSED_EXTENSION] },
         }],
       });
+      if (!await save.prepare()) return false;
       const payload = await savePayloadForFormat("ccjz");
+      if (!save.valid()) return false;
       const writable = await handle.createWritable();
       await writable.write(payload.content);
       await writable.close();
+      if (!save.valid()) return false;
       options.state.currentFileName = handle.name || suggestedName;
       options.viewerTitle.textContent = options.state.currentDocument?.document?.title || options.state.currentFileName || "Untitled";
       options.markCurrentDocumentSaved?.();
-      await options.compactRecoveryJournal?.();
+      await save.checkpoint();
       return true;
     }
+    if (!await save.prepare()) return false;
     const payload = await savePayloadForFormat("ccjz");
+    if (!save.valid()) return false;
     downloadBinaryFile(payload.content, suggestedName, payload.mimeType);
     return true;
   }
 
   async function currentDocumentCdxmlForSave() {
-    await prepareCurrentDocumentForOutput();
     if (!options.state.editorEngine) {
       throw new Error("CDXML export is unavailable.");
     }
@@ -337,15 +438,20 @@ export function createDocumentFlow(options) {
   }
 
   async function currentDocumentCdxForSave() {
-    await prepareCurrentDocumentForOutput();
     if (!options.state.editorEngine?.documentCdx) {
       throw new Error("CDX export is unavailable.");
     }
     return options.state.editorEngine.documentCdx();
   }
 
+  async function currentDocumentMolForSave() {
+    if (!options.state.editorEngine?.documentMol) {
+      throw new Error("MOL export is unavailable.");
+    }
+    return options.state.editorEngine.documentMol();
+  }
+
   async function currentDocumentSdfForSave() {
-    await prepareCurrentDocumentForOutput();
     if (!options.state.editorEngine?.documentSdf) {
       throw new Error("SDF export is unavailable.");
     }
@@ -353,7 +459,6 @@ export function createDocumentFlow(options) {
   }
 
   async function currentDocumentSvgForSave() {
-    await prepareCurrentDocumentForOutput();
     if (!options.state.editorEngine?.documentSvg) {
       throw new Error("SVG export is unavailable.");
     }
@@ -378,34 +483,39 @@ export function createDocumentFlow(options) {
     };
   }
 
-  async function saveCurrentDocumentCdxml() {
+  async function saveCurrentDocumentCdxml(save) {
     const suggestedName = cdxmlFileNameForSave();
     if (options.desktopFileHost?.available) {
       const path = await options.desktopFileHost.chooseSavePath(suggestedName);
       if (!path) {
         return false;
       }
-      return saveCurrentDocumentToDesktopPath(path, "cdxml");
+      return saveCurrentDocumentToDesktopPath(save, path, "cdxml");
     }
     if (window.showSaveFilePicker) {
       const handle = await window.showSaveFilePicker({
         suggestedName,
         types: [{ description: "ChemDraw CDXML", accept: { "chemical/x-cdxml": [".cdxml"], "text/xml": [".cdxml"] } }],
       });
+      if (!await save.prepare("cdxml")) return false;
       const cdxml = await currentDocumentCdxmlForSave();
+      if (!save.valid()) return false;
       const writable = await handle.createWritable();
       await writable.write(cdxml);
       await writable.close();
+      if (!save.valid()) return false;
       options.state.currentFileName = handle.name || suggestedName;
       options.viewerTitle.textContent = options.state.currentDocument?.document?.title || options.state.currentFileName || "Untitled";
       return true;
     }
+    if (!await save.prepare("cdxml")) return false;
     const cdxml = await currentDocumentCdxmlForSave();
+    if (!save.valid()) return false;
     downloadTextFile(cdxml, suggestedName, "chemical/x-cdxml");
     return true;
   }
 
-  async function saveCurrentDocumentSvg() {
+  async function saveCurrentDocumentSvg(save) {
     if (!await confirmLossyExportIfNeeded("svg")) {
       return false;
     }
@@ -415,34 +525,53 @@ export function createDocumentFlow(options) {
       if (!path) {
         return false;
       }
-      return saveCurrentDocumentToDesktopPath(path, "svg");
+      return saveCurrentDocumentToDesktopPath(save, path, "svg");
     }
     if (window.showSaveFilePicker) {
       const handle = await window.showSaveFilePicker({
         suggestedName,
         types: [{ description: "Scalable Vector Graphics", accept: { "image/svg+xml": [".svg"] } }],
       });
+      if (!await save.prepare()) return false;
       const svg = await currentDocumentSvgForSave();
+      if (!save.valid()) return false;
       const writable = await handle.createWritable();
       await writable.write(svg);
       await writable.close();
+      if (!save.valid()) return false;
       return true;
     }
+    if (!await save.prepare()) return false;
     const svg = await currentDocumentSvgForSave();
+    if (!save.valid()) return false;
     downloadTextFile(svg, suggestedName, "image/svg+xml");
     return true;
   }
 
-  async function currentDocumentPdfPreviewBase64ForSave() {
+  async function currentDocumentPrintContent() {
+    await prepareCurrentDocumentForOutput();
     const svg = await currentDocumentSvgForSave();
-    const layout = options.state.currentDocument?.document?.layout;
+    const documentData = options.state.currentDocument;
+    const layout = documentData?.document?.layout;
     const resolved = options.documentLayoutHost?.resolveLayout?.();
-    if (!layout?.paper || !resolved) {
-      return pdfPreviewBase64FromSvg(svg);
-    }
-    return pdfPreviewBase64FromSvgPages(
-      pagedSvgDocuments(svg, options.state.currentDocument, layout, resolved),
-    );
+    return {
+      svg,
+      pages: layout?.paper && resolved
+        ? pagedSvgDocuments(svg, documentData, layout, resolved)
+        : null,
+    };
+  }
+
+  async function currentDocumentPrintPages() {
+    const { svg, pages } = await currentDocumentPrintContent();
+    if (pages) return pages;
+    const { pageWidthPt: widthPt, pageHeightPt: heightPt } = svgPageSizePt(svg);
+    return [{ svg, widthPt, heightPt }];
+  }
+
+  async function currentDocumentPdfPreviewBase64ForSave() {
+    const { svg, pages } = await currentDocumentPrintContent();
+    return pages ? pdfPreviewBase64FromSvgPages(pages) : pdfPreviewBase64FromSvg(svg);
   }
 
   async function saveCurrentDocumentPdf() {
@@ -454,6 +583,9 @@ export function createDocumentFlow(options) {
       );
       if (!path) {
         return false;
+      }
+      if (!path.toLowerCase().endsWith(".pdf")) {
+        throw new Error("Choose a filename ending in .pdf.");
       }
       const pdfBase64 = await currentDocumentPdfPreviewBase64ForSave();
       await options.desktopFileHost.writeBase64(path, pdfBase64);
@@ -490,17 +622,24 @@ export function createDocumentFlow(options) {
     return true;
   }
 
-  async function saveCurrentDocumentAs() {
+  async function saveCurrentDocumentForClose(save) {
+    if (isExportOnly(preferredSaveFormat())) {
+      return saveCurrentDocumentAs(save, saveAsBaseName() + CHEMSEMA_COMPRESSED_EXTENSION);
+    }
+    return saveCurrentDocument(save);
+  }
+
+  async function saveCurrentDocumentAs(save, suggestedName = suggestedSaveAsName()) {
     if (options.desktopFileHost?.available) {
-      const path = await options.desktopFileHost.chooseSavePath(suggestedSaveAsName());
+      const path = await options.desktopFileHost.chooseSavePath(suggestedName);
       if (!path) {
         return false;
       }
-      return saveCurrentDocumentToDesktopPath(path);
+      return saveCurrentDocumentToDesktopPath(save, path);
     }
     if (window.showSaveFilePicker) {
       const handle = await window.showSaveFilePicker({
-        suggestedName: suggestedSaveAsName(),
+        suggestedName,
         types: [
           {
             description: "ChemSema CCJZ",
@@ -512,27 +651,31 @@ export function createDocumentFlow(options) {
           },
           { description: "ChemDraw CDXML", accept: { "chemical/x-cdxml": [".cdxml"], "text/xml": [".cdxml"] } },
           { description: "ChemDraw CDX", accept: { [CHEMDRAW_CDX_MIME]: [".cdx"], "application/x-cdx": [".cdx"] } },
+          { description: "MDL Molfile", accept: { [MDL_MOL_MIME]: [".mol"] } },
           { description: "MDL SDfile", accept: { [MDL_SDF_MIME]: [".sdf", ".sd"], "chemical/x-mdl-sdfile": [".sdf", ".sd"] } },
           { description: "Scalable Vector Graphics", accept: { "image/svg+xml": [".svg"] } },
         ],
       });
-      const format = saveFormatFromFileName(handle.name);
+      const format = saveFormatFromFileName(handle.name, { rejectUnknownExtension: true });
       if (!await confirmLossyExportIfNeeded(format)) {
         return false;
       }
+      if (!await save.prepare(format)) return false;
       const { content } = await savePayloadForFormat(format);
+      if (!save.valid()) return false;
       const writable = await handle.createWritable();
       await writable.write(content);
       await writable.close();
-      if (format !== "svg") {
+      if (!save.valid()) return false;
+      if (!isExportOnly(format)) {
         options.state.currentFileName = handle.name || options.state.currentFileName;
         options.viewerTitle.textContent = options.state.currentDocument?.document?.title || options.state.currentFileName || "Untitled";
         options.markCurrentDocumentSaved?.();
-        await options.compactRecoveryJournal?.();
+        await save.checkpoint();
       }
       return true;
     }
-    return saveCurrentDocumentNative();
+    return saveCurrentDocumentNative(save);
   }
 
   function desktopFormatForPath(path, declaredFormat = null) {
@@ -554,34 +697,45 @@ export function createDocumentFlow(options) {
     if (format === "cdx") {
       return currentDocumentCdxmlForSave();
     }
+    if (format === "mol") return currentDocumentMolForSave();
     if (format === "sdf") {
       return currentDocumentSdfForSave();
     }
     return currentDocumentJsonForSave();
   }
 
-  async function saveCurrentDocumentToDesktopPath(path, forcedFormat = null) {
+  async function saveCurrentDocumentToDesktopPath(save, path, forcedFormat = null) {
     const format = desktopFormatForPath(path, forcedFormat);
     if (!await confirmLossyExportIfNeeded(format)) {
       return false;
     }
+    if (!await save.prepare(format)) return false;
     let saved;
     if (isOleEditPath(path) && options.desktopFileHost.writeOleEditPayload) {
-      saved = await options.desktopFileHost.writeOleEditPayload(path, await currentOleEditPayloadForSave());
+      const payload = await currentOleEditPayloadForSave();
+      if (!save.valid()) return false;
+      saved = await withOfficeWrite(options.activeDocumentTab?.(), () => {
+        if (!save.valid()) return null;
+        return options.desktopFileHost.writeOleEditPayload(path, payload);
+      });
+      if (!saved) return false;
+      if (!save.valid()) return false;
       options.markCurrentDocumentOfficeSynced?.();
     } else {
       const content = await desktopContentForFormat(format);
+      if (!save.valid()) return false;
       saved = isOleEditPath(path) && options.desktopFileHost.writeTransientPath
         ? await options.desktopFileHost.writeTransientPath(path, content)
         : await options.desktopFileHost.writePath(path, content, format);
+      if (!save.valid()) return false;
     }
-    if (format !== "svg" && format !== "emf") {
+    if (!isExportOnly(format)) {
       options.state.currentFilePath = saved.path || path;
       options.state.currentFileName = saved.fileName || fileNameFromPath(path);
       options.viewerTitle.textContent = options.state.currentDocument?.document?.title || options.state.currentFileName || "Untitled";
       updateDocumentMeta();
       options.markCurrentDocumentSaved?.();
-      await options.compactRecoveryJournal?.();
+      await save.checkpoint();
     } else {
       options.refreshCommandAvailability?.();
     }
@@ -645,7 +799,7 @@ export function createDocumentFlow(options) {
       await loadCdxmlDocumentIntoEditor(text, fileName, filePath);
       return;
     }
-    if (resolvedFormat === "sdf" || looksLikeSdfFile({ name: fileName || "" }, text)) {
+    if (resolvedFormat === "mol" || resolvedFormat === "sdf" || looksLikeSdfFile({ name: fileName || "" }, text)) {
       await loadSdfDocumentIntoEditor(text, fileName, filePath);
       return;
     }
@@ -655,12 +809,8 @@ export function createDocumentFlow(options) {
   async function loadCdxDocumentIntoEditor(cdx, fileName = null, filePath = null) {
     await waitForRuntimeReady();
     await options.finishActiveTextEditor(false);
-    const engine = await createLoadedEditorEngine(
-      "cdx",
-      (nextEngine) => nextEngine.loadDocumentCdx(cdx),
-      { byteLength: cdx?.byteLength ?? cdx?.length ?? null, fileName, filePath },
-    );
-    await replaceEditorDocumentEngine(engine, fileName, filePath, "Imported CDX");
+    await loadWithRecovery("cdx", next => next.loadDocumentCdx(cdx),
+      { byteLength: cdx?.byteLength ?? cdx?.length ?? null }, fileName, filePath, "Imported CDX");
   }
 
   async function loadSdfDocumentIntoEditor(sdf, fileName = null, filePath = null) {
@@ -669,24 +819,25 @@ export function createDocumentFlow(options) {
     }
     await waitForRuntimeReady();
     await options.finishActiveTextEditor(false);
-    const engine = await createLoadedEditorEngine(
-      "sdf",
-      (nextEngine) => nextEngine.loadDocumentSdf(sdf),
-      { textLength: sdf.length, fileName, filePath },
-    );
-    await replaceEditorDocumentEngine(engine, fileName, filePath, "Imported SDF");
+    await loadWithRecovery("sdf", next => next.loadDocumentSdf(sdf),
+      { textLength: sdf.length }, fileName, filePath, "Imported SDF");
   }
 
   async function openDocumentPath(path) {
     if (!options.desktopFileHost?.available || !path) {
       return;
     }
+    if (/\.journal$/i.test(path)) {
+      const text = await options.desktopFileHost.readRecoveryJournal(path.slice(0, -".journal".length));
+      if (!text) throw new Error("The recovery file could not be read.");
+      return options.openRecoveryFile(text);
+    }
     const opened = await options.desktopFileHost.readPath(path);
     if (opened.format === "cdxml" || opened.format === "cdx") {
       await loadCdxmlDocumentIntoEditor(opened.text, opened.fileName || fileNameFromPath(path), opened.path || path);
       return;
     }
-    if (opened.format === "sdf") {
+    if (opened.format === "mol" || opened.format === "sdf") {
       await loadSdfDocumentIntoEditor(opened.text, opened.fileName || fileNameFromPath(path), opened.path || path);
       return;
     }
@@ -699,12 +850,8 @@ export function createDocumentFlow(options) {
     }
     await waitForRuntimeReady();
     await options.finishActiveTextEditor(false);
-    const engine = await createLoadedEditorEngine(
-      "cdxml",
-      (nextEngine) => nextEngine.loadDocumentCdxml(cdxml),
-      { textLength: cdxml.length, fileName, filePath },
-    );
-    await replaceEditorDocumentEngine(engine, fileName, filePath, "Imported CDXML");
+    await loadWithRecovery("cdxml", next => next.loadDocumentCdxml(cdxml),
+      { textLength: cdxml.length }, fileName, filePath, "Imported CDXML");
   }
 
   function isAbortError(error) {
@@ -807,12 +954,14 @@ export function createDocumentFlow(options) {
     openDocumentFile,
     hydrateVisibleCcjzRegion,
     openDocumentPath,
-    saveCurrentDocument,
-    saveCurrentDocumentAs,
-    saveCurrentDocumentCdxml,
+    saveCurrentDocument: guardedSave(saveCurrentDocument),
+    saveCurrentDocumentForClose: guardedSave(saveCurrentDocumentForClose),
+    saveCurrentDocumentAs: guardedSave(saveCurrentDocumentAs),
+    saveCurrentDocumentCdxml: guardedSave(saveCurrentDocumentCdxml),
     saveCurrentDocumentEmf,
     saveCurrentDocumentPdf,
-    saveCurrentDocumentSvg,
+    currentDocumentPrintPages,
+    saveCurrentDocumentSvg: guardedSave(saveCurrentDocumentSvg),
     updateDocumentMeta,
   };
 }

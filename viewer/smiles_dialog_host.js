@@ -1,5 +1,33 @@
 export function createSmilesDialogHost({ root = document.body, commandEngine, onApply } = {}) {
+  async function insert(point, smiles, source) {
+    const result = await commandEngine.executeCommand({
+      type: source === "paste-smiles" ? "paste-smiles" : "insert-smiles",
+      smiles,
+      x: Number(point?.x || 0),
+      y: Number(point?.y || 0),
+      meta: { source },
+    });
+    if (!result?.changed) {
+      throw new Error("The structure was not inserted.");
+    }
+    await onApply?.(result);
+  }
+
   return {
+    async paste(point, { readText, isCurrent, notify }) {
+      try {
+        const smiles = String(await readText() || "").trim();
+        if (!isCurrent()) return false;
+        if (!smiles || /[\r\n]/.test(smiles)) {
+          throw new Error("Copy a single SMILES string first.");
+        }
+        await insert(point, smiles, "paste-smiles");
+        return true;
+      } catch (error) {
+        if (isCurrent()) notify(readableError(error));
+        return false;
+      }
+    },
     open(point) {
       document.querySelector(".smiles-dialog")?.remove();
       return new Promise((resolve) => {
@@ -45,17 +73,7 @@ export function createSmilesDialogHost({ root = document.body, commandEngine, on
             return;
           }
           try {
-            const result = await commandEngine.executeCommand({
-              type: "insert-smiles",
-              smiles,
-              x: Number(point?.x || 0),
-              y: Number(point?.y || 0),
-              meta: { source: "smiles-dialog" },
-            });
-            if (!result?.changed) {
-              throw new Error("The structure was not inserted.");
-            }
-            await onApply?.(result);
+            await insert(point, smiles, "smiles-dialog");
             finish(true);
           } catch (error) {
             errorHost.textContent = readableError(error);

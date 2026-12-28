@@ -12,6 +12,7 @@ export function createTemplateLibraryHost(options) {
   const popup = createPalettePopup(root);
   let catalogPromise = null;
   let activeLibraryPromise = null;
+  let layoutRequest = null;
   let placementPointerId = null;
   const libraryCdxml = new Map();
 
@@ -205,10 +206,15 @@ export function createTemplateLibraryHost(options) {
           title="Restore the source library layout">Reset</button>
         <span class="template-palette-count">${items.length}</span>
       </div>
-      <label class="template-palette-search">
-        <span class="visually-hidden">Search ${escapeHtml(library.name)}</span>
-        <input type="search" placeholder="Search templates" autocomplete="off" spellcheck="false">
-      </label>
+      <div class="template-palette-search">
+        <input type="search" aria-label="Search ${escapeHtml(library.name)}" placeholder="Search templates" autocomplete="off" spellcheck="false">
+        <select data-template-filter aria-label="Filter this library">
+          <option value="all">All templates</option>
+          <option value="favorites">Favorites</option>
+          <option value="recent">Recently used</option>
+        </select>
+      </div>
+      <div role="status" data-template-empty hidden>No matching templates in this library.</div>
       <div class="template-palette-grid" role="listbox" aria-label="${escapeHtml(library.name)} templates"
         style="--template-columns:${layout.columns};--template-cell-ratio:${layout.extent[0]} / ${layout.extent[1]};--template-pane-height:${templatePaneHeightPx(layout)}px">
         ${layout.cells.map((templateId, cellIndex) => {
@@ -221,13 +227,35 @@ export function createTemplateLibraryHost(options) {
     `;
     showPopupAt(anchor);
     const search = popup.querySelector("input[type=search]");
-    search?.addEventListener("input", () => {
+    const filter = popup.querySelector("[data-template-filter]");
+    const grid = popup.querySelector(".template-palette-grid");
+    function filterTemplates() {
       const query = search.value.trim().toLocaleLowerCase();
-      popup.querySelectorAll("[data-template-id]").forEach((button) => {
+      const filtered = Boolean(query) || filter.value !== "all";
+      let count = 0;
+      grid.querySelectorAll("[data-template-cell]").forEach((cell) => {
+        const button = cell.querySelector("[data-template-id]");
+        if (!button) {
+          cell.hidden = filtered;
+          return;
+        }
         const label = button.dataset.templateLabel?.toLocaleLowerCase() || "";
-        button.hidden = Boolean(query && !label.includes(query));
+        const rank = storage.recent.indexOf(button.dataset.templateId);
+        cell.hidden = !label.includes(query)
+          || (filter.value === "recent" && rank < 0)
+          || (filter.value === "favorites" && !cell.querySelector(".is-favorite"));
+        cell.draggable = !filtered;
+        cell.style.order = filter.value === "recent" ? String(rank) : "";
+        if (!cell.hidden) count++;
       });
-    });
+      grid.scrollTop = 0;
+      grid.scrollLeft = 0;
+      popup.querySelector(".template-palette-count").textContent = String(count);
+      popup.querySelector("[data-template-empty]").hidden = count > 0;
+    }
+    search.addEventListener("input", filterTemplates);
+    filter.addEventListener("change", filterTemplates);
+    grid.addEventListener("favoritechange", filterTemplates);
     bindGridReordering(library, palette, anchor);
     search?.focus({ preventScroll: true });
   }
@@ -250,16 +278,24 @@ export function createTemplateLibraryHost(options) {
   }
 
   async function openLayoutDialog(libraryId, anchor) {
+    const token = {};
+    layoutRequest = token;
     const libraries = await ensureCatalog();
+    if (layoutRequest !== token) return;
     const library = libraries.find((entry) => entry.id === libraryId);
     if (!library) return;
-    if (!libraryCdxml.has(libraryId)) {
-      if (activeLibraryPromise && editorState.activeTemplateLibraryId === libraryId) {
+    if (activeLibraryPromise && editorState.activeTemplateLibraryId === libraryId) {
+      try {
         await activeLibraryPromise;
-      } else {
-        await openLibrary(libraryId, anchor);
+      } catch {
+        // openLibrary displays the load error in the palette.
+        return;
       }
+    } else if (!libraryCdxml.has(libraryId)) {
+      await openLibrary(libraryId, anchor);
     }
+    if (layoutRequest !== token) return;
+    layoutRequest = null;
     const current = libraryCdxml.get(libraryId);
     if (!current) return;
     const spec = options.parseEngineJson(
@@ -296,7 +332,7 @@ export function createTemplateLibraryHost(options) {
     let draggedCell = null;
     grid.addEventListener("dragstart", (event) => {
       const cell = event.target.closest("[data-template-cell]");
-      if (!cell || !cell.querySelector("[data-template-id]")) {
+      if (!cell?.draggable || !cell.querySelector("[data-template-id]")) {
         event.preventDefault();
         return;
       }
@@ -413,15 +449,27 @@ export function createTemplateLibraryHost(options) {
       button.classList.toggle("is-favorite", favorite);
       button.setAttribute("aria-label", favorite ? "Remove from favorites" : "Add to favorites");
       button.title = favorite ? "Remove from favorites" : "Add to favorites";
+      if (popup.querySelector("[data-template-filter]")?.value === "favorites") {
+        button.dispatchEvent(new Event("favoritechange", { bubbles: true }));
+      }
     }
   }
 
   function clearActiveTemplate() {
     editorState.activeDocumentTemplate = null;
+    cancelPlacement();
+  }
+
+  function cancelPlacement() {
+    const id = placementPointerId;
     placementPointerId = null;
+    if (id !== null && viewerContainer?.hasPointerCapture?.(id)) {
+      viewerContainer.releasePointerCapture(id);
+    }
   }
 
   function closePopup() {
+    layoutRequest = null;
     popup.hidden = true;
     popup.classList.remove("is-open");
     activeLibraryPromise = null;
@@ -445,6 +493,7 @@ export function createTemplateLibraryHost(options) {
       const libraryButton = event.target.closest("[data-template-library-id]");
       if (libraryButton) {
         event.preventDefault();
+        layoutRequest = null;
         void openLibrary(libraryButton.dataset.templateLibraryId, libraryButton);
       }
     });
@@ -508,6 +557,13 @@ export function createTemplateLibraryHost(options) {
     viewerContainer?.addEventListener("pointerdown", handlePlacementPointerDown, true);
     viewerContainer?.addEventListener("pointerup", handlePlacementPointerUp, true);
     viewerContainer?.addEventListener("pointercancel", handlePlacementPointerCancel, true);
+    viewerContainer?.addEventListener("lostpointercapture", (event) => {
+      if (event.pointerId === placementPointerId) cancelPlacement();
+    });
+    root.defaultView?.addEventListener("blur", cancelPlacement);
+    root.addEventListener("visibilitychange", () => {
+      if (root.hidden) cancelPlacement();
+    });
   }
 
   async function initializeAvailability() {
@@ -537,25 +593,39 @@ export function createTemplateLibraryHost(options) {
     if (!placementIsActive() || event.button !== 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (placementPointerId !== null) return;
     placementPointerId = event.pointerId;
     viewerContainer?.setPointerCapture?.(event.pointerId);
   }
 
   async function handlePlacementPointerUp(event) {
-    if (!placementIsActive() || placementPointerId !== event.pointerId) return;
+    if (placementPointerId !== event.pointerId) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    placementPointerId = null;
-    viewerContainer?.releasePointerCapture?.(event.pointerId);
+    // A release before the first move can cancel pending capture without
+    // dispatching lostpointercapture.
+    const captured = viewerContainer.hasPointerCapture?.(event.pointerId) ?? true;
+    cancelPlacement();
+    if (!captured || !placementIsActive() || event.button !== 0) return;
+    // A captured release can occur over the toolbar or outside the window.
+    const bounds = viewerContainer.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientX >= bounds.right
+        || event.clientY < bounds.top || event.clientY >= bounds.bottom) return;
     const point = options.svgPointFromEvent?.(event);
     if (!point) return;
     const template = editorState.activeDocumentTemplate;
-    const changed = await state.editorEngine?.insertDocumentTemplateJsonAt?.(
-      template.id,
-      template.documentJson,
-      point.x,
-      point.y,
-    );
+    let changed;
+    try {
+      changed = await state.editorEngine?.insertDocumentTemplateJsonAt?.(
+        template.id,
+        template.documentJson,
+        point.x,
+        point.y,
+      );
+    } catch (error) {
+      options.notify?.(error?.message || String(error));
+      return;
+    }
     if (changed === false) return;
     await options.syncDocumentFromEngine?.();
     options.renderDocument?.();
@@ -566,12 +636,12 @@ export function createTemplateLibraryHost(options) {
     if (placementPointerId !== event.pointerId) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    placementPointerId = null;
+    cancelPlacement();
   }
 
   bind();
-  void initializeAvailability();
   return {
+    initializeAvailability,
     enterTemplateMode,
     leaveTemplateMode,
     toggleTemplateMode,
@@ -606,8 +676,10 @@ class TemplateGridDialog {
             <button type="submit">OK</button>
           </div>
         </form>`;
+      this.previousFocus = this.root.activeElement;
       this.root.body.appendChild(this.backdrop);
       this.bind();
+      this.backdrop.querySelector("input")?.focus({ preventScroll: true });
     });
   }
 
@@ -627,7 +699,10 @@ class TemplateGridDialog {
       if (event.target.closest("[data-template-grid-close]")) this.close(null);
     });
     this.backdrop.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") this.close(null);
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.close(null);
     });
     this.backdrop.querySelector("form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -676,6 +751,7 @@ class TemplateGridDialog {
 
   close(value) {
     this.backdrop?.remove();
+    if (this.previousFocus?.isConnected) this.previousFocus.focus({ preventScroll: true });
     this.resolve?.(value);
   }
 }

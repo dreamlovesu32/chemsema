@@ -3,6 +3,7 @@ use crate::*;
 #[tauri::command]
 pub(crate) fn desktop_file_choose_open() -> Result<Option<String>, String> {
     Ok(document_file_dialog()
+        .add_filter("ChemSema recovery file", &["journal"])
         .pick_file()
         .map(|path| path.to_string_lossy().to_string()))
 }
@@ -125,7 +126,7 @@ pub(crate) fn desktop_file_write_path(
 ) -> Result<DesktopSavedDocument, String> {
     let saved = {
         let mut service = state.service.lock().map_err(|error| error.to_string())?;
-        service.write_document_file(path, &content, format.as_deref())?
+        service.write_document_file_for_save_path(path, &content, format.as_deref())?
     };
     refresh_native_menu(&app);
     Ok(saved)

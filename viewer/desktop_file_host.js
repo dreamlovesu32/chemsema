@@ -77,6 +77,10 @@ export class DesktopFileHost {
     return true;
   }
 
+  get supportsRecentFiles() {
+    return this.available;
+  }
+
   initialize() {
     this.invoke = globalThis.__TAURI__?.core?.invoke || null;
     this.listen = globalThis.__TAURI__?.event?.listen || null;
@@ -137,6 +141,10 @@ export class DesktopFileHost {
 
   async takeDetachedDocument() {
     return this.invoke("desktop_window_take_detached_document");
+  }
+
+  async finishDetachedDocument(loaded) {
+    return this.invoke("desktop_window_finish_detached_document", { loaded });
   }
 
   async chooseSavePath(suggestedName) {

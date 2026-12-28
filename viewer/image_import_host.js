@@ -91,8 +91,17 @@ export function createImageImportHost(scope) {
     if (!mimeType) {
       throw new Error(`Unsupported image type: ${image.fileName || "image"}`);
     }
-    const blob = image.blob || await fetch(`data:${mimeType};base64,${image.dataBase64}`).then((response) => response.blob());
-    if (!blob.size || blob.size > 64 * 1024 * 1024) {
+    const maxBytes = 64 * 1024 * 1024;
+    let blob = image.blob;
+    if (!blob && image.dataBase64 && image.dataBase64.length <= Math.ceil(maxBytes / 3) * 4) {
+      const binary = atob(image.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index++) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      blob = new Blob([bytes], { type: mimeType });
+    }
+    if (!blob?.size || blob.size > maxBytes) {
       throw new Error(`${image.fileName || "Image"} exceeds the 64 MiB image limit.`);
     }
     const dimensions = await decodedImageDimensions(blob);

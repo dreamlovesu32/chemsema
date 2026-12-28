@@ -452,7 +452,11 @@ pub(super) fn run_persist_storage_self_test() -> Result<(), String> {
             .map_err(|error| format!("ChemSemaDocument stream is not UTF-8: {error}"))?;
         let contents = String::from_utf8(contents)
             .map_err(|error| format!("CONTENTS stream is not UTF-8: {error}"))?;
-        if !document.contains("\"name\":\"chemsema\"") || !document.contains("\"objects\"") {
+        let stored: serde_json::Value = serde_json::from_str(&document)
+            .map_err(|error| format!("Invalid ChemSemaDocument JSON: {error}"))?;
+        let blank = serde_json::to_value(chemsema_engine::ChemSemaDocument::blank())
+            .map_err(|error| format!("Cannot serialize blank ChemSema document: {error}"))?;
+        if stored != blank {
             return Err("ChemSemaDocument stream did not contain a blank ChemSema document".into());
         }
         if contents != document {

@@ -220,8 +220,15 @@ export function createEditorRuntimeHost(scope) {
     renderDocumentTabs();
     const detachedDocument = await desktopFileHost?.takeDetachedDocument?.();
     if (detachedDocument) {
-      await loadDetachedDocumentPayload(detachedDocument);
-      return;
+      try {
+        if (!await loadDetachedDocumentPayload(detachedDocument)) {
+          throw new Error("The detached document could not be opened.");
+        }
+      } catch (error) {
+        await desktopFileHost.finishDetachedDocument(false).catch(() => {});
+        throw error;
+      }
+      return detachedDocument;
     }
     const browserPendingDocument = await takeBrowserPendingDocument();
     if (browserPendingDocument) {

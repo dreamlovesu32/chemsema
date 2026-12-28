@@ -3,14 +3,15 @@ use crate::*;
 pub(crate) fn document_file_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new()
         .add_filter(
-            "ChemSema, ChemDraw, and SDF",
-            &["ccjz", "ccjs", "cdxml", "cdx", "sdf", "sd"],
+            "ChemSema, ChemDraw, SDF and MOL",
+            &["ccjz", "ccjs", "cdxml", "cdx", "sdf", "sd", "mol"],
         )
         .add_filter("ChemSema compressed", &["ccjz"])
         .add_filter("ChemSema JSON", &["ccjs"])
         .add_filter("ChemDraw CDXML", &["cdxml"])
         .add_filter("ChemDraw CDX", &["cdx"])
         .add_filter("MDL SDfile", &["sdf", "sd"])
+        .add_filter("MDL Molfile", &["mol"])
         .add_filter("SVG", &["svg"])
 }
 
@@ -62,5 +63,28 @@ pub(crate) fn is_openable_document_arg(arg: &str) -> bool {
         || lower.ends_with(".ccjs")
         || lower.ends_with(".cdxml")
         || lower.ends_with(".cdx")
+        || lower.ends_with(".sdf")
+        || lower.ends_with(".sd")
+        || lower.ends_with(".mol")
         || lower.ends_with(".svg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdfile_associations_resolve_spaces_and_case_insensitively() {
+        let source = Path::new(r"C:\ChemSema QA");
+        let inputs = ["\"入口 双键.SDF\"", "入口 三键.Sd", "单分子.MoL", "notes.txt"];
+
+        assert_eq!(
+            openable_document_args(inputs, Some(source)),
+            [
+                r"C:\ChemSema QA\入口 双键.SDF",
+                r"C:\ChemSema QA\入口 三键.Sd",
+                r"C:\ChemSema QA\单分子.MoL"
+            ]
+        );
+    }
 }

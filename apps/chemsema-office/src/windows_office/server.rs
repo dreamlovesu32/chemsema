@@ -325,8 +325,8 @@ pub(super) unsafe fn apply_ole_edit_session_update(
         }
     };
     log_ole_event("Built OLE edit session payload");
+    // The container owns the presentation size negotiated for this object.
     (*object).payload = payload;
-    (*object).extent_himetric = (*object).payload.extent_himetric();
     (*object).dirty = true;
 
     if !(*object).storage.is_null() {
@@ -391,11 +391,6 @@ pub(super) unsafe fn notify_ole_object_changed(object: *mut ChemSemaOleObject) {
         let hr = ((*site_vtbl).show_object)((*object).client_site);
         log_ole_event(&format!(
             "IOleClientSite::ShowObject -> 0x{:08X}",
-            hr as u32
-        ));
-        let hr = ((*site_vtbl).request_new_object_layout)((*object).client_site);
-        log_ole_event(&format!(
-            "IOleClientSite::RequestNewObjectLayout -> 0x{:08X}",
             hr as u32
         ));
     }

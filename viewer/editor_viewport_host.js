@@ -336,9 +336,26 @@ export function createEditorViewportHost(options) {
   }
 
   function syncZoomControl() {
-    if (zoomInput) {
-      zoomInput.value = String(zoomPercent);
+    if (!zoomInput) {
+      return;
     }
+    const value = String(zoomPercent);
+    const documentZoom = zoomInput.querySelector("option[data-document-zoom]");
+    if (documentZoom?.value !== value) {
+      documentZoom?.remove();
+    }
+    zoomInput.value = value;
+    if (zoomInput.value === value) {
+      return;
+    }
+    // Imported documents can specify exact zooms between the toolbar presets.
+    const option = zoomInput.ownerDocument.createElement("option");
+    option.dataset.documentZoom = "";
+    option.value = value;
+    option.textContent = value + "%";
+    const nextPreset = [...zoomInput.options].find((preset) => Number(preset.value) > zoomPercent);
+    zoomInput.insertBefore(option, nextPreset || null);
+    zoomInput.value = value;
   }
 
   function nextZoomStep(direction) {
@@ -351,6 +368,36 @@ export function createEditorViewportHost(options) {
       }
     }
     return ZOOM_MIN_PERCENT;
+  }
+
+  // Keep the insertion anchor in document coordinates. Scroll only the
+  // overflowing axes, leaving room for strokes and the viewport controls.
+  function revealInsertedStructure(elements) {
+    if (!viewerContainer || !elements?.size) return;
+    const canvas = viewerContainer.getBoundingClientRect();
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const element of elements) {
+      const rect = element.getBoundingClientRect();
+      if (!rect.width && !rect.height) continue;
+      left = Math.min(left, rect.left - canvas.left);
+      top = Math.min(top, rect.top - canvas.top);
+      right = Math.max(right, rect.right - canvas.left);
+      bottom = Math.max(bottom, rect.bottom - canvas.top);
+    }
+    if (!Number.isFinite(left)) return;
+    function offset(start, end, size) {
+      const pad = 16;
+      if (end - start > size - 2 * pad) return start - pad;
+      if (start < pad) return start - pad;
+      return Math.max(0, end + pad - size);
+    }
+    const dx = offset(left, right, viewerContainer.clientWidth);
+    const dy = offset(top, bottom, viewerContainer.clientHeight);
+    if (!dx && !dy) return;
+    markProgrammaticScroll();
+    viewerContainer.scrollLeft += dx;
+    viewerContainer.scrollTop += dy;
+    rememberProgrammaticScrollPosition();
   }
 
   function scrollViewerToWorldPoint(point, center = true) {
@@ -686,8 +733,9 @@ export function createEditorViewportHost(options) {
         state.runtimeViewBox = nextViewBox;
         zoomPercent = 100;
         syncZoomControl();
-        applyViewerViewport({ centerWorld: { x: 0, y: 0 } });
-        return;
+        const centerWorld = { x: 0, y: 0 };
+        applyViewerViewport({ centerWorld });
+        return centerWorld;
       }
       let targetZoom = zoomPercent;
       let targetScale = viewportScaleForZoom(targetZoom);
@@ -713,7 +761,9 @@ export function createEditorViewportHost(options) {
     state.runtimeViewBox = nextViewBox;
     syncZoomControl();
     const target = fitTargetBox || nextViewBox;
-    applyViewerViewport({ centerWorld: { x: target.x + target.width / 2, y: target.y + target.height / 2 } });
+    const centerWorld = { x: target.x + target.width / 2, y: target.y + target.height / 2 };
+    applyViewerViewport({ centerWorld });
+    return centerWorld;
   }
 
   function getZoomPercent() {
@@ -755,6 +805,7 @@ export function createEditorViewportHost(options) {
     zoomStepAtOrBelow,
     syncZoomControl,
     nextZoomStep,
+    revealInsertedStructure,
     scrollViewerToWorldPoint,
     scrollViewerToWorldPointAtClient,
     clientPointToWorld,

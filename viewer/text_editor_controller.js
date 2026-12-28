@@ -1,3 +1,5 @@
+import { TextDraftHistory } from "./engine/chemsema_engine.js";
+import { readTextClipboard, writeTextClipboard } from "./text_editor_clipboard.js";
 import { fillTextEditorContent as renderTextEditorContent } from "./text_editor_render.js";
 
 export function createTextEditorController(deps) {
@@ -134,11 +136,54 @@ export function createTextEditorController(deps) {
     deps.syncTextEditorSize();
   }
 
+  function captureDraft(editor) {
+    return {
+      sourceRuns: editor.sourceRuns,
+      selection: currentEditorSelectionOffsets(),
+      hasUserEdited: editor.hasUserEdited,
+      pendingStyle: editor.pendingStyle,
+      pendingStyleCaretOffset: editor.pendingStyleCaretOffset,
+      fontFamily: deps.editorRootFontFamily(editor.root),
+      fontSize: editor.root.dataset.baseFontSize,
+      chemical: editor.root.dataset.defaultChemical,
+      color: editor.root.style.color,
+    };
+  }
+
+  function restoreDraft(editor, snapshot) {
+    const { fontFamily, fontSize, chemical, color, ...state } = snapshot;
+    Object.assign(editor, state);
+    editor.plainText = deps.runsPlainText(editor.sourceRuns);
+    editor.preferredCaretX = null;
+    deps.applyEditorRootFontFamily(editor.root, fontFamily);
+    editor.root.dataset.baseFontSize = fontSize;
+    editor.root.dataset.defaultChemical = chemical;
+    editor.root.style.color = color;
+    renderActiveTextEditorFromModel(editor.selection);
+    syncFormatButtons();
+  }
+
+  function recordDraft(editor, before) {
+    if (!before) return;
+    if (JSON.stringify(before.sourceRuns) !== JSON.stringify(editor.sourceRuns)) {
+      editor.draftHistory.record(JSON.stringify(before), JSON.stringify(captureDraft(editor)));
+      deps.refreshTextHistoryButtons();
+    }
+  }
+
+  function navigateDraft(editor, redo) {
+    if (editor.composition?.active) return;
+    const snapshot = redo ? editor.draftHistory.redo() : editor.draftHistory.undo();
+    if (snapshot) restoreDraft(editor, JSON.parse(snapshot));
+    deps.refreshTextHistoryButtons();
+  }
+
   function replaceEditorSelectionWithRuns(insertedRuns, selectionOffsets = currentEditorSelectionOffsets(), options = {}) {
     const editor = getEditor();
     if (!editor?.root || !selectionOffsets) {
       return;
     }
+    const previous = editor.composition?.active ? null : captureDraft(editor);
     const baseStyle = deps.editorRootBaseStyle(editor.root);
     const runs = deps.normalizeRuns(editor.sourceRuns || [], baseStyle);
     const { before, after } = deps.splitRunsForSelection(runs, selectionOffsets.start, selectionOffsets.end);
@@ -155,6 +200,7 @@ export function createTextEditorController(deps) {
     if (insertedRuns.length && options.updatePendingStyle !== false && !options.keepInsertedSelected) {
       setPendingEditorStyle(insertedRuns[insertedRuns.length - 1], caret);
     }
+    recordDraft(editor, previous);
   }
 
   function replaceEditorSelectionWithText(text, style = null, selectionOffsets = currentEditorSelectionOffsets(), options = {}) {
@@ -181,6 +227,7 @@ export function createTextEditorController(deps) {
       updatePendingStyle: false,
     });
     editor.composition = {
+      ...composition,
       active: true,
       style,
       selection: deps.normalizeSelection(editor.plainText, {
@@ -245,6 +292,7 @@ export function createTextEditorController(deps) {
       setPendingEditorStyle(nextStyle, selectionOffsets.start);
       return;
     }
+    const previous = editor.composition?.active ? null : captureDraft(editor);
     const baseStyle = deps.editorRootBaseStyle(editor.root);
     const runs = deps.normalizeRuns(editor.sourceRuns || [], baseStyle);
     const { before, selected, after } = deps.splitRunsForSelection(runs, selectionOffsets.start, selectionOffsets.end);
@@ -252,6 +300,7 @@ export function createTextEditorController(deps) {
     editor.sourceRuns = deps.normalizeRuns([...before, ...nextSelected, ...after], baseStyle);
     editor.hasUserEdited = true;
     renderActiveTextEditorFromModel(selectionOffsets);
+    recordDraft(editor, previous);
   }
 
   function handleTextEditorBeforeInput(event, root) {
@@ -264,6 +313,11 @@ export function createTextEditorController(deps) {
       return;
     }
     const inputType = event.inputType || "";
+    if (inputType === "historyUndo" || inputType === "historyRedo") {
+      event.preventDefault();
+      navigateDraft(editor, inputType === "historyRedo");
+      return;
+    }
     if (inputType === "insertCompositionText") {
       event.preventDefault();
       applyCompositionText(event.data || "", selectionOffsets);
@@ -293,12 +347,62 @@ export function createTextEditorController(deps) {
     }
   }
 
-  function applyTextFormatCommand(command) {
-    const desiredWeight = deps.editorState.textBold ? 700 : 400;
-    const desiredStyle = deps.editorState.textItalic ? "italic" : "normal";
-    const desiredUnderline = Boolean(deps.editorState.textUnderline);
-    const desiredOutline = Boolean(deps.editorState.textOutline);
-    const desiredShadow = Boolean(deps.editorState.textShadow);
+  function selectedTextStyles() {
+    const editor = getEditor();
+    const offsets = currentEditorSelectionOffsets();
+    if (!editor?.root || !offsets) return [];
+    if (offsets.collapsed) return [currentInsertionStyle(offsets)].filter(Boolean);
+    const runs = deps.normalizeRuns(editor.sourceRuns || [], deps.editorRootBaseStyle(editor.root));
+    return deps.splitRunsForSelection(runs, offsets.start, offsets.end).selected;
+  }
+
+  function selectedFormatState(styles) {
+    const script = styles[0].script || "normal";
+    return {
+      textBold: styles.every((run) => Number(run.fontWeight) >= 600),
+      textItalic: styles.every((run) => run.fontStyle === "italic"),
+      textUnderline: styles.every((run) => run.underline),
+      textScript: styles.every((run) => (run.script || "normal") === script) ? script : "normal",
+    };
+  }
+
+  function syncFormatButtons() {
+    const styles = selectedTextStyles();
+    if (!styles.length) return;
+    const values = selectedFormatState(styles);
+    if (Object.keys(values).some((k) => deps.editorState[k] !== values[k])) {
+      Object.assign(deps.editorState, values);
+      deps.renderSecondaryToolbar?.();
+    }
+  }
+
+  function handleFormatShortcut(event, key, editor) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || editor.composition?.active) return false;
+    const equal = key === "=" || (key === "+" && event.code === "Equal");
+    const command = equal ? (event.shiftKey ? "superscript" : "subscript")
+      : !event.shiftKey && ({ b: "bold", i: "italic", u: "underline" })[key];
+    if (!command) return false;
+    const styles = selectedTextStyles();
+    if (!styles.length) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (equal) {
+      applyTextScript(command, styles);
+    } else {
+      const selected = selectedFormatState(styles);
+      const field = { bold: "textBold", italic: "textItalic", underline: "textUnderline" }[command];
+      applyTextFormatCommand(command, { ...selected, [field]: !selected[field] });
+    }
+    syncFormatButtons();
+    return true;
+  }
+
+  function applyTextFormatCommand(command, state = deps.editorState) {
+    const desiredWeight = state.textBold ? 700 : 400;
+    const desiredStyle = state.textItalic ? "italic" : "normal";
+    const desiredUnderline = Boolean(state.textUnderline);
+    const desiredOutline = Boolean(state.textOutline);
+    const desiredShadow = Boolean(state.textShadow);
     if (command === "bold") {
       mutateEditorSelectionRuns((run) => ({ ...run, fontWeight: desiredWeight }), (style) => ({ ...style, fontWeight: desiredWeight }));
     } else if (command === "italic") {
@@ -312,13 +416,16 @@ export function createTextEditorController(deps) {
     }
   }
 
-  function applyTextScript(script) {
-    const nextScript = script === "subscript"
-      ? "subscript"
-      : script === "superscript"
-        ? "superscript"
-        : "normal";
-    mutateEditorSelectionRuns((run) => ({ ...run, script: nextScript }), (style) => ({ ...style, script: nextScript }));
+  function applyTextScript(script, styles = selectedTextStyles()) {
+    if (getEditor()?.composition?.active) return;
+    const current = styles.length ? selectedFormatState(styles).textScript : deps.editorState.textScript;
+    const requested = script === "subscript" || script === "superscript" ? script : "normal";
+    const nextScript = current === requested ? "normal" : requested;
+    deps.editorState.textScript = nextScript;
+    if (styles.length) {
+      mutateEditorSelectionRuns((run) => ({ ...run, script: nextScript }));
+    }
+    deps.renderSecondaryToolbar?.();
   }
 
   function applyTextInlineStyle(styles) {
@@ -431,6 +538,13 @@ export function createTextEditorController(deps) {
       return;
     }
     if (event.isComposing) {
+      return;
+    }
+    const key = event.key.toLowerCase();
+    if (handleFormatShortcut(event, key, editor)) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && (key === "z" || key === "y")) {
+      event.preventDefault();
+      navigateDraft(editor, key === "y" || event.shiftKey);
       return;
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
@@ -580,6 +694,7 @@ export function createTextEditorController(deps) {
       layout: null,
       layoutCache: null,
       composition: null,
+      draftHistory: new TextDraftHistory(),
     });
     deps.syncTextToolbarStateFromSession(session);
     if (shouldSelectAll) {
@@ -609,12 +724,15 @@ export function createTextEditorController(deps) {
       }
       const selectionOffsets = currentEditorSelectionOffsets();
       current.composition = {
+        // Replacing the selection during preedit is provisional. Cancelling
+        // restores the complete styled range, including selection direction.
+        original: captureDraft(current),
         active: true,
         style: selectionOffsets ? currentInsertionStyle(selectionOffsets) : deps.editorRootBaseStyle(root),
         selection: selectionOffsets,
       };
     });
-    input.addEventListener("compositionend", () => {
+    input.addEventListener("compositionend", (event) => {
       const current = getEditor();
       if (current?.root !== root) {
         return;
@@ -622,6 +740,10 @@ export function createTextEditorController(deps) {
       const composition = current.composition;
       current.composition = null;
       input.value = "";
+      if (event.data === "" && composition?.original) {
+        restoreDraft(current, composition.original);
+        return;
+      }
       const focus = composition?.selection?.end ?? currentEditorSelectionOffsets()?.end;
       if (Number.isFinite(focus)) {
         setActiveEditorSelection({ anchor: focus, focus }, false);
@@ -630,6 +752,7 @@ export function createTextEditorController(deps) {
           setPendingEditorStyle(composition.style, focus);
         }
       }
+      recordDraft(current, composition?.original);
     });
     input.addEventListener("keydown", (event) => {
       handleTextEditorKeyDown(event);
@@ -645,19 +768,97 @@ export function createTextEditorController(deps) {
     });
     root.addEventListener("keyup", () => {
       syncPendingEditorStyleWithSelection();
+      if (!getEditor()?.composition?.active) syncFormatButtons();
       deps.syncTextEditorSize();
     });
     root.addEventListener("mouseup", () => {
       syncPendingEditorStyleWithSelection();
+      if (!getEditor()?.composition?.active) syncFormatButtons();
     });
+    for (const type of ["copy", "cut"]) {
+      root.addEventListener(type, (event) => {
+        const editor = getEditor();
+        if (editor?.root !== root || editor.composition?.active) return;
+        const selection = currentEditorSelectionOffsets();
+        if (!selection || selection.collapsed) return;
+        event.preventDefault();
+        const { selected } = deps.splitRunsForSelection(editor.sourceRuns, selection.start, selection.end);
+        if (writeTextClipboard(event.clipboardData, selected, root.ownerDocument) && type === "cut") {
+          replaceEditorSelectionWithRuns([], selection);
+        }
+      });
+    }
     root.addEventListener("paste", (event) => {
       event.preventDefault();
-      const text = event.clipboardData?.getData("text/plain") || "";
-      insertTextAtSelection(text);
+      const editor = getEditor();
+      if (editor?.root !== root || editor.composition?.active) return;
+      const selection = currentEditorSelectionOffsets();
+      if (!selection) return;
+      const runs = readTextClipboard(event.clipboardData, currentInsertionStyle(selection), root.ownerDocument);
+      if (runs.length) replaceEditorSelectionWithRuns(runs, selection);
     });
   }
 
+  async function runTextCommand(command) {
+    const editor = getEditor();
+    if (!editor || editor.composition?.active) return true;
+    const doc = editor.root.ownerDocument;
+    const target = doc.activeElement;
+    if (!editor.root.contains(target) && (target?.isContentEditable || target?.matches("input,textarea,select"))) {
+      return true;
+    }
+    const selection = currentEditorSelectionOffsets();
+    if (!selection) return true;
+    focusActiveTextEditor();
+    if (command === "undo" || command === "redo") {
+      navigateDraft(editor, command === "redo");
+      return true;
+    }
+    if (command === "delete") {
+      deleteEditorRange(selection, "forward");
+      return true;
+    }
+    // Clipboard permission prompts can outlive a selection or even the document.
+    const original = JSON.stringify(captureDraft(editor));
+    const unchanged = () => getEditor() === editor && !editor.composition?.active &&
+      JSON.stringify(captureDraft(editor)) === original;
+    const clipboard = doc.defaultView.navigator.clipboard;
+    const data = new DataTransfer();
+    try {
+      if (command === "paste") {
+        if (clipboard?.read) {
+          const item = (await clipboard.read()).find(entry =>
+            entry.types.some(type => type === "text/plain" || type === "text/html"));
+          if (!item) return true;
+          for (const type of ["text/plain", "text/html"]) {
+            if (item.types.includes(type)) data.setData(type, await (await item.getType(type)).text());
+          }
+        } else {
+          data.setData("text/plain", await clipboard.readText());
+        }
+        if (!unchanged()) return true;
+        const runs = readTextClipboard(data, currentInsertionStyle(selection), doc);
+        if (runs.length) replaceEditorSelectionWithRuns(runs, selection);
+      } else if (!selection.collapsed) {
+        const { selected } = deps.splitRunsForSelection(editor.sourceRuns, selection.start, selection.end);
+        if (!writeTextClipboard(data, selected, doc)) return true;
+        if (clipboard?.write && typeof ClipboardItem !== "undefined") {
+          const item = new ClipboardItem(Object.fromEntries(data.types.map(type =>
+            [type, new Blob([data.getData(type)], { type })])));
+          await clipboard.write([item]);
+        } else {
+          await clipboard.writeText(data.getData("text/plain"));
+        }
+        if (command === "cut" && unchanged()) replaceEditorSelectionWithRuns([], selection);
+      }
+    } catch {
+      deps.notifyClipboardError();
+    }
+    return true;
+  }
+
   return {
+    runTextCommand,
     focusActiveTextEditor,
     openTextEditorSession,
     currentEditorSelectionOffsets,

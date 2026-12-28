@@ -356,7 +356,11 @@ export function createEditorDocumentRenderer(options) {
   function renderDocumentObjectPatchNode(objectId, objectMap) {
     const object = objectMap.get(objectId);
     const primitives = renderTargetObjectPrimitives(objectId);
-    if (!object && !primitives.length) {
+    // A molecule may survive deletion of its last visible atom or bond.
+    // During deferred sync the scene cache still contains the previous graph.
+    if (!primitives.length && (!object || (
+      sceneObjectType(object) === "molecule" && typeof state.editorEngine?.renderTargetsJson === "function"
+    ))) {
       return null;
     }
     const group = makeSvgNode("g", {
@@ -780,7 +784,8 @@ export function createEditorDocumentRenderer(options) {
     const targetElementSet = new Set(targetElements);
     let anchor = null;
     let seenTarget = false;
-    for (const child of [...documentLayer.children]) {
+    // Newly created primitives have no prior position to recover.
+    for (const child of targetElementSet.size ? documentLayer.children : []) {
       if (targetElementSet.has(child)) {
         seenTarget = true;
         continue;
@@ -1844,8 +1849,9 @@ export function createEditorDocumentRenderer(options) {
     return true;
   }
   
-  function canCommitDocumentObjectPreviewTransform() {
+  function canCommitDocumentObjectPreviewTransform(gesture) {
     return !!activeDocumentPreviewTransform
+      && activeDocumentPreviewTransform === selectionGestureTransform(gesture)
       && (
         !!activeDocumentPreviewBatchLayer?.isConnected
         || activeDocumentPreviewLayer
@@ -2248,6 +2254,11 @@ export function createEditorDocumentRenderer(options) {
     renderDocumentChange,
     renderDocumentPrimitiveChange,
     rebuildDocumentPrimitiveIndex,
+    createdStructureElements(result) {
+      return collectDocumentPrimitiveTargetElements(
+        null, result?.created?.nodes || [], result?.created?.bonds || [],
+      );
+    },
     ensureDocumentObjectDomForCommandResult,
     selectionNeedsBackendMovePreview,
     applyBackendSelectionMovePreview,

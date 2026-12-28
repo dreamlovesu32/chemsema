@@ -1,3 +1,4 @@
+import { withOfficeWrite } from "./office_write_queue.js";
 export function createDocumentTabStateHost(scope) {
   const { state, documentTabs, documentTabsRoot, tabStateKeys, getActiveDocumentTabId, setActiveDocumentTabId, getActiveTextEditor, setActiveTextEditor, setActiveSelectionGesture, getDocumentTabInteractions, textEditorLayer, getZoomPercent, setStoredZoomPercent, syncWindowTitle, syncEngineToolState, syncZoomControl, renderSecondaryToolbar, renderDocument, refreshCommandAvailability, finishActiveTextEditor, desktopFileHost, syncDocumentFromEngine, scheduleDeferredDocumentSync, confirmCloseDocumentTab, resetEditorEngine, fitView, escapeHtml } = scope;
 
@@ -61,6 +62,8 @@ export function createDocumentTabStateHost(scope) {
     textEditorLayer.replaceChildren();
     setActiveTextEditor(null);
     await syncEngineToolState();
+    // A tab can be left before its deferred document and render cache update runs.
+    await syncDocumentFromEngine();
     syncZoomControl();
     renderSecondaryToolbar();
     renderDocument();
@@ -243,6 +246,14 @@ export function createDocumentTabStateHost(scope) {
     if (!tab.currentDocument) {
       return false;
     }
+    const path = tab.currentFilePath;
+    const engine = tab.editorEngine;
+    return withOfficeWrite(tab, () => writeOfficeRevision(tab, path, engine, options));
+  }
+
+  async function writeOfficeRevision(tab, path, engine, options) {
+    const sameTarget = () => tab.currentFilePath === path && tab.editorEngine === engine;
+    if (!sameTarget()) return false;
     const fingerprint = tabDocumentFingerprint(tab);
     const revision = tabDocumentRevision(tab);
     if (
@@ -252,14 +263,22 @@ export function createDocumentTabStateHost(scope) {
     ) {
       return false;
     }
+    const unchanged = () => sameTarget() && revision === tabDocumentRevision(tab)
+      && fingerprint === tabDocumentFingerprint(tab);
     const payload = await buildOleEditPayloadForTab(tab);
-    if (!payload) {
+    // Do not mix a native document with another revision's CDXML or preview.
+    if (!payload || !unchanged()) {
+      if (options.force) throw new Error("Office document changed before saving. Please retry.");
       return false;
     }
     if (desktopFileHost.writeOleEditPayload) {
-      await desktopFileHost.writeOleEditPayload(tab.currentFilePath, payload);
+      await desktopFileHost.writeOleEditPayload(path, payload);
     } else {
-      await desktopFileHost.writeTransientPath(tab.currentFilePath, payload.chemsemaDocumentJson);
+      await desktopFileHost.writeTransientPath(path, payload.chemsemaDocumentJson);
+    }
+    if (!unchanged()) {
+      if (options.force) throw new Error("Office document changed during saving. Please retry.");
+      return false;
     }
     tab.oleSyncedDocumentJson = fingerprint;
     tab.oleSyncedRevision = revision;
@@ -391,7 +410,8 @@ export function createDocumentTabStateHost(scope) {
     if (index < 0) {
       return false;
     }
-    if (!options.skipUnsavedPrompt && !await confirmCloseDocumentTab(tabId)) {
+    const pending = {};
+    if (!options.skipUnsavedPrompt && !await confirmCloseDocumentTab(tabId, pending)) {
       return false;
     }
     index = documentTabs.findIndex((tab) => tab.id === tabId);
@@ -405,6 +425,7 @@ export function createDocumentTabStateHost(scope) {
       saveActiveDocumentTabState();
     }
     await syncOleEditDocumentTabToOffice(closing, { force: true });
+    if (pending.afterSync && !await pending.afterSync()) return false;
     await closing.editorEngine?.free?.();
     await closing.documentEngine?.free?.();
     documentTabs.splice(index, 1);

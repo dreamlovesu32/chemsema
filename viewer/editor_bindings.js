@@ -5,6 +5,13 @@ import {
 } from "./toolbar.js";
 import { normalizeHexColor } from "./color_utils.js";
 
+const SELECTION_NUDGE_COMMANDS = {
+  ArrowLeft: "nudge-left",
+  ArrowRight: "nudge-right",
+  ArrowUp: "nudge-up",
+  ArrowDown: "nudge-down",
+};
+
 const HOVER_ENDPOINT_SHORTCUT_LABELS = {
   h: "H",
   n: "N",
@@ -61,14 +68,69 @@ export function bindEditorControls(options) {
   bindZoomInput(options);
   bindKeyboard(options);
   bindDesktopCommands(options);
+  bindDesktopRecentFiles(options);
   bindToolButtons(options);
   bindToolRailToggle(options);
   bindDocumentStylePreset(options);
   bindSecondaryToolbar(options);
 }
 
+function bindDesktopRecentFiles(options) {
+  const host = options.desktopFileHost;
+  const trigger = document.getElementById("recent-files-button");
+  const dialog = document.getElementById("recent-files-dialog");
+  if (!trigger || !dialog || !host?.supportsRecentFiles) {
+    return;
+  }
+  const list = dialog.querySelector("#recent-files-list");
+  const status = dialog.querySelector("#recent-files-status");
+  const close = dialog.querySelector("#recent-files-close");
+  trigger.hidden = false;
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => trigger.focus());
+  dialog.addEventListener("keydown", (event) => event.stopPropagation());
+  trigger.addEventListener("click", options.uiActions.listener("file-command.recent-list", async () => {
+    if (trigger.getAttribute("aria-busy") === "true" || dialog.open) {
+      return;
+    }
+    trigger.setAttribute("aria-busy", "true");
+    try {
+      const files = await host.recentFiles();
+      const items = files.map((file) => {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = file.exists ? file.fileName : file.fileName + " (missing)";
+        button.title = file.path;
+        button.addEventListener("click", options.uiActions.listener("file-command.recent-open", async () => {
+          if (!file.exists) {
+            status.textContent = "File moved or removed. Use Open file to locate it.";
+            status.hidden = false;
+            return;
+          }
+          dialog.close();
+          await options.openDocumentPathInTab(file.path);
+        }));
+        item.append(button);
+        return item;
+      });
+      list.replaceChildren(...items);
+      status.textContent = items.length ? "" : "No recent files.";
+      status.hidden = items.length > 0;
+      dialog.showModal();
+    } finally {
+      trigger.removeAttribute("aria-busy");
+    }
+  }));
+}
+
 function bindCommandButtons(options) {
   document.querySelectorAll("[data-command]").forEach((button) => {
+    button.addEventListener("mousedown", (event) => {
+      if (options.getActiveTextEditor?.() && ["undo", "redo", "cut", "copy", "paste"].includes(button.dataset.command)) {
+        event.preventDefault();
+      }
+    });
     button.addEventListener("click", async () => {
       const command = button.dataset.command;
       if (command === "open") {
@@ -385,6 +447,15 @@ function bindBrowserImagePaste(options) {
       || target instanceof HTMLTextAreaElement) {
       return;
     }
+    // A structure can travel alongside its bitmap preview. Keep it editable.
+    const payload = options.isEditingRustDocument()
+      ? structuredClipboardPayload(event.clipboardData)
+      : null;
+    if (payload?.sdf) {
+      event.preventDefault();
+      await options.runEditorCommand("paste", { clipboardPayload: payload });
+      return;
+    }
     const files = Array.from(event.clipboardData?.items || [])
       .filter((item) => item.kind === "file" && /^image\//i.test(item.type || ""))
       .map((item) => item.getAsFile?.())
@@ -402,7 +473,7 @@ function bindBrowserImagePaste(options) {
     if (options.isEditingRustDocument()) {
       event.preventDefault();
       await options.runEditorCommand("paste", {
-        clipboardPayload: structuredClipboardPayload(event.clipboardData),
+        clipboardPayload: payload,
       });
     }
   });
@@ -449,7 +520,9 @@ function structuredClipboardPayload(clipboardData) {
     }
   }
   const text = clipboardData.getData("text/plain");
-  return text ? { text } : null;
+  const sdf = clipboardData.getData("chemical/x-mdl-molfile")
+    || clipboardData.getData("chemical/x-mdl-sdfile");
+  return sdf ? { text, sdf } : { text };
 }
 
 function bindZoomInput(options) {
@@ -462,7 +535,23 @@ function bindZoomInput(options) {
 function bindKeyboard(options) {
   document.addEventListener("keydown", options.uiActions.listener("keyboard.command", async (event) => {
     const target = event.target;
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "p"
+      && options.openDocumentPrintPreview && !document.querySelector("dialog[open]")) {
+      event.preventDefault();
+      if (!event.repeat) {
+        await options.openDocumentPrintPreview();
+      }
+      return;
+    }
     if (options.getActiveTextEditor()?.root?.contains?.(target)) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (!event.repeat && !event.isComposing && !options.getActiveTextEditor()?.composition?.active &&
+            !document.querySelector("dialog[open]")) {
+          await runGlobalFileShortcut(event, options);
+        }
+        return;
+      }
       if (event.key === "Escape") {
         await options.finishActiveTextEditor(false);
         event.preventDefault();
@@ -475,6 +564,47 @@ function bindKeyboard(options) {
     if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement) {
       return;
     }
+    if (event.key === "Escape") {
+      const cancellation = options.cancelActivePointerGesture?.();
+      if (cancellation) {
+        event.preventDefault();
+        await cancellation;
+        return;
+      }
+    }
+    if (event.ctrlKey && event.altKey && !event.metaKey && event.key.toLowerCase() === "p") {
+      if (event.defaultPrevented || event.isComposing || event.getModifierState?.("AltGraph")
+        || !options.isEditingRustDocument() || document.querySelector("dialog[open], .smiles-dialog")
+        || target?.closest?.('[contenteditable], [role="textbox"]')) {
+        return;
+      }
+      event.preventDefault();
+      if (!event.repeat) await options.pasteSpecial(event.shiftKey ? "paste-structure-text" : "paste-smiles");
+      return;
+    }
+    if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "i") {
+      if (event.defaultPrevented || event.isComposing || !options.isEditingRustDocument()
+        || document.querySelector("dialog[open], .smiles-dialog")
+        || target?.closest?.('[contenteditable], [role="textbox"], [role="menu"]')) {
+        return;
+      }
+      event.preventDefault();
+      if (!event.repeat) await options.runEditorCommand("invert-selection");
+      return;
+    }
+    // Check before the generic copy command. AltGr must remain available for text input.
+    if (event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "c") {
+      if (event.defaultPrevented || event.isComposing || event.getModifierState?.("AltGraph")
+        || !options.isEditingRustDocument() || !options.currentSelectionItemCount?.()
+        || document.querySelector("dialog[open]") || target?.closest?.('[contenteditable], [role="textbox"]')) {
+        return;
+      }
+      event.preventDefault();
+      if (!event.repeat) {
+        await options.copySmiles();
+      }
+      return;
+    }
     const command = keyboardCommand(event);
     if (command && options.isEditingRustDocument()) {
       if (command === "paste" && !options.desktopFileHost?.available) {
@@ -482,6 +612,15 @@ function bindKeyboard(options) {
       }
       event.preventDefault();
       await options.runEditorCommand(command);
+      return;
+    }
+    const nudge = SELECTION_NUDGE_COMMANDS[event.key];
+    if (nudge && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !event.isComposing
+      && !event.defaultPrevented && options.isEditingRustDocument() && options.currentSelectionItemCount?.() > 0
+      && !document.querySelector("dialog[open]")
+      && !target?.closest?.('[contenteditable], [role="menu"], [role="listbox"], [role="tablist"]')) {
+      event.preventDefault();
+      await options.runEditorCommand("nudge-selection", { command: nudge });
       return;
     }
     if (await runGlobalFileShortcut(event, options)) {
@@ -544,6 +683,9 @@ function keyboardCommand(event) {
   }
   if ((commandKey && event.key.toLowerCase() === "y") || (commandKey && event.shiftKey && event.key.toLowerCase() === "z")) {
     return "redo";
+  }
+  if (commandKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "d") {
+    return "duplicate-selection";
   }
   if (commandKey && event.key.toLowerCase() === "c") {
     return "copy";
@@ -667,6 +809,7 @@ async function runEditorToolShortcut(event, options) {
   const key = event.key === " " ? " " : event.key.toLowerCase();
   const bondValue = BOND_TOOL_SHORTCUTS[key];
   if (bondValue) {
+    await options.cancelActivePointerGesture?.();
     await options.activateEditorTool?.("bond");
     await handleSecondaryToolbarValue(bondValue, options);
     return true;
@@ -675,6 +818,7 @@ async function runEditorToolShortcut(event, options) {
   if (!shortcut) {
     return false;
   }
+  await options.cancelActivePointerGesture?.();
   await options.activateEditorTool?.(shortcut.tool);
   if (shortcut.secondaryValue) {
     await handleSecondaryToolbarValue(shortcut.secondaryValue, options);
@@ -698,6 +842,7 @@ function bindToolRailToggle(options) {
 }
 
 async function setActiveTool(toolButton, options) {
+  await options.cancelActivePointerGesture?.();
   const { editorState } = options;
   const nextTool = toolButton?.dataset?.tool || editorState.activeTool;
   const elementPaletteWasOpen = Boolean(document.querySelector('.quick-palette.is-open[data-mode="element"]'));
@@ -730,19 +875,43 @@ function bindDocumentStylePreset(options) {
     return;
   }
 
-  const closeMenu = () => {
+  const menuItems = () => [...menu.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+  const closeMenu = (restoreFocus = false) => {
     menu.hidden = true;
     button.setAttribute("aria-expanded", "false");
+    if (restoreFocus) button.focus();
   };
-  const toggleMenu = () => {
-    const nextHidden = !menu.hidden;
-    menu.hidden = nextHidden;
-    button.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+  const openMenu = (focusLast = false) => {
+    menu.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    const items = menuItems();
+    (focusLast ? items.at(-1) : items[0])?.focus();
   };
 
   button.addEventListener("click", (event) => {
     event.preventDefault();
-    toggleMenu();
+    if (menu.hidden) openMenu();
+    else closeMenu(true);
+  });
+
+  button.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    openMenu(event.key === "ArrowUp");
+  });
+
+  menu.addEventListener("keydown", (event) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = menuItems();
+    if (!items.length) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement);
+    if (event.key === "Home") items[0].focus();
+    else if (event.key === "End") items.at(-1).focus();
+    else {
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      items[(current + offset + items.length) % items.length].focus();
+    }
   });
 
   menu.addEventListener("click", options.uiActions.listener("document-style.apply", async (event) => {
@@ -752,7 +921,7 @@ function bindDocumentStylePreset(options) {
     }
     event.preventDefault();
     const preset = item.dataset.documentStylePreset || "default";
-    closeMenu();
+    closeMenu(true);
     await options.finishActiveTextEditor(true);
     const confirmed = await options.confirmApplyDocumentStylePreset?.(preset);
     if (!confirmed) {
@@ -773,6 +942,8 @@ function bindDocumentStylePreset(options) {
       : { changed: await options.state.editorEngine?.setDocumentStylePreset?.(preset) };
     await options.syncEngineToolState();
     if (options.isEditingRustDocument() && result.changed !== false) {
+      // A document-wide preset changes the geometry embedded in the render list.
+      await options.syncDocumentFromEngine();
       options.renderDocument();
     }
   }));
@@ -785,8 +956,8 @@ function bindDocumentStylePreset(options) {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      closeMenu();
+    if (event.key === "Escape" && !menu.hidden) {
+      closeMenu(menu.contains(document.activeElement));
     }
   });
 }
@@ -1009,12 +1180,8 @@ async function handleSecondaryToolbarValue(value, options) {
       editorState.textScript = "chemical";
       options.applyChemicalFormat();
     }
-  } else if (value === "text-subscript") {
-    editorState.textScript = "subscript";
-    options.applyTextScript("subscript");
-  } else if (value === "text-superscript") {
-    editorState.textScript = "superscript";
-    options.applyTextScript("superscript");
+  } else if (value === "text-subscript" || value === "text-superscript") {
+    options.applyTextScript(value.slice("text-".length));
   } else if (value === "text-color-apply") {
     await applyToolbarColor("text-color", editorState.textColor, options);
   } else if (value?.startsWith("text-color-")) {

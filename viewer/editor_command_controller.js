@@ -21,6 +21,30 @@ function portableClipboardHtml(payload) {
   return `<div data-chemsema-clipboard-v1="${encoded}" data-chemsema-payload-base64="${payloadBase64}" data-chemsema-clipboard-base64="${fragmentBase64}"></div>`;
 }
 
+function clipboardPayloadFromUnicodeText(text) {
+  if (typeof text !== "string") {
+    return null;
+  }
+  const marker = "\n<!--ChemSemaClipboardPayload:v1:";
+  const trimmed = text.trimEnd();
+  const start = trimmed.lastIndexOf(marker);
+  if (start < 0 || !trimmed.endsWith("-->")) {
+    return null;
+  }
+  try {
+    const bytes = Uint8Array.from(atob(trimmed.slice(start + marker.length, -3)),
+      (value) => value.charCodeAt(0));
+    const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (typeof payload?.chemsemaFragmentJson !== "string"
+      && typeof payload?.chemsemaDocumentJson !== "string") {
+      return null;
+    }
+    return { ...payload, text };
+  } catch {
+    return null;
+  }
+}
+
 async function writeBrowserClipboard(payload) {
   portableClipboardPayload = payload;
   if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
@@ -69,12 +93,12 @@ export function createEditorCommandController(options) {
         svg,
         text: cdxml,
       };
-      portableClipboardPayload = payload;
       if (options.desktopFileHost?.available) {
         await options.desktopFileHost.writeClipboard(payload);
       } else {
         await writeBrowserClipboard(payload);
       }
+      portableClipboardPayload = payload;
       return true;
     } catch (error) {
       console.warn("Failed to write native clipboard", error);
@@ -86,6 +110,9 @@ export function createEditorCommandController(options) {
     const state = options.state();
     if (!state.editorEngine?.pasteClipboardJson || !payload) {
       return false;
+    }
+    if (!payload.chemsemaFragmentJson && !payload.chemsemaDocumentJson) {
+      payload = clipboardPayloadFromUnicodeText(payload.text) || payload;
     }
     const command = { type: "paste-clipboard", payload: { source } };
     if (payload.chemsemaFragmentJson) {
@@ -127,6 +154,22 @@ export function createEditorCommandController(options) {
         console.warn("Chemical clipboard interchange was not readable", error);
       }
     }
+    // Match only the counts line in the fourth row. A blank title is significant.
+    // The engine validates the full connection table before changing the drawing.
+    const block = payload.sdf || payload.text;
+    if (typeof block === "string" && state.editorEngine.pasteSdf
+      && /^(?:[^\r\n]*\r?\n){3}[ \t]*\d{1,6}[ \t]+\d+[^\r\n]*\bV[23]000[ \t]*(?:\r?\n|$)/i.test(block)) {
+      try {
+        const result = await executeDocumentCommand(command, () => state.editorEngine.pasteSdf(block));
+        return (result?.changed ?? result) ? result : false;
+      } catch (error) {
+        options.transientNotificationHost?.show?.(
+          `MOL/SDF paste failed: ${error instanceof Error ? error.message : String(error)}`,
+          { error: true, duration: 3600 },
+        );
+        return false;
+      }
+    }
     if (payload.imageDataBase64 && payload.imageMimeType && options.insertClipboardImage) {
       return options.insertClipboardImage({
         fileName: "Clipboard image",
@@ -140,34 +183,27 @@ export function createEditorCommandController(options) {
   }
 
   async function pasteFromSystemClipboard(eventPayload = null) {
-    try {
-      if (eventPayload) {
-        portableClipboardPayload = eventPayload;
-        const changed = await pasteStructuredPayload(eventPayload, "browser");
-        if (changed?.changed ?? changed) {
-          return changed;
+    let payload = eventPayload;
+    let source = "browser";
+    if (!eventPayload) {
+      try {
+        if (options.desktopFileHost?.available) {
+          source = "native";
+          payload = await options.desktopFileHost.readClipboard();
+        } else if (navigator.clipboard?.readText) {
+          source = "browser-text";
+          payload = { text: await navigator.clipboard.readText() };
+        } else {
+          return null;
         }
+      } catch (error) {
+        console.warn("Failed to read system clipboard", error);
+        return null;
       }
-      if (options.desktopFileHost?.available) {
-        const changed = await pasteStructuredPayload(
-          await options.desktopFileHost.readClipboard(),
-          "native",
-        );
-        if (changed?.changed ?? changed) {
-          return changed;
-        }
-      } else if (!eventPayload && navigator.clipboard?.readText) {
-        const text = await navigator.clipboard.readText();
-        const changed = await pasteStructuredPayload({ text }, "browser-text");
-        if (changed?.changed ?? changed) {
-          return changed;
-        }
-      }
-      return pasteStructuredPayload(portableClipboardPayload, "portable");
-    } catch (error) {
-      console.warn("Failed to read system clipboard", error);
-      return pasteStructuredPayload(portableClipboardPayload, "portable");
     }
+    const result = await pasteStructuredPayload(payload, source);
+    if (eventPayload && (result?.changed ?? result)) portableClipboardPayload = eventPayload;
+    return result;
   }
 
   async function executeDocumentCommand(command, apply, executeOptions = {}) {
@@ -217,32 +253,69 @@ export function createEditorCommandController(options) {
       options.refreshCommandAvailability();
       return changed;
     } else if (command === "cut") {
-      const fragmentJson = await state.editorEngine.clipboardSelectionJson?.() || null;
-      const documentJson = await state.editorEngine.clipboardDocumentJson?.() || null;
-      changed = await executeDocumentCommand("cut-selection", () => state.editorEngine.cutSelection?.());
-      if (commandChanged(changed)) {
-        await writeClipboardFromSelection(fragmentJson, documentJson);
+      const engine = state.editorEngine;
+      const fragmentJson = await engine.clipboardSelectionJson?.() || null;
+      const documentJson = await engine.clipboardDocumentJson?.() || null;
+      if ((!fragmentJson && !documentJson) || options.state().editorEngine !== engine) {
+        return false;
       }
+      if (!await writeClipboardFromSelection(fragmentJson, documentJson)) {
+        options.transientNotificationHost?.show?.("Could not cut the selection. Clipboard access is unavailable.", { error: true, duration: 3600 });
+        return false;
+      }
+      // Native publication may wait on another application. Keep the
+      // original objects if the user changed the document or selection.
+      if (options.state().editorEngine !== engine) return false;
+      const sameSelection = fragmentJson
+        ? await engine.clipboardSelectionJson?.() === fragmentJson
+        : await engine.clipboardDocumentJson?.() === documentJson;
+      if (options.state().editorEngine !== engine || !sameSelection) return false;
+      changed = await executeDocumentCommand("cut-selection", () => engine.cutSelection?.());
     } else if (command === "paste") {
       changed = await pasteFromSystemClipboard(commandPayload?.clipboardPayload || null);
-      if (!commandChanged(changed)) {
-        changed = await executeDocumentCommand(
-          {
-            type: "paste-clipboard",
-            payload: { source: "internal" },
-          },
-          () => state.editorEngine.pasteClipboard?.(),
-        );
+      // An accessible system clipboard is authoritative, even when its
+      // contents have no supported format. Use the local clipboard only
+      // when access to the system clipboard was unavailable.
+      if (changed === null) {
+        changed = await pasteStructuredPayload(portableClipboardPayload, "portable");
+        if (!commandChanged(changed)) {
+          changed = await executeDocumentCommand(
+            { type: "paste-clipboard", payload: { source: "internal" } },
+            () => state.editorEngine.pasteClipboard?.(),
+          );
+        }
       }
+    } else if (command === "duplicate-selection") {
+      changed = await executeDocumentCommand(
+        "duplicate-selection",
+        options.commandEngine?.executeEngineCommand ? undefined : async () => {
+          const raw = await state.editorEngine.executeCommandJson(JSON.stringify({ type: command }));
+          return (typeof raw === "string" ? JSON.parse(raw) : raw)?.changed;
+        },
+      );
     } else if (command === "delete") {
       changed = await executeDocumentCommand("delete-selection", () => state.editorEngine.deleteSelection());
-    } else if (command === "select-all") {
+    } else if (["select-all", "select-by-type", "invert-selection"].includes(command)) {
       await options.activateEditorTool("select");
-      changed = { changed: !!(await state.editorEngine.selectAll?.()) };
+      if (command !== "select-all") {
+        const raw = await state.editorEngine.executeCommandJson(JSON.stringify({
+          type: command, ...(command === "select-by-type" ? { kind: commandPayload.kind } : {}),
+        }));
+        const result = typeof raw === "string" ? JSON.parse(raw) : raw;
+        changed = { changed: !!result?.output?.selectionChanged };
+      } else {
+        changed = { changed: !!(await state.editorEngine.selectAll?.()) };
+      }
       options.invalidateEditorEngineReadCache?.();
       options.renderEditorOverlay();
       options.refreshCommandAvailability();
       return changed.changed;
+    } else if (command === "nudge-selection") {
+      const { command: nudge } = commandPayload;
+      changed = await executeDocumentCommand(
+        { type: "move-selection", payload: { command: nudge } },
+        () => state.editorEngine.applySelectionArrangeCommand?.(nudge),
+      );
     } else if (command === "group-selection") {
       changed = await executeDocumentCommand("group-selection", () => state.editorEngine.groupSelection?.());
     } else if (command === "ungroup-selection") {
@@ -272,6 +345,7 @@ export function createEditorCommandController(options) {
       options.renderEditorOverlay();
       options.refreshCommandAvailability();
     }
+    if (command === "paste" && commandPayload?.requireChange) return commandChanged(changed);
     return true;
   }
 

@@ -147,7 +147,9 @@ export function createAppWindowLifecycleHost(options) {
       saveActiveDocumentTabState();
       renderDocumentTabs();
       syncWindowTitle();
-      return true;
+      // A successful export can still omit drawing content. Only close
+      // after the editable document itself has been saved.
+      return !documentTabIsDirty(target);
     } catch (error) {
       if (isAbortError(error)) {
         return false;
@@ -158,32 +160,54 @@ export function createAppWindowLifecycleHost(options) {
     }
   }
 
-  async function confirmUnsavedChangesForTab(tab) {
+  // A decision applies only to the document version the user reviewed.
+  function captureDiscard(tab) {
+    const engine = tab.editorEngine;
+    const path = tab.currentFilePath;
+    const revision = engine?.revision?.();
+    return () => tab.editorEngine === engine && tab.currentFilePath === path &&
+      engine?.revision?.() === revision &&
+      (tab.id !== documentTabRuntime.activeDocumentTabId || !activeTextEditorIsDirty());
+  }
+
+  async function confirmUnsavedChangesForTab(tab, discards) {
     await prepareDocumentTabForDirtyCheck(tab);
     const freshTab = documentTabs.find((entry) => entry.id === tab?.id) || tab;
     if (!documentTabIsDirty(freshTab)) {
       return true;
     }
+    const stillCurrent = captureDiscard(freshTab);
     const decision = await dialogs.showUnsavedChangesDialog(freshTab?.title || "Untitled");
     if (decision === UNSAVED_CLOSE_DECISION.CANCEL) {
       return false;
     }
     if (decision === UNSAVED_CLOSE_DECISION.DISCARD) {
-      await discardRecoveryJournalForTab(freshTab);
+      if (!stillCurrent()) return false;
+      if (discards) discards.set(freshTab, stillCurrent);
+      else await discardRecoveryJournalForTab(freshTab);
       return true;
     }
     return saveDocumentTabBeforeClose(freshTab);
   }
 
-  async function confirmCloseDocumentTab(tabId) {
+  async function confirmCloseDocumentTab(tabId, pending) {
     const tab = documentTabs.find((entry) => entry.id === tabId);
     if (!tab) {
       return true;
     }
-    return confirmUnsavedChangesForTab(tab);
+    if (!pending) return confirmUnsavedChangesForTab(tab);
+    const discards = new Map();
+    if (!await confirmUnsavedChangesForTab(tab, discards)) return false;
+    pending.afterSync = async () => {
+      if (!discards.has(tab)) return !documentTabIsDirty(tab);
+      if (!discards.get(tab)()) return false;
+      await discardRecoveryJournalForTab(tab);
+      return true;
+    };
+    return true;
   }
 
-  async function confirmCloseAllDocumentTabs() {
+  async function confirmCloseAllDocumentTabs(discards = new Map()) {
     const active = activeDocumentTab();
     const orderedTabs = [
       ...(active ? [active] : []),
@@ -193,7 +217,7 @@ export function createAppWindowLifecycleHost(options) {
       if (!documentTabs.some((entry) => entry.id === tab.id)) {
         continue;
       }
-      if (!await confirmUnsavedChangesForTab(tab)) {
+      if (!await confirmUnsavedChangesForTab(tab, discards)) {
         return false;
       }
     }
@@ -206,12 +230,25 @@ export function createAppWindowLifecycleHost(options) {
     }
     windowCloseGuardInProgress = true;
     try {
-      if (!await confirmCloseAllDocumentTabs()) {
+      const discards = new Map();
+      if (!await confirmCloseAllDocumentTabs(discards)) {
         return false;
       }
       await autoSaveAllOleEditDocumentTabs();
-      forceWindowClose = true;
+      // No journal is removed while another tab or Office can veto closing.
+      const ready = () => documentTabs.every(tab =>
+        discards.has(tab) ? discards.get(tab)() : !documentTabIsDirty(tab));
+      if (!ready()) return false;
+      const restore = [];
       try {
+        for (const [tab, valid] of discards) {
+          if (!documentTabs.includes(tab)) continue;
+          if (!valid()) throw new Error("The document changed. Please close again.");
+          const undo = await discardRecoveryJournalForTab(tab);
+          if (typeof undo === "function") restore.push(undo);
+        }
+        if (!ready()) throw new Error("The document changed. Please close again.");
+        forceWindowClose = true;
         if (desktopFileHost?.destroyWindow) {
           await desktopFileHost.destroyWindow();
         } else if (desktopFileHost?.closeWindow) {
@@ -220,6 +257,11 @@ export function createAppWindowLifecycleHost(options) {
           window.close();
         }
       } catch (error) {
+        for (const undo of restore.reverse()) {
+          try { await undo(); } catch (restoreError) {
+            console.error("Recovery journal restore failed", restoreError);
+          }
+        }
         console.error("Window close failed", error);
         window.alert?.(`Close failed: ${error.message || error}`);
         return false;

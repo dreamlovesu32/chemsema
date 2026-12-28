@@ -1,14 +1,14 @@
+import { chooseRecoverySession } from "./recovery_chooser.js";
 import {
   applyChemSemaDocumentPatch,
   canonicalChemSemaDocumentForSave,
-  inflateChemSemaDocument,
   parseEngineJson,
   primitivesForObject,
   renderBoundsFromEngine,
   renderListFromEngine,
   setChemSemaRuntimeRevision,
 } from "./engine_bridge.js";
-import { createDocumentRecoveryManager, discardDocumentRecovery, recoveryDocumentKey } from "./document_recovery.js";
+import { createDocumentRecoveryManager, recoverLoadedDocument, recoveryDocumentKey } from "./document_recovery.js";
 import { DurableRecoveryJournalStore, IndexedDbRecoveryJournalStore } from "./recovery_journal.js";
 import { createAppDomRefs } from "./app_dom.js";
 import { registerChemSemaDebug } from "./app_debug.js";
@@ -38,6 +38,7 @@ import { createDesktopFileHost, normalizeDesktopPath } from "./desktop_file_host
 import { createEngineHost } from "./engine_host.js?v=20260808-history-sync-1";
 import { bindEditorControls, openColorDialog } from "./editor_bindings.js?v=20260726-biology-assisted-rail";
 import { createDocumentFlow } from "./document_flow.js";
+import { createDocumentPrintPreview } from "./document_print_preview.js";
 import { createBrowserDocumentTabs } from "./browser_document_tabs.js";
 import { createDocumentTabInteractions } from "./document_tab_interactions.js";
 import { createDocumentTabStateHost } from "./document_tab_state_host.js";
@@ -157,8 +158,8 @@ const documentRecoveryManager = createDocumentRecoveryManager(
   new DurableRecoveryJournalStore(desktopFileHost, new IndexedDbRecoveryJournalStore()),
 );
 
-function currentRecoveryDocumentKey(documentData = state.currentDocument, filePath = state.currentFilePath, fileName = state.currentFileName) {
-  return recoveryDocumentKey(documentData, filePath, fileName);
+function currentRecoveryDocumentKey(documentData = state.currentDocument, filePath = state.currentFilePath, fileName = state.currentFileName, engine = state.editorEngine) {
+  return recoveryDocumentKey(documentData, filePath, fileName, engine);
 }
 const colorHost = createColorHost({
   getPalette: (initialColor, customColors = []) => (
@@ -171,6 +172,22 @@ const colorHost = createColorHost({
 const commandEngine = createEditorCommandEngine({
   engine: () => state.editorEngine,
   syncDocumentFromEngine,
+  commitDeferredPatch: async (patch, engine) => {
+    const current = state.currentDocument;
+    if (!current || state.editorEngine !== engine || current.__runtimeRevision !== patch.beforeRevision) return;
+    const key = currentRecoveryDocumentKey();
+    // Publish the new revision before yielding to storage. A second fast
+    // pointer-up must see the next base even when IndexedDB is still busy.
+    const base = canonicalChemSemaDocumentForSave(current);
+    const pending = key && documentRecoveryManager.append(key, {
+      ...base,
+      document: { ...base.document },
+      resources: { ...base.resources },
+      styles: { ...base.styles },
+    }, patch);
+    applyChemSemaDocumentPatch(current, patch);
+    await pending;
+  },
   beforeDocumentPatchApplied: async (patch) => {
     const documentKey = currentRecoveryDocumentKey();
     if (!documentKey || !state.currentDocument) return;
@@ -221,8 +238,36 @@ const smilesDialogHost = createSmilesDialogHost({
   commandEngine,
   onApply: async (result) => {
     renderDocumentChange(result);
+    editorViewportHost.revealInsertedStructure(editorDocumentRenderer.createdStructureElements(result));
   },
 });
+async function pasteSpecial(command, point = currentViewportCenterWorld()) {
+  const documentAtStart = state.currentDocument;
+  const engineAtStart = state.editorEngine;
+  if (!point || !documentAtStart || !engineAtStart || !isEditingRustDocument()) return false;
+  const isCurrent = () => state.editorEngine === engineAtStart && state.currentDocument === documentAtStart;
+  const notify = (message) => transientNotificationHost.show(message, { error: true, duration: 3600 });
+  const readText = async () => {
+    if (desktopFileHost?.available) return (await desktopFileHost.readClipboard())?.text;
+    if (!navigator.clipboard?.readText) throw new Error("Clipboard unavailable. Paste the text manually.");
+    return navigator.clipboard.readText();
+  };
+  if (command === "paste-smiles") {
+    return smilesDialogHost.paste(point, { readText, isCurrent, notify });
+  }
+  if (command !== "paste-structure-text") return false;
+  try {
+    const text = await readText();
+    if (!isCurrent()) return false;
+    const changed = await editorCommandController.runEditorCommand("paste", { clipboardPayload: { text }, requireChange: true });
+    if (!changed && isCurrent()) notify("Copy MOL, SDF or CDXML text first.");
+    return !!changed;
+  } catch (error) {
+    if (isCurrent()) notify(error?.message || "Unable to paste structure text.");
+    return false;
+  }
+}
+
 const tableDialogHost = createTableDialogHost({
   root: document.body,
   engine: () => state.editorEngine,
@@ -332,6 +377,11 @@ const {
   imageFileInput,
   textEditorLayer,
 } = createAppDomRefs();
+// Browser file handoff can fall back to in-page tabs. Keep the tab list
+// outside the hidden native window controls in that case.
+if (!desktopFileHost?.available && documentTabsRoot && desktopTitlebar) {
+  desktopTitlebar.before(documentTabsRoot);
+}
 const runtimeGate = createRuntimeGate();
 const documentLayoutHost = createDocumentLayoutHost({
   root: document.body,
@@ -344,6 +394,8 @@ const documentLayoutHost = createDocumentLayoutHost({
   syncDocumentFromEngine,
   renderDocument: (...args) => renderDocument(...args),
   setZoomPercent: (...args) => setZoomPercent(...args),
+  exportPdf: () => saveCurrentDocumentPdf(),
+  printPreview: (trigger) => openDocumentPrintPreview(trigger),
   transientNotificationHost,
 });
 let canvasContextMenuHost = null;
@@ -456,6 +508,11 @@ toggleTexts?.addEventListener("change", () => renderDocument());
 const documentTabs = [];
 let activeDocumentTabId = null;
 let activeTextEditor = null;
+function setActiveTextEditor(editor) {
+  if (editor !== activeTextEditor) activeTextEditor?.draftHistory?.free();
+  activeTextEditor = editor;
+  editorStateRuntimeHost?.refreshTextHistoryButtons();
+}
 let pendingImageInsertWorldPoint = null;
 let documentTabInteractions = null;
 let documentTabStateHost = null;
@@ -639,7 +696,7 @@ documentTabStateHost = createDocumentTabStateHost({
   getActiveDocumentTabId: () => activeDocumentTabId,
   setActiveDocumentTabId: (value) => { activeDocumentTabId = value; },
   getActiveTextEditor: () => activeTextEditor,
-  setActiveTextEditor: (value) => { activeTextEditor = value; },
+  setActiveTextEditor,
   setActiveSelectionGesture: (value) => { activeSelectionGesture = value; },
   getDocumentTabInteractions: () => documentTabInteractions,
   textEditorLayer,
@@ -719,10 +776,12 @@ const appWindowLifecycleHost = createAppWindowLifecycleHost({
   syncWindowTitle,
   refreshCommandAvailability,
   activateDocumentTab,
-  saveCurrentDocument: (...args) => saveCurrentDocument(...args),
+  saveCurrentDocument: () => documentFlow.saveCurrentDocumentForClose(),
   isAbortError: (...args) => isAbortError(...args),
   autoSaveAllOleEditDocumentTabs,
-  discardRecoveryJournalForTab: (tab) => discardDocumentRecovery(documentRecoveryManager, tab),
+  discardRecoveryJournalForTab: (tab) => documentRecoveryManager.discardForClose(
+    recoveryDocumentKey(tab.currentDocument, tab.currentFilePath, tab.currentFileName, tab.editorEngine),
+  ),
   uiActions,
 });
 
@@ -1073,6 +1132,16 @@ function currentSelectedContentHitContainsPoint(point) {
     return false;
   }
   const hit = parseEngineJson(state.editorEngine?.contextHitTestJson?.(point.x, point.y) || "null", null);
+  if (hit?.selected === true && hit.objectType === "image") {
+    // The image's hit area overlaps its painted resize handles. A press on
+    // the handle itself must bypass the selection-move shortcut.
+    const handle = selectionResizeHandleHit(point);
+    if (handle
+      && Math.abs(point.x - handle.x) <= handle.size * 0.5
+      && Math.abs(point.y - handle.y) <= handle.size * 0.5) {
+      return false;
+    }
+  }
   return hit?.selected === true;
 }
 
@@ -1315,11 +1384,17 @@ const editorCommandController = createEditorCommandController({
   refreshCommandAvailability,
   activateEditorTool,
   commandEngine,
-  insertClipboardImage: (image) => insertImagePayload(image, null, 0, "clipboard"),
+  transientNotificationHost,
+  insertClipboardImage: (image) => imageImportHost.insertImagePayload(image, null, 0, "clipboard"),
 });
 const writeNativeClipboardFromSelection = (...args) => editorCommandController.writeNativeClipboardFromSelection(...args);
 const pasteFromNativeClipboard = (...args) => editorCommandController.pasteFromNativeClipboard(...args);
-const runEditorCommand = (...args) => editorCommandController.runEditorCommand(...args);
+function runEditorCommand(command, ...args) {
+  if (activeTextEditor && ["undo", "redo", "cut", "copy", "paste", "delete"].includes(command)) {
+    return textEditorController.runTextCommand(command);
+  }
+  return editorCommandController.runEditorCommand(command, ...args);
+}
 
 canvasContextMenuHost = createCanvasContextMenuHost({
   state: () => state,
@@ -1334,6 +1409,7 @@ canvasContextMenuHost = createCanvasContextMenuHost({
   annotationDialogHost,
   logicalObjectsDialogHost,
   smilesDialogHost,
+  pasteSpecial,
   tableDialogHost,
   plasmidMapDialogHost,
   bioShapeDialogHost,
@@ -1532,6 +1608,7 @@ function scheduleDeferredDocumentSync() {
 }
 
 editorStateRuntimeHost = createEditorStateRuntimeHost({
+  getDraftHistory: () => activeTextEditor?.draftHistory,
   state,
   editorState,
   document,
@@ -1973,10 +2050,11 @@ function nearestOffsetOnLine(...args) { return textEditorLayoutHost.nearestOffse
 function editorOffsetFromPointerEvent(...args) { return textEditorLayoutHost.editorOffsetFromPointerEvent(...args); }
 
 textEditorController = createTextEditorController({
+  renderSecondaryToolbar,
+  refreshTextHistoryButtons: () => editorStateRuntimeHost.refreshTextHistoryButtons(),
+  notifyClipboardError: () => transientNotificationHost.show("Clipboard unavailable. Try the keyboard shortcut.", { error: true }),
   getActiveEditor: () => activeTextEditor,
-  setActiveEditor: (editor) => {
-    activeTextEditor = editor;
-  },
+  setActiveEditor: setActiveTextEditor,
   textEditorLayer,
   editorState,
   textLength,
@@ -2104,7 +2182,7 @@ function handleTextEditorKeyDown(event) {
 
 textEditCommitHost = createTextEditCommitHost({
   getActiveTextEditor: () => activeTextEditor,
-  setActiveTextEditor: (value) => { activeTextEditor = value; },
+  setActiveTextEditor,
   textEditorLayer,
   commandResultForTextEditorTarget,
   window,
@@ -2131,6 +2209,9 @@ function cssColorToHex(...args) { return textEditCommitHost.cssColorToHex(...arg
 function applySelectionColor(...args) { return textEditCommitHost.applySelectionColor(...args); }
 
 const documentFlow = createDocumentFlow({
+  activeDocumentTab,
+  activeTextEditorIsDirty,
+  notifySave: (message) => transientNotificationHost.show(message, { duration: 5000 }),
   state,
   engineHost,
   desktopFileHost,
@@ -2157,29 +2238,32 @@ const documentFlow = createDocumentFlow({
   visibleWorldRect,
   markCurrentDocumentSaved,
   markCurrentDocumentRecovered,
-  recoverDocument: async (documentData, fileName, filePath) => {
-    const documentKey = currentRecoveryDocumentKey(documentData, filePath, fileName);
-    const recovery = await documentRecoveryManager.recover(documentKey, documentData);
+  openRecoveryFile,
+  recoverDocument: async (documentData, fileName, filePath, engine) => {
+    const documentKey = currentRecoveryDocumentKey(documentData, filePath, fileName, engine);
+    const sessions = !filePath && fileName ? {
+      prefix: recoveryDocumentKey(documentData, null, fileName),
+      key: recoveryDocumentKey(documentData) || "name:" + fileName.trim().toLowerCase(),
+      choose: entries => chooseRecoverySession(fileName, entries),
+    } : null;
+    const recovery = await recoverLoadedDocument(documentRecoveryManager, documentKey, engine, sessions);
     if (recovery.baseMismatch) {
       console.warn("[chemsema] recovery journal belongs to a different base snapshot", { documentKey });
+      if (filePath) {
+        window.alert("The recovery file belongs to an earlier drawing. It has been preserved. Open the .journal file separately to recover a copy.");
+      }
       return null;
     }
-    if (!recovery.patches.length) return null;
-    const inflated = inflateChemSemaDocument(structuredClone(documentData));
-    setChemSemaRuntimeRevision(inflated, Number(recovery.patches[0].beforeRevision) || 0);
-    for (const patch of recovery.patches) {
-      if (!applyChemSemaDocumentPatch(inflated, patch)) {
-        throw new Error(`Recovery patch revision gap at ${patch.beforeRevision} -> ${patch.revision}.`);
-      }
-    }
-    return {
-      document: canonicalChemSemaDocumentForSave(inflated),
-      recovered: true,
-      patchCount: recovery.patches.length,
-      ignoredTruncatedTail: recovery.ignoredTruncatedTail,
-    };
+    return recovery;
   },
-  compactRecoveryJournal: () => documentRecoveryManager.compact(currentRecoveryDocumentKey()),
+  currentRecoveryDocumentKey,
+  compactRecoveryJournal: (key) => {
+    if (documentTabs.some(tab => tab.id !== activeDocumentTabId &&
+        recoveryDocumentKey(tab.currentDocument, tab.currentFilePath, tab.currentFileName, tab.editorEngine) === key)) {
+      return false;
+    }
+    return documentRecoveryManager.compact(key);
+  },
   currentDocumentIsDirty,
   markCurrentDocumentOfficeSynced,
   traceEvent: (event, detail = null) => desktopFileHost?.traceEvent?.(event, detail),
@@ -2206,6 +2290,7 @@ const {
   saveCurrentDocumentSvg,
   updateDocumentMeta,
 } = documentFlow;
+const openDocumentPrintPreview = createDocumentPrintPreview(documentFlow.currentDocumentPrintPages);
 
 let viewportHydrationTimer = null;
 let viewportHydration = Promise.resolve();
@@ -2238,12 +2323,13 @@ const browserDocumentTabs = createBrowserDocumentTabs({
   loadJsonDocumentIntoEditor,
   currentDocumentRevision,
   refreshCommandAvailability,
-  setZoomPercent,
   renderDocumentTabs,
   loadCdxDocumentIntoEditor,
   openDocumentText,
+  openRecoveryFile,
   activeDocumentTabIsBlankUntitled,
   currentDocumentIsDirty,
+  documentTabIsDirty,
   createDocumentTab,
   restoreDocumentTabState,
   resetEditorEngine,
@@ -2353,6 +2439,7 @@ bindEditorControls({
   documentStyleMenu,
   confirmApplyDocumentStylePreset,
   getActiveTextEditor: () => activeTextEditor,
+  cancelActivePointerGesture: editorPointerController.cancelActivePointerGesture,
   clearActiveSelectionGesture: () => { activeSelectionGesture = null; },
   newDocumentTab,
   chooseAndOpenDocumentTab,
@@ -2368,6 +2455,9 @@ bindEditorControls({
     editorState.textFontSize = ptToCssPx(fontSize);
   },
   isEditingRustDocument,
+  currentSelectionItemCount,
+  pasteSpecial,
+  copySmiles: () => canvasContextMenuHost.copyChemicalAnalysis("smiles"),
   syncEngineToolState,
   syncDocumentFromEngine,
   renderDocument,
@@ -2384,6 +2474,7 @@ bindEditorControls({
   saveCurrentDocumentEmf,
   saveCurrentDocumentPdf,
   saveCurrentDocumentSvg,
+  openDocumentPrintPreview,
   isAbortError,
   activateEditorTool,
   switchToolRailMode,
@@ -2429,8 +2520,18 @@ canvasPointerShield.addEventListener("pointermove", editorPointerController.hand
 canvasPointerShield.addEventListener("pointerup", editorPointerController.handleEditorPointerUp);
 canvasPointerShield.addEventListener("pointercancel", editorPointerController.handleEditorPointerCancel);
 viewerSvg?.addEventListener("dblclick", editorPointerController.handleEditorDoubleClick);
-viewerSvg?.addEventListener("pointercancel", uiActions.listener("editor.pointer-cancel", async () => {
-  await editorPointerController.handleEditorPointerCancel();
+viewerSvg?.addEventListener("pointercancel", uiActions.listener("editor.pointer-cancel", async (event) => {
+  await editorPointerController.handleEditorPointerCancel(event);
+}));
+window.addEventListener("blur", uiActions.listener("editor.window-blur", () =>
+  editorPointerController.cancelActivePointerGesture()));
+document.addEventListener("visibilitychange", uiActions.listener("editor.visibility", () => {
+  if (document.hidden) return editorPointerController.cancelActivePointerGesture();
+}));
+window.addEventListener("lostpointercapture", uiActions.listener("editor.capture-lost", (event) => {
+  if (event.target === canvasPointerShield || viewerContainer?.contains(event.target)) {
+    return editorPointerController.cancelActivePointerGesture(event.pointerId);
+  }
 }));
 window.addEventListener("pointerup", () => {
   queueMicrotask(() => {
@@ -2475,12 +2576,104 @@ window.addEventListener("resize", () => {
 
 watchDisplayMetrics();
 
+async function openRecoveredDrawing(data) {
+  const engine = await openGeneratedDocumentTab(data, "Recovered draft");
+  const centerWorld = fitView();
+  const zoom = Number(data.document?.layout?.magnificationPercent);
+  if (zoom > 0 || getZoomPercent() > 100) {
+    setZoomPercent(zoom > 0 ? zoom : 100, { exact: true, centerWorld });
+  }
+  markCurrentDocumentRecovered();
+  saveActiveDocumentTabState();
+  return engine;
+}
+
+async function openRecoveryFile(text) {
+  const result = await documentRecoveryManager.importJournal(text, openRecoveredDrawing);
+  if (result.ignoredTruncatedTail) {
+    window.alert("The last edit was incomplete. Only verified edits have been recovered.");
+  }
+}
+
+function installDraftRecovery() {
+  const anchor = document.querySelector('button[data-command="open"]');
+  if (!anchor) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "recover-drafts";
+  button.textContent = "Recover drafts";
+  button.style.display = "none";
+  anchor.after(button);
+
+  async function refresh() {
+    try {
+      const keys = await documentRecoveryManager.availableDraftKeys();
+      button.style.display = keys.length ? "" : "none";
+    } catch (error) {
+      console.warn("Cannot check for unsaved drafts", error);
+    }
+  }
+
+  async function readBlank() {
+    const engine = engineHost.createEngineSession();
+    try {
+      await engine.ready?.();
+      return canonicalChemSemaDocumentForSave(JSON.parse(await engine.documentJson()));
+    } finally {
+      await engine.free?.();
+    }
+  }
+
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const entries = await documentRecoveryManager.listDrafts(readBlank);
+      if (!entries.length) {
+        window.alert("No drafts available. Open or unreadable drafts have been left untouched.");
+        return;
+      }
+      const discard = globalThis.navigator?.locks
+        ? index => documentRecoveryManager.discardDraft(entries[index])
+        : null;
+      const index = await chooseRecoverySession(null, entries, discard);
+      if (index !== null) {
+        await documentRecoveryManager.restoreDraft(entries[index], openRecoveredDrawing);
+      }
+    } catch (error) {
+      window.alert("Cannot recover draft. " + error.message);
+    } finally {
+      button.disabled = false;
+      await refresh();
+    }
+  });
+  window.addEventListener("focus", refresh);
+  void refresh();
+}
+
+let detachedStartupDocument = null;
 try {
   await appRuntimeReady;
-  await loadInitialDocumentTabs();
+  detachedStartupDocument = await loadInitialDocumentTabs();
   runtimeGate.ready();
+  if (detachedStartupDocument) {
+    // The startup gate hides the editor until loading finishes. Center the
+    // drawing after the new viewport has real scroll dimensions.
+    const centerWorld = fitView();
+    const zoom = Number(detachedStartupDocument.zoomPercent);
+    if (Number.isFinite(zoom) && zoom > 0) {
+      setZoomPercent(zoom, { exact: true, centerWorld });
+    }
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    saveActiveDocumentTabState();
+    await desktopFileHost.finishDetachedDocument(true);
+  }
+  installDraftRecovery();
+  void templateLibraryHost.initializeAvailability();
   resolveAppInitialDocumentReady?.();
 } catch (error) {
+  if (detachedStartupDocument) {
+    await desktopFileHost.finishDetachedDocument(false).catch(() => {});
+  }
   runtimeGate.failed(error);
   resolveAppInitialDocumentReady?.();
   viewerTitle.textContent = "Runtime load failed";

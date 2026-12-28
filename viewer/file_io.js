@@ -7,6 +7,7 @@ export const CHEMSEMA_COMPRESSED_EXTENSION = ".ccjz";
 export const CHEMSEMA_TEXT_MIME = "application/vnd.chemsema+json";
 export const CHEMSEMA_COMPRESSED_MIME = CCJZ_MIMETYPE;
 export const CHEMDRAW_CDX_MIME = "chemical/x-cdx";
+export const MDL_MOL_MIME = "chemical/x-mdl-molfile";
 export const MDL_SDF_MIME = "chemical/x-mdl-sdfile";
 
 export function documentTitleForFileName(documentData) {
@@ -18,9 +19,9 @@ export function documentTitleForFileName(documentData) {
   return `${safeTitle || "chemsema-document"}${CHEMSEMA_COMPRESSED_EXTENSION}`;
 }
 
-export function saveFormatFromFileName(fileName) {
+export function saveFormatFromFileName(fileName, { rejectUnknownExtension = false } = {}) {
   const lowerName = String(fileName || "").toLowerCase();
-  if (lowerName.endsWith(CHEMSEMA_TEXT_EXTENSION)) {
+  if (lowerName.endsWith(CHEMSEMA_TEXT_EXTENSION) || lowerName.endsWith(".json")) {
     return "ccjs";
   }
   if (lowerName.endsWith(CHEMSEMA_COMPRESSED_EXTENSION)) {
@@ -35,8 +36,13 @@ export function saveFormatFromFileName(fileName) {
   if (lowerName.endsWith(".cdx")) {
     return "cdx";
   }
+  if (lowerName.endsWith(".mol")) return "mol";
   if (lowerName.endsWith(".sdf") || lowerName.endsWith(".sd")) {
     return "sdf";
+  }
+  const extension = lowerName.match(/\.[^./\\]*$/)?.[0];
+  if (rejectUnknownExtension && extension) {
+    throw new Error("Unsupported document extension '" + extension + "'. Choose CCJZ, CCJS, CDXML, CDX, MOL, SDF, or SVG.");
   }
   return "ccjz";
 }
@@ -47,6 +53,7 @@ export function baseNameWithoutDocumentExtension(fileName) {
     .replace(/\.ccjs$/i, "")
     .replace(/\.cdxml$/i, "")
     .replace(/\.cdx$/i, "")
+    .replace(/\.mol$/i, "")
     .replace(/\.sdf$/i, "")
     .replace(/\.sd$/i, "")
     .replace(/\.svg$/i, "");
@@ -77,6 +84,7 @@ export function looksLikeCdxFile(file, bytes = null) {
 export function looksLikeSdfFile(file, text = "") {
   const name = (file?.name || "").toLowerCase();
   const type = (file?.type || "").toLowerCase();
+  if (name.endsWith(".mol") || type === MDL_MOL_MIME) return true;
   if (name.endsWith(".sdf") || name.endsWith(".sd") || type.includes("mdl-sdfile") || type.includes("sdf")) {
     return true;
   }
@@ -108,7 +116,7 @@ export function openChemSemaViewportSession(blob, options = {}) {
 
 export function chemsemaOpenAcceptTypes() {
   return [{
-    description: "ChemSema, ChemDraw, or SDF",
+    description: "ChemSema, ChemDraw, MOL, or SDF",
     accept: {
       [CHEMSEMA_COMPRESSED_MIME]: [CHEMSEMA_COMPRESSED_EXTENSION],
       [CHEMSEMA_TEXT_MIME]: [CHEMSEMA_TEXT_EXTENSION],
@@ -120,10 +128,14 @@ export function chemsemaOpenAcceptTypes() {
       [CHEMDRAW_CDX_MIME]: [".cdx"],
       "application/x-cdx": [".cdx"],
       "application/vnd.cambridgesoft.cdx": [".cdx"],
+      [MDL_MOL_MIME]: [".mol"],
       [MDL_SDF_MIME]: [".sdf", ".sd"],
       "chemical/x-mdl-sdfile": [".sdf", ".sd"],
       "chemical/x-sdf": [".sdf", ".sd"],
     },
+  }, {
+    description: "ChemSema recovery file",
+    accept: { "application/x-chemsema-journal": [".journal"] },
   }];
 }
 
@@ -133,6 +145,7 @@ export function chemsemaOpenAcceptString() {
     CHEMSEMA_TEXT_EXTENSION,
     ".cdxml",
     ".cdx",
+    ".journal",
     CHEMSEMA_COMPRESSED_MIME,
     CHEMSEMA_TEXT_MIME,
     "text/xml",
@@ -143,6 +156,8 @@ export function chemsemaOpenAcceptString() {
     CHEMDRAW_CDX_MIME,
     "application/x-cdx",
     "application/vnd.cambridgesoft.cdx",
+    ".mol",
+    MDL_MOL_MIME,
     ".sdf",
     ".sd",
     MDL_SDF_MIME,

@@ -103,14 +103,18 @@ export function applyChemSemaDocumentPatch(document, patch) {
     entity.children = (record.childIds || []).map((id) => objectMap.get(id)).filter(Boolean);
   }
 
-  const removeMembership = (objects, ids) => (objects || [])
-    .filter((object) => !ids.has(object?.id))
-    .map((object) => {
-      object.children = removeMembership(object.children, ids);
+  // A resource-only update does not carry a new stacking order. Replace
+  // objects in their current slots unless the patch moves them to a new parent.
+  const destinations = new Map((patch.upsertEntities || [])
+    .map(record => [record.entity.id, record.parentId ?? null]));
+  const reconcile = (objects, parent = null) => (objects || [])
+    .filter(({ id }) => !deleted.has(id) && (!destinations.has(id) || destinations.get(id) === parent))
+    .map(({ id }) => {
+      const object = objectMap.get(id);
+      object.children = reconcile(object.children, id);
       return object;
     });
-  const movedIds = new Set((patch.upsertEntities || []).map((record) => record?.entity?.id).filter(Boolean));
-  let roots = removeMembership(document.objects, new Set([...deleted, ...movedIds]));
+  let roots = reconcile(document.objects);
   for (const record of patch.upsertEntities || []) {
     const entity = objectMap.get(record?.entity?.id);
     if (!entity) continue;
@@ -147,6 +151,9 @@ export function applyChemSemaDocumentPatch(document, patch) {
   };
 
   document.resources ||= {};
+  for (const id of patch.deletedResourceIds || []) {
+    delete document.resources[id];
+  }
   Object.assign(document.resources, patch.upsertResources || {});
   document.styles ||= {};
   Object.assign(document.styles, patch.upsertStyles || {});
@@ -164,6 +171,7 @@ export function applyChemSemaDocumentPatch(document, patch) {
   if (patch.reactionSchemes !== undefined) document.reactionSchemes = patch.reactionSchemes;
   if (patch.chemicalProperties !== undefined) document.chemicalProperties = patch.chemicalProperties;
   if (patch.orders !== undefined) document.orders = patch.orders;
+  if (patch.documentLayout !== undefined) document.document.layout = patch.documentLayout;
   setChemSemaRuntimeRevision(document, patch.revision);
   return true;
 }

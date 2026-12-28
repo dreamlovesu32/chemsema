@@ -27,7 +27,8 @@ export function createEditorPointerController(options) {
   let engineDragPreviewVersion = 0;
   let engineCreationDrag = null;
   let postCommitHoverBlockPoint = null;
-  let pointerSequenceActive = false;
+  let activePointer = null;
+  let cancelledPointer = null;
   let pointerSequenceTail = Promise.resolve();
 
   async function executeDocumentCommand(command, apply, executeOptions = {}) {
@@ -755,7 +756,6 @@ export function createEditorPointerController(options) {
         );
         if (hit) {
           gesture.hit = hit;
-          await options.syncDocumentFromEngine({ syncRenderList: false, refreshSnapshot: false });
         }
         await options.syncSelectCursorForPoint(point);
         if (hit?.objectId) {
@@ -1218,7 +1218,7 @@ export function createEditorPointerController(options) {
       await options.renderSelectionOnlyUpdate(point, options.syncArrowAwareCursorForPoint);
     } else if (changed) {
       options.renderDocumentChange?.(result) || options.renderDocument();
-      await refreshHoverOverlayAtPoint(point, event);
+      await clearPostCommitInteraction(point);
     } else {
       options.clearDocumentObjectPreviewTransform();
       await options.renderSelectionOnlyUpdate(point, options.syncArrowAwareCursorForPoint);
@@ -1277,8 +1277,10 @@ export function createEditorPointerController(options) {
   }
 
   async function commitMoveGesture(point, event, gesture) {
-    options.setActiveSelectionGesture(null);
-    if (!gesture.dragged) {
+    const dragged = gesture.dragged
+      || options.pointDistance(gesture.start, point) >= options.cssPxToPt(SELECTION_DRAG_THRESHOLD_SCREEN_PX);
+    if (!dragged) {
+      options.setActiveSelectionGesture(null);
       if (options.editorState().activeTool === "select") {
         await options.selectClickTarget(gesture.start || point, gesture.additive);
         options.clearDocumentObjectPreviewTransform();
@@ -1290,10 +1292,16 @@ export function createEditorPointerController(options) {
       }
       return;
     }
-    const commitPoint = gesture.current || point;
-    const commitPreviewDom = !!gesture.localDocumentPreviewActive
-      && !!options.canCommitDocumentObjectPreviewTransform?.()
-      && typeof options.commitDocumentObjectPreviewTransform === "function";
+    let commitPreviewDom = false;
+    if (gesture.localDocumentPreviewActive
+      && typeof options.canCommitDocumentObjectPreviewTransform === "function"
+      && typeof options.commitDocumentObjectPreviewTransform === "function") {
+      gesture.current = point;
+      gesture.altKey = event.altKey;
+      commitPreviewDom = options.canCommitDocumentObjectPreviewTransform(gesture)
+        || (options.applyDocumentObjectPreviewTransform() && options.canCommitDocumentObjectPreviewTransform(gesture));
+    }
+    options.setActiveSelectionGesture(null);
     const commitBackendPreview = !!gesture.backendDocumentPreviewActive
       && typeof options.renderDocumentPrimitiveChange === "function";
     const commitStarted = performance.now();
@@ -1302,19 +1310,19 @@ export function createEditorPointerController(options) {
         type: "move-selection",
         payload: {
           start: gesture.start,
-          end: commitPoint,
+          end: point,
           altKey: event.altKey,
         },
       },
       () => options.state().editorEngine.finishSelectionMove(
-        commitPoint.x,
-        commitPoint.y,
+        point.x,
+        point.y,
         event.altKey,
       ),
       (commitPreviewDom || commitBackendPreview) ? { sync: false, deferDocumentSync: true } : {},
     );
     const executedAt = performance.now();
-    suppressHoverUntilPointerLeavesPoint(commitPoint);
+    suppressHoverUntilPointerLeavesPoint(point);
     if (commitBackendPreview && result.changed) {
       options.renderDocumentPrimitiveChange(result);
     } else if (commitPreviewDom && result.changed) {
@@ -1329,7 +1337,7 @@ export function createEditorPointerController(options) {
     options.syncCanvasCursor?.();
     if ((commitPreviewDom || commitBackendPreview) && result.changed) {
       await syncDeferredDocumentModelAfterCommit();
-      await options.renderSelectionOnlyUpdate(commitPoint, null, {
+      await options.renderSelectionOnlyUpdate(point, null, {
         deferEngineReads: true,
         useInteractionList: false,
       });
@@ -1650,8 +1658,12 @@ export function createEditorPointerController(options) {
   }
 
   async function handleEditorPointerCancelNow() {
+    const gesture = options.activeSelectionGesture();
+    const hadTransform = ["move", "rotate", "resize"].includes(gesture?.kind);
+    const chromatographyTarget = gesture?.kind === "tlc-spot-drag" ? gesture.hit?.objectId : null;
     cancelScheduledHoverMove();
     cancelDocumentPreviewFrame();
+    cancelEngineDragPreviewFrame();
     postCommitHoverBlockPoint = null;
     options.setActiveSelectionGesture(null);
     engineCreationDrag = null;
@@ -1659,6 +1671,17 @@ export function createEditorPointerController(options) {
     options.clearDragCapturePreview?.();
     options.setCanvasPointerShieldActive?.(false);
     await clearEngineHoverOverlay();
+    if (chromatographyTarget) {
+      options.clearTlcHoverState();
+      options.renderDocumentChange?.({
+        changed: true,
+        targets: { objects: [chromatographyTarget] },
+      }) || options.renderDocument();
+    }
+    if (hadTransform) {
+      await options.syncDocumentFromEngine();
+      options.renderDocument();
+    }
     options.syncCanvasCursor();
   }
 
@@ -1669,12 +1692,17 @@ export function createEditorPointerController(options) {
   }
 
   function handleEditorPointerDown(event) {
-    pointerSequenceActive = true;
+    if (event.button !== 0) return;
+    if (activePointer && activePointer.id !== event.pointerId) return;
+    cancelledPointer = null;
+    activePointer = { id: event.pointerId };
     return enqueuePointerSequence(() => handleEditorPointerDownNow(event));
   }
 
   function handleEditorPointerMove(event) {
-    if (!pointerSequenceActive) {
+    if (activePointer && activePointer.id !== event.pointerId) return;
+    if (cancelledPointer && (event.buttons & 1)) return;
+    if (!activePointer) {
       return handleEditorPointerMoveNow(event);
     }
     event.preventDefault();
@@ -1682,21 +1710,26 @@ export function createEditorPointerController(options) {
   }
 
   function handleEditorPointerUp(event) {
-    if (!pointerSequenceActive) {
+    if (cancelledPointer) {
+      if (cancelledPointer.id !== event.pointerId) return;
+      cancelledPointer = null;
+      event.preventDefault();
+      return;
+    }
+    if (!activePointer) {
       return handleEditorPointerUpNow(event);
     }
+    if (event.pointerId !== activePointer.id) return;
     event.preventDefault();
-    return enqueuePointerSequence(async () => {
-      try {
-        await handleEditorPointerUpNow(event);
-      } finally {
-        pointerSequenceActive = false;
-      }
-    });
+    // A normal up implicitly releases capture before asynchronous commit finishes.
+    activePointer = null;
+    return enqueuePointerSequence(() => handleEditorPointerUpNow(event));
   }
 
   function handleEditorPointerCancel(event) {
-    pointerSequenceActive = false;
+    if (activePointer && event && event.pointerId !== activePointer.id) return;
+    cancelledPointer = activePointer ?? cancelledPointer ?? { id: event?.pointerId };
+    activePointer = null;
     return enqueuePointerSequence(() => handleEditorPointerCancelNow(event));
   }
 
@@ -1707,5 +1740,9 @@ export function createEditorPointerController(options) {
     handleEditorPointerLeave,
     handleEditorDoubleClick,
     handleEditorPointerCancel,
+    cancelActivePointerGesture: (pointerId) => {
+      if (!activePointer || (pointerId != null && pointerId !== activePointer.id)) return null;
+      return handleEditorPointerCancel();
+    },
   };
 }

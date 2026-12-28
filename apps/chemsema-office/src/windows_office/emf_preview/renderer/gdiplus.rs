@@ -1227,7 +1227,9 @@ pub(super) fn preview_gdiplus_text_top(
     let baseline_top = if transform.emf_recording {
         match script {
             Some("subscript" | "superscript") => font_px * 0.905_273_44,
+            // Imported text can already be positioned at its baseline.
             _ => baseline_offset
+                .filter(|offset| *offset != 0.0)
                 .map(|value| (value * gdiplus_text_scale(transform)) as f32)
                 .unwrap_or(font_px * 0.905_273_44),
         }

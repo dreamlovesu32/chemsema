@@ -120,6 +120,54 @@ export class IndexedDbRecoveryJournalStore {
     return this.databasePromise;
   }
 
+  async sessionKeys(prefix) {
+    const database = await this.database();
+    return new Promise((resolve, reject) => {
+      const store = database.transaction(this.storeName, "readonly").objectStore(this.storeName);
+      const request = store.getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async discardSession(key, expected) {
+    const database = await this.database();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(this.storeName, "readwrite");
+      const store = tx.objectStore(this.storeName);
+      const read = store.get(key);
+      let removed = false;
+      read.onsuccess = () => {
+        if (read.result !== expected || !expected) return;
+        store.delete(key);
+        removed = true;
+      };
+      tx.oncomplete = () => resolve(removed);
+      tx.onabort = () => reject(tx.error || new Error("Could not discard draft."));
+    });
+  }
+
+  // The user may leave the recovery chooser open while another tab saves.
+  // Check both records and transfer the selected snapshot in one transaction.
+  async transferSession(source, destination, expected, text, keepSource) {
+    const database = await this.database();
+    return new Promise((resolve, reject) => {
+      const tx = database.transaction(this.storeName, "readwrite");
+      const store = tx.objectStore(this.storeName);
+      const read = store.get(source);
+      const target = store.get(destination);
+      let transferred = false;
+      target.onsuccess = () => {
+        if (read.result !== expected || target.result !== undefined) return;
+        store.add(text, destination);
+        if (!keepSource) store.delete(source);
+        transferred = true;
+      };
+      tx.oncomplete = () => resolve(transferred);
+      tx.onabort = () => reject(tx.error || new Error("Recovery transfer aborted."));
+    });
+  }
+
   async get(documentKey) {
     const database = await this.database();
     return new Promise((resolve, reject) => {
@@ -158,9 +206,28 @@ export class DurableRecoveryJournalStore {
   }
 
   desktopPath(documentKey) {
-    return this.desktopFileHost?.available && documentKey.startsWith("path:")
+    // Some file hosts can open paths but have no sidecar API. Keep all
+    // journal operations on the same backend for those hosts.
+    const host = this.desktopFileHost;
+    return host?.available
+      && typeof host.readRecoveryJournal === "function"
+      && typeof host.writeRecoveryJournal === "function"
+      && typeof host.deleteRecoveryJournal === "function"
+      && documentKey.startsWith("path:")
       ? documentKey.slice(5)
       : null;
+  }
+
+  sessionKeys(prefix) {
+    return this.browserStore.sessionKeys?.(prefix) ?? [];
+  }
+
+  discardSession(key, expected) {
+    return this.browserStore.discardSession(key, expected);
+  }
+
+  transferSession(...args) {
+    return this.browserStore.transferSession(...args);
   }
 
   async get(documentKey) {

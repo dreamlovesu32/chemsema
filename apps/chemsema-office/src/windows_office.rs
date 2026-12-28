@@ -667,6 +667,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn editing_an_embedded_object_preserves_the_container_extent() {
+        let mut object = ChemSemaOleObject::new();
+        object.extent_himetric = SIZE { cx: 7341, cy: 4623 };
+        let edited = ole_edit_session_payload_json(&object.payload).unwrap();
+
+        let result = unsafe { apply_ole_edit_session_update(&mut object, &edited) };
+
+        assert_eq!(result, S_OK);
+        assert!(object.dirty);
+        assert_eq!(
+            (object.extent_himetric.cx, object.extent_himetric.cy),
+            (7341, 4623)
+        );
+    }
+
+    #[test]
     fn ole_clipboard_formats_prefer_embedded_object_over_visual_defaults() {
         let payload = OleObjectPayload {
             chemsema_fragment_json: Some("{\"nodes\":[],\"bonds\":[]}".to_string()),
@@ -686,6 +702,7 @@ mod tests {
         assert!(format_names.contains(CLIPBOARD_FORMAT_EMBEDDED_OBJECT));
         assert!(format_names.contains(CLIPBOARD_FORMAT_EMBED_SOURCE));
         assert!(format_names.contains(CLIPBOARD_FORMAT_OBJECT_DESCRIPTOR));
+        assert!(!format_names.contains(CLIPBOARD_FORMAT_HTML));
         assert!(
             !format_names.contains(CLIPBOARD_FORMAT_RTF),
             "Word should use the embedded OLE object path so it can fit oversized objects itself"
@@ -708,7 +725,41 @@ mod tests {
             "Word's default Paste prefers SVG as a plain image instead of embedding the OLE object"
         );
         assert!(format_names.contains("CF_UNICODETEXT"));
-        assert!(format_names.contains(CLIPBOARD_FORMAT_HTML));
+    }
+
+    #[test]
+    fn reading_named_native_storage_stream_preserves_clipboard_document() {
+        let document_json = serde_json::to_string(&chemsema_engine::ChemSemaDocument::blank())
+            .expect("native document should serialize");
+        let payload = OleObjectPayload::from_clipboard(ClipboardPayload {
+            chemsema_fragment_json: None,
+            chemsema_document_json: Some(document_json.clone()),
+            render_list_json: None,
+            cdxml: Some("<CDXML></CDXML>".to_owned()),
+            svg: None,
+            text: None,
+        });
+        let recovered = unsafe {
+            let initialized = OleInitialize(null());
+            assert!(hresult_succeeded(initialized));
+            let mut medium = STGMEDIUM::default();
+            let saved = create_ole_storage_medium(&payload, payload.extent_himetric(), &mut medium);
+            let result = if hresult_succeeded(saved) {
+                payload_from_storage(medium.u.pstg)
+            } else {
+                Err(format!("could not create OLE storage: {saved:#010X}"))
+            };
+            ReleaseStgMedium(&mut medium);
+            OleUninitialize();
+            result.expect("native clipboard storage should load")
+        };
+        assert_eq!(
+            recovered
+                .clipboard_payload()
+                .chemsema_document_json
+                .as_deref(),
+            Some(document_json.as_str()),
+        );
     }
 
     #[test]
@@ -739,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_html_carries_the_complete_portable_payload() {
+    fn clipboard_unicode_text_carries_complete_portable_payload_and_remains_cdxml() {
         let payload = OleObjectPayload::from_clipboard(ClipboardPayload {
             chemsema_fragment_json: Some("{\"nodes\":[],\"bonds\":[]}".to_string()),
             chemsema_document_json: Some(
@@ -750,10 +801,15 @@ mod tests {
             svg: None,
             text: Some("<CDXML></CDXML>".to_string()),
         });
-        let html = clipboard_html(&payload);
-        let marker = "data-chemsema-payload-base64=\"";
-        let tail = html.split_once(marker).expect("payload marker").1;
-        let encoded = tail.split_once('"').expect("payload terminator").0;
+        let text = clipboard_unicode_text(&payload).expect("CDXML text");
+        let (cdxml, tail) = text
+            .split_once("\n<!--ChemSemaClipboardPayload:v1:")
+            .expect("payload marker");
+        assert_eq!(cdxml, "<CDXML></CDXML>");
+        let encoded = tail
+            .trim_end()
+            .strip_suffix("-->")
+            .expect("payload terminator");
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .expect("payload base64");

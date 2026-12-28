@@ -104,14 +104,8 @@ pub(super) fn ole_clipboard_formats(payload: &OleObjectPayload, _extent: SIZE) -
             TYMED_HGLOBAL as u32,
         );
     }
-    if payload.chemsema_fragment_json.is_some() {
-        push_format(
-            &mut formats,
-            clipboard_format(CLIPBOARD_FORMAT_HTML),
-            TYMED_HGLOBAL as u32,
-        );
-    }
-    if payload.text.is_some() {
+
+    if payload.text.is_some() || payload.chemsema_fragment_json.is_some() {
         push_format(&mut formats, CF_UNICODETEXT_FORMAT, TYMED_HGLOBAL as u32);
     }
     push_format(&mut formats, CF_ENHMETAFILE, TYMED_ENHMF as u32);
@@ -198,9 +192,7 @@ pub(super) unsafe fn write_clipboard_format_to_medium(
             Err(hr) => hr,
         };
     }
-    if format.cfFormat == clipboard_format(CLIPBOARD_FORMAT_HTML) {
-        return hglobal_text_medium(&clipboard_html(payload), false, medium);
-    }
+
     if format.cfFormat == clipboard_format(FORMAT_CHEMSEMA_FRAGMENT) {
         return payload
             .chemsema_fragment_json
@@ -233,39 +225,31 @@ pub(super) unsafe fn write_clipboard_format_to_medium(
         return hglobal_text_medium(&payload.svg, false, medium);
     }
     if format.cfFormat == CF_UNICODETEXT_FORMAT {
-        return payload
-            .text
-            .as_deref()
-            .map(|value| hglobal_text_medium(value, true, medium))
+        return clipboard_unicode_text(payload)
+            .map(|value| hglobal_text_medium(&value, true, medium))
             .unwrap_or(DV_E_FORMATETC);
     }
     DV_E_FORMATETC
 }
 
-pub(super) fn clipboard_html(payload: &OleObjectPayload) -> String {
-    let fragment_json = payload.chemsema_fragment_json.as_deref().unwrap_or("");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(fragment_json.as_bytes());
-    let portable_json =
-        serde_json::to_vec(&payload.clipboard_payload()).unwrap_or_else(|_| b"{}".to_vec());
-    let payload_encoded = base64::engine::general_purpose::STANDARD.encode(portable_json);
-    let fragment = format!(
-        "<div data-chemsema-payload-base64=\"{payload_encoded}\" data-chemsema-clipboard-base64=\"{encoded}\"></div>"
-    );
-    let prefix = "<html><body><!--StartFragment-->";
-    let suffix = "<!--EndFragment--></body></html>";
-    let header_template = concat!(
-        "Version:0.9\r\n",
-        "StartHTML:0000000000\r\n",
-        "EndHTML:0000000000\r\n",
-        "StartFragment:0000000000\r\n",
-        "EndFragment:0000000000\r\n"
-    );
-    let start_html = header_template.len();
-    let start_fragment = start_html + prefix.len();
-    let end_fragment = start_fragment + fragment.len();
-    let end_html = end_fragment + suffix.len();
-    let header = format!(
-        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
-    );
-    format!("{header}{prefix}{fragment}{suffix}")
+pub(super) fn clipboard_unicode_text(
+    payload: &OleObjectPayload,
+) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+
+    let text = payload.text.as_deref();
+    if payload.chemsema_fragment_json.is_none()
+        || text.is_some_and(|value| payload.cdxml.as_deref() != Some(value))
+    {
+        return text.map(Cow::Borrowed);
+    }
+
+    // Word's ordinary Paste prefers HTML to OLE. Keep the complete portable
+    // payload within valid CDXML text so browsers can still paste it losslessly.
+    let portable_json = serde_json::to_vec(&payload.clipboard_payload()).ok()?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(portable_json);
+    let cdxml = text.unwrap_or("<CDXML></CDXML>");
+    Some(Cow::Owned(format!(
+        "{cdxml}\n<!--ChemSemaClipboardPayload:v1:{encoded}-->\n"
+    )))
 }

@@ -147,6 +147,15 @@ pub(crate) fn desktop_engine_document_sdf(
 }
 
 #[tauri::command]
+pub(crate) fn desktop_engine_document_mol(
+    state: tauri::State<'_, DesktopState>,
+    session_id: SessionId,
+) -> Result<String, String> {
+    let service = state.service.lock().map_err(|error| error.to_string())?;
+    service.document_mol(session_id)
+}
+
+#[tauri::command]
 pub(crate) fn desktop_engine_document_svg(
     state: tauri::State<'_, DesktopState>,
     session_id: SessionId,
@@ -1282,6 +1291,16 @@ pub(crate) fn desktop_engine_paste_cdxml(
 ) -> Result<bool, String> {
     let mut service = state.service.lock().map_err(|error| error.to_string())?;
     service.paste_cdxml(session_id, &cdxml)
+}
+
+#[tauri::command]
+pub(crate) fn desktop_engine_paste_sdf(
+    state: tauri::State<'_, DesktopState>,
+    session_id: SessionId,
+    sdf: String,
+) -> Result<bool, String> {
+    let mut service = state.service.lock().map_err(|error| error.to_string())?;
+    service.paste_sdf(session_id, &sdf)
 }
 
 #[tauri::command]

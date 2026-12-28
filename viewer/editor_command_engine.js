@@ -36,7 +36,7 @@ export function createEditorCommandEngine(options = {}) {
     };
   }
 
-  function parseCommandResultJson(json) {
+  function parseJson(json) {
     if (!json || typeof json !== "string") {
       return null;
     }
@@ -45,6 +45,11 @@ export function createEditorCommandEngine(options = {}) {
     } catch {
       return null;
     }
+  }
+
+  function parseCommandResultJson(json) {
+    const result = parseJson(json);
+    return typeof result?.changed === "boolean" ? result : null;
   }
 
   function readEngineResult() {
@@ -81,7 +86,7 @@ export function createEditorCommandEngine(options = {}) {
         }
         const appliedResult = parseCommandResultJson(rawResult) || readEngineResult();
         const patch = appliedResult?.changed
-          ? parseCommandResultJson(activeEngine?.documentPatchJson?.())
+          ? parseJson(activeEngine?.documentPatchJson?.())
           : null;
         if (patch) {
           await options.beforeDocumentPatchApplied?.(patch, appliedResult);
@@ -112,7 +117,7 @@ export function createEditorCommandEngine(options = {}) {
             applyBranch: false,
           };
         }
-        const patch = parseCommandResultJson(activeEngine?.documentPatchJson?.());
+        const patch = parseJson(activeEngine?.documentPatchJson?.());
         if (patch) {
           await options.beforeDocumentPatchApplied?.(patch, result);
         }
@@ -128,6 +133,15 @@ export function createEditorCommandEngine(options = {}) {
       }
     } else {
       throw new Error(`Command '${normalized.type || "unknown"}' has no engine executor.`);
+    }
+
+    // Pointer commits defer rendering and snapshot refresh. Capture the
+    // engine delta now, before another command replaces the last patch.
+    if (executeOptions.sync === false && executeOptions.deferDocumentSync && result?.changed) {
+      const patch = parseJson(activeEngine?.documentPatchJson?.());
+      if (patch && patch.revision === result.revision) {
+        await options.commitDeferredPatch?.(patch, activeEngine);
+      }
     }
 
     if (!result) {

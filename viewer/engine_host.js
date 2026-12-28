@@ -564,6 +564,14 @@ export class TauriEngineSession {
     throw new Error("CDX export is unavailable.");
   }
 
+  async documentMol() {
+    if (this.layoutEngine?.documentMol) {
+      return this.layoutEngine.documentMol();
+    }
+    await this.ready();
+    return this.invoke("desktop_engine_document_mol", { sessionId: this.sessionId });
+  }
+
   async documentSdf() {
     if (this.layoutEngine?.documentSdf) {
       return this.layoutEngine.documentSdf();
@@ -772,7 +780,13 @@ export class TauriEngineSession {
       const result = this.layoutEngine.executeCommandJson(commandJson);
       const parsed = safeJsonParse(result, null);
       this.syncCacheFromLayout({ interaction: true });
-      if (parsed?.changed) {
+      if (parsed?.output?.selectionChanged && ["select-by-type", "invert-selection"].includes(safeJsonParse(commandJson, null)?.type)) {
+        this.runNativeMutationInBackground(
+          "desktop_engine_execute_command_json",
+          { commandJson },
+          { refresh: "selection", dirtyExports: false },
+        );
+      } else if (parsed?.changed) {
         this.markExportsDirty();
         this.runNativeMutationInBackground(
           "desktop_engine_execute_command_json",
@@ -781,6 +795,11 @@ export class TauriEngineSession {
         );
       }
       return result;
+    }
+    if (["select-by-type", "invert-selection"].includes(safeJsonParse(commandJson, null)?.type)) {
+      return this.invokeMutation("desktop_engine_execute_command_json", { commandJson }, {
+        refresh: "selection", dirtyExports: false,
+      });
     }
     return this.invokeMutation("desktop_engine_execute_command_json", { commandJson }, { refresh: "document" });
   }
@@ -1109,6 +1128,10 @@ export class TauriEngineSession {
   async contextHitTestJson(x, y) {
     await this.ready();
     return this.invoke("desktop_engine_context_hit_test_json", { sessionId: this.sessionId, x, y });
+  }
+
+  suggestChromatographyValue(kind, draft, laneIndex) {
+    return this.layoutEngine.suggestChromatographyValue(kind, draft, laneIndex);
   }
 
   async contextMenuJson(hitJson, hasPaste) {
@@ -1657,6 +1680,10 @@ export class TauriEngineSession {
 
   pasteCdxml(cdxml) {
     return this.invokeMutation("desktop_engine_paste_cdxml", { cdxml });
+  }
+
+  pasteSdf(sdf) {
+    return this.invokeMutation("desktop_engine_paste_sdf", { sdf });
   }
 
   pasteCdx(cdx) {

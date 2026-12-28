@@ -124,6 +124,13 @@
               <button type="button" role="menuitem" data-document-style-preset="acs-document-1996">ACS 1996</button>
             </div>
           </div>
+          <button id="recent-files-button" class="style-preset-button recent-files-button" type="button" aria-haspopup="dialog" hidden>Recent files</button>
+          <dialog id="recent-files-dialog" class="recent-files-dialog" aria-labelledby="recent-files-title">
+            <h2 id="recent-files-title">Recent files</h2>
+            <p id="recent-files-status" role="status" hidden></p>
+            <ul id="recent-files-list" aria-label="Recent documents"></ul>
+            <button id="recent-files-close" type="button">Close</button>
+          </dialog>
         </div>
         <div id="secondary-toolbar" class="toolbar-row toolbar-row-secondary" role="toolbar" aria-label="Secondary toolbar"></div>
       </header>
@@ -206,6 +213,17 @@
       <span id="viewer-stats" class="visually-hidden"></span>
       <pre id="doc-meta" class="visually-hidden"></pre>
     </div>
+
+    <dialog id="document-print-preview" class="document-print-preview" aria-labelledby="document-print-title">
+      <div class="document-print-preview-header">
+        <h2 id="document-print-title">Print preview</h2>
+        <span class="document-print-page-count"></span>
+        <button class="style-preset-button" type="button" data-print-command="print" disabled>Print…</button>
+        <button class="style-preset-button" type="button" data-print-command="close" autofocus>Close</button>
+      </div>
+      <p class="document-print-status" role="status"></p>
+      <div class="document-print-pages" tabindex="0" role="region" aria-label="Preview pages"></div>
+    </dialog>
 
     <script type="module" src="./app.js?v=20260808-history-sync-1"></script>
   </body>

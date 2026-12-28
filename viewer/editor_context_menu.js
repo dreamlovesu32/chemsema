@@ -1,3 +1,6 @@
+import { editChromatographyProperties } from "./chromatography_dialog.js";
+import { editSpectrumAxes } from "./spectrum_axes_dialog.js";
+
 export function contextMenuViewportBounds(metrics = {}) {
   const innerWidth = Math.max(0, Number(metrics.innerWidth) || 0);
   const innerHeight = Math.max(0, Number(metrics.innerHeight) || 0);
@@ -47,6 +50,7 @@ export function contextMenuShouldRestoreCanvasFocus(activeElement, documentRoot)
 
 export function createCanvasContextMenuHost(options) {
   let activeContextMenuState = null;
+  let renderedMenuItemsJson = null;
 
   function availableViewportBounds() {
     return contextMenuViewportBounds({
@@ -94,30 +98,27 @@ export function createCanvasContextMenuHost(options) {
     if (!state.editorEngine) {
       return false;
     }
-    try {
-      if (await Promise.resolve(state.editorEngine.hasClipboard?.())) {
-        return true;
+    if (options.desktopFileHost?.available && state.editorEngine.pasteClipboardJson) {
+      try {
+        const payload = await options.desktopFileHost.readClipboard();
+        return Boolean(
+          payload?.chemsemaFragmentJson
+          || payload?.chemsemaDocumentJson
+          || payload?.cdxml
+          || String(payload?.text || "").includes("<CDXML")
+          || payload?.imageDataBase64,
+        );
+      } catch (error) {
+        console.warn("Failed to inspect native clipboard", error);
       }
-    } catch (error) {
-      console.warn("Failed to inspect engine clipboard", error);
     }
     if (options.hasPortableClipboard?.()) {
       return true;
     }
-    if (!options.desktopFileHost?.available || !state.editorEngine.pasteClipboardJson) {
-      return false;
-    }
     try {
-      const payload = await options.desktopFileHost.readClipboard();
-      return Boolean(
-        payload?.chemsemaFragmentJson
-        || payload?.chemsemaDocumentJson
-        || payload?.cdxml
-        || String(payload?.text || "").includes("<CDXML")
-        || payload?.imageDataBase64,
-      );
+      return Boolean(await state.editorEngine.hasClipboard?.());
     } catch (error) {
-      console.warn("Failed to inspect native clipboard", error);
+      console.warn("Failed to inspect engine clipboard", error);
       return false;
     }
   }
@@ -160,10 +161,14 @@ export function createCanvasContextMenuHost(options) {
   const canvasContextMenu = createCanvasContextMenu();
 
   async function updateCanvasContextMenuAvailability() {
-    if (!canvasContextMenu || canvasContextMenu.hidden) {
+    const menuState = activeContextMenuState;
+    if (canvasContextMenu.hidden || !menuState) {
       return;
     }
-    renderCanvasContextMenu(await buildCanvasContextMenuItems(activeContextMenuState?.hit || { kind: "canvas" }));
+    const items = await buildCanvasContextMenuItems(menuState.hit);
+    if (!canvasContextMenu.hidden && activeContextMenuState === menuState) {
+      renderCanvasContextMenu(items, { keepEquivalent: true });
+    }
   }
 
   function hideCanvasContextMenu() {
@@ -232,7 +237,11 @@ export function createCanvasContextMenuHost(options) {
     label.textContent = item.label || "";
     const shortcut = document.createElement("span");
     shortcut.className = "canvas-context-menu-shortcut";
-    shortcut.textContent = item.submenu?.length ? ">" : item.shortcut || "";
+    const copySmiles = item.command === "chemical-copy" && item.value === "smiles";
+    shortcut.textContent = item.submenu?.length ? ">" : item.shortcut || (copySmiles ? "Ctrl+Alt+C" : "");
+    if (copySmiles) {
+      button.setAttribute("aria-keyshortcuts", "Control+Alt+C");
+    }
     button.append(check, label, shortcut);
     entry.appendChild(button);
 
@@ -249,7 +258,14 @@ export function createCanvasContextMenuHost(options) {
     return entry;
   }
 
-  function renderCanvasContextMenu(items) {
+  function renderCanvasContextMenu(items, { keepEquivalent = false } = {}) {
+    const itemsJson = JSON.stringify(items);
+    // Deferred document synchronization also refreshes command availability.
+    // Keep the focused submenu when the user-visible menu has not changed.
+    if (keepEquivalent && renderedMenuItemsJson === itemsJson) {
+      return;
+    }
+    renderedMenuItemsJson = itemsJson;
     canvasContextMenu.innerHTML = "";
     items.forEach((item) => canvasContextMenu.appendChild(canvasContextMenuItem(item)));
   }
@@ -416,14 +432,14 @@ export function createCanvasContextMenuHost(options) {
         spec = null;
       }
       if (spec) {
-        await options.numericDialogHost?.choosePayload?.(spec, async (nextValue) => {
+        await options.numericDialogHost?.choosePayload?.(spec, async (nextValue, unit) => {
           const payload = {
             type: "set-stoichiometry-datum",
             objectId: spec.objectId,
             componentId: spec.componentId,
             rowId: spec.rowId,
             value: String(nextValue),
-            unit: spec.field?.unit || null,
+            unit: unit || null,
           };
           return executeDocumentCommand(
             payload,
@@ -468,6 +484,44 @@ export function createCanvasContextMenuHost(options) {
           data: decision,
         })),
       );
+      return { handled: true, changed };
+    }
+    if (command === "chromatography-properties-dialog") {
+      let spec;
+      try {
+        spec = JSON.parse(value || "null");
+      } catch {
+        return { handled: true, changed: false };
+      }
+      const changed = await editChromatographyProperties(spec, (properties) => {
+        const payload = {
+          type: "set-chromatography-properties",
+          objectId: spec.objectId,
+          properties,
+        };
+        return executeDocumentCommand(
+          payload,
+          () => options.state().editorEngine?.executeCommandJson?.(JSON.stringify(payload)),
+        );
+      }, (kind, draft, laneIndex) => options.state().editorEngine.suggestChromatographyValue(
+        kind, JSON.stringify(draft), laneIndex,
+      ));
+      return { handled: true, changed };
+    }
+    if (command === "spectrum-axes-dialog") {
+      let spec;
+      try {
+        spec = JSON.parse(value || "null");
+      } catch {
+        return { handled: true, changed: false };
+      }
+      const changed = await editSpectrumAxes(spec, (axes) => {
+        const payload = { type: "set-spectrum-axes", objectId: spec.objectId, axes };
+        return executeDocumentCommand(
+          payload,
+          () => options.state().editorEngine?.executeCommandJson?.(JSON.stringify(payload)),
+        );
+      });
       return { handled: true, changed };
     }
     if (command === "bio-shape-dialog") {
@@ -517,6 +571,11 @@ export function createCanvasContextMenuHost(options) {
     if (command === "text-line-spacing") {
       await options.numericDialogHost.choose("line-height");
       return { handled: true, changed: false };
+    }
+    if (command === "paste-smiles" || command === "paste-structure-text") {
+      const changed = await options.pasteSpecial(command, activeContextMenuState?.point);
+      if (changed && activeContextMenuState) activeContextMenuState.temporarySelection = false;
+      return { handled: true, changed };
     }
     if (command === "smiles-dialog") {
       const point = activeContextMenuState?.point;
@@ -644,7 +703,13 @@ export function createCanvasContextMenuHost(options) {
       await finishTemporaryContextSelection();
       return;
     }
-    if (["cut", "copy", "paste", "delete", "select-all"].includes(command)) {
+    if (command === "select-by-type" || command === "invert-selection") {
+      await options.runEditorCommand(command, { kind: value });
+      if (activeContextMenuState) activeContextMenuState.temporarySelection = false;
+      await finishTemporaryContextSelection();
+      return;
+    }
+    if (["cut", "copy", "duplicate-selection", "paste", "delete", "select-all"].includes(command)) {
       changed = await options.runEditorCommand(command);
     } else if (command === "image-crop-reset") {
       const payload = { type: "set-image-crop", objectId: value, crop: null };
@@ -670,6 +735,8 @@ export function createCanvasContextMenuHost(options) {
       changed = await executeDocumentCommand("group-selection", () => options.state().editorEngine?.groupSelection?.());
     } else if (command === "ungroup") {
       changed = await executeDocumentCommand("ungroup-selection", () => options.state().editorEngine?.ungroupSelection?.());
+    } else if (["hide-selection", "show-all-objects", "unlock-all-objects"].includes(command)) {
+      changed = await executeDocumentCommand({ type: command });
     } else if (command === "set-selection-locked") {
       changed = await executeDocumentCommand({
         type: "set-objects-locked",
@@ -860,6 +927,8 @@ export function createCanvasContextMenuHost(options) {
         patch.curve = "270";
       }
       changed = await options.applyArrowOptionsToSelection(patch);
+    } else if (command === "swap-arrowheads") {
+      changed = await executeDocumentCommand({ type: command });
     } else if (command === "arrow-endpoint") {
       syncEditorArrowStateFromSelectedLine();
       const [endpoint, style] = value.split(":");
@@ -922,6 +991,13 @@ export function createCanvasContextMenuHost(options) {
     } catch (error) {
       const message = String(error?.message || error || displayName + " generation failed")
         .replace(/^Error:\s*/i, "");
+      if (format === "smiles" && message.includes("direction markers would change unspecified alkene stereo")) {
+        options.transientNotificationHost?.show(
+          "SMILES would assign an unknown double bond. Save as CDXML or SDF to preserve its stereo.",
+          { error: true, duration: 7000 },
+        );
+        return;
+      }
       options.transientNotificationHost?.show(message, { error: true, duration: 3600 });
     }
   }
@@ -1002,6 +1078,7 @@ export function createCanvasContextMenuHost(options) {
 
   return {
     canvasContextMenu,
+    copyChemicalAnalysis,
     updateCanvasContextMenuAvailability,
     closeCanvasContextMenu,
     openCanvasContextMenu,

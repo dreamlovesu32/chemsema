@@ -833,6 +833,40 @@ mod tests {
         assert!((transform.gdip_length(0.85) - expected).abs() < 1.0e-6);
     }
 
+    #[test]
+    fn emf_text_uses_font_ascent_when_imported_position_is_the_baseline() {
+        let transform = PreviewTransform {
+            min_x: 0.0,
+            min_y: 0.0,
+            scale: 2.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            record_scale: 1.0,
+            emf_recording: true,
+            office_presentation: true,
+        };
+        let baseline_y = 150.0;
+        let font_size = 11.0;
+        let top = |offset| {
+            preview_gdiplus_text_top(
+                baseline_y,
+                offset,
+                Some("start"),
+                0.0,
+                None,
+                font_size,
+                &transform,
+            )
+        };
+
+        assert_eq!(top(Some(0.0)), top(None));
+        assert!(top(Some(0.0)) < baseline_y);
+        assert_eq!(
+            top(Some(8.0)),
+            baseline_y - (8.0 * gdiplus_text_scale(&transform)) as f32,
+        );
+    }
+
     fn test_bond(id: &str, begin: &str, end: &str) -> Bond {
         Bond {
             id: id.to_string(),

@@ -202,19 +202,24 @@ export function createEditorStateRuntimeHost(scope) {
     await state.documentEngine.ready?.();
   }
 
-  function refreshCommandAvailability() {
+  function refreshTextHistoryButtons() {
+    const history = scope.getDraftHistory?.();
     const undoButton = document.querySelector('[data-command="undo"]');
     const redoButton = document.querySelector('[data-command="redo"]');
-    const saveButtons = document.querySelectorAll('[data-command="save"]');
     if (undoButton) {
-      undoButton.disabled = !state.editorEngine?.canUndo?.();
+      undoButton.disabled = history ? !history.can_undo() : !state.editorEngine?.canUndo?.();
     }
     if (redoButton) {
-      redoButton.disabled = !state.editorEngine?.canRedo?.();
+      redoButton.disabled = history ? !history.can_redo() : !state.editorEngine?.canRedo?.();
     }
+    const saveButtons = document.querySelectorAll('[data-command="save"]');
     for (const saveButton of saveButtons) {
       saveButton.disabled = !canSaveCurrentDocument();
     }
+  }
+
+  function refreshCommandAvailability() {
+    refreshTextHistoryButtons();
     void updateCanvasContextMenuAvailability();
   }
 
@@ -226,5 +231,5 @@ export function createEditorStateRuntimeHost(scope) {
     return normalized.every((value) => value === normalized[0]) ? normalized[0] : null;
   }
 
-  return { renderSelectionOnlyUpdate, selectClickTarget, formatSelectionSummaryMass, clampMassDigits, setMassDigits, massPrecisionIcon, makeMassPrecisionControl, makeSelectionSummaryItem, appendFormulaText, syncSelectionChemistrySummary, resetEditorEngine, resetDocumentEngine, refreshCommandAvailability, uniformValue };
+  return { renderSelectionOnlyUpdate, selectClickTarget, formatSelectionSummaryMass, clampMassDigits, setMassDigits, massPrecisionIcon, makeMassPrecisionControl, makeSelectionSummaryItem, appendFormulaText, syncSelectionChemistrySummary, resetEditorEngine, resetDocumentEngine, refreshTextHistoryButtons, refreshCommandAvailability, uniformValue };
 }

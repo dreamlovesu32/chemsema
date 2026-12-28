@@ -79,6 +79,15 @@ class PlasmidMapDialog {
   }
 
   bind() {
+    // Track rows across renames. Reusing a deleted ID must not reattach markers.
+    const regions = new Map(Array.from(this.backdrop.querySelectorAll('[data-plasmid-row="region"]'),
+      (row) => [textValue(row, "id"), row]));
+    this.markerOwners = new WeakMap();
+    this.backdrop.querySelectorAll('[data-plasmid-row="marker"]').forEach((row, index) => {
+      const owner = regions.get(this.data.markers[index].regionId);
+      if (owner) this.markerOwners.set(row, owner);
+    });
+
     this.backdrop.addEventListener("click", (event) => {
       if (event.target.closest("[data-plasmid-close]")) {
         this.close(null);
@@ -156,12 +165,16 @@ class PlasmidMapDialog {
       color: String(this.backdrop.querySelector('[name="color"]')?.value || ""),
       regions: Array.from(this.backdrop.querySelectorAll('[data-plasmid-row="region"]'))
         .map((row) => {
-          const first = numericValue(row, "start");
-          const second = numericValue(row, "end");
+          const start = row.querySelector('[name="start"]');
+          const end = row.querySelector('[name="end"]');
+          const first = Number(start.value);
+          const second = Number(end.value);
+          // Sorting an untouched cross-origin interval would select its complementary arc.
+          const endpointsEdited = first !== Number(start.defaultValue) || second !== Number(end.defaultValue);
           return {
             id: textValue(row, "id"),
-            start: Math.min(first, second),
-            end: Math.max(first, second),
+            start: endpointsEdited ? Math.min(first, second) : first,
+            end: endpointsEdited ? Math.max(first, second) : second,
             offset: numericValue(row, "offset"),
             arrowAtStart: !!row.querySelector('[name="arrowAtStart"]')?.checked,
             arrowAtEnd: !!row.querySelector('[name="arrowAtEnd"]')?.checked,
@@ -174,14 +187,18 @@ class PlasmidMapDialog {
           };
         }),
       markers: Array.from(this.backdrop.querySelectorAll('[data-plasmid-row="marker"]'))
-        .map((row) => ({
-          id: textValue(row, "id"),
-          position: numericValue(row, "position"),
-          label: textValue(row, "label"),
-          offset: numericValue(row, "offset"),
-          labelAngle: optionalNumericValue(row, "labelAngle"),
-          color: textValue(row, "color"),
-        })),
+        .map((row) => {
+          const owner = this.markerOwners.get(row);
+          return {
+            id: textValue(row, "id"),
+            ...(owner?.isConnected ? { regionId: textValue(owner, "id") } : {}),
+            position: numericValue(row, "position"),
+            label: row.querySelector('[name="label"]').value,
+            offset: numericValue(row, "offset"),
+            labelAngle: optionalNumericValue(row, "labelAngle"),
+            color: textValue(row, "color"),
+          };
+        }),
     };
   }
 

@@ -25,7 +25,78 @@
   FileClose $4
 !macroend
 
+; Tauri registers the classes before this hook. Quote its executable path
+; while preserving the selected ProgID and the previously registered handler.
+!macro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND EXTENSION
+  ReadRegStr $R0 SHELL_CONTEXT "Software\Classes\.${EXTENSION}" ""
+  ReadRegStr $R1 SHELL_CONTEXT "Software\Classes\$R0\shell\open\command" ""
+  StrCmp $R1 '$INSTDIR\${MAINBINARYNAME}.exe "%1"' 0 +2
+  WriteRegStr SHELL_CONTEXT "Software\Classes\$R0\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+!macroend
+
+; Tauri's APP_ASSOCIATE always saves the current ProgID, including on
+; in-place upgrades. Keep the pre-ChemSema value across repeated installs.
+!macro CHEMSEMA_ASSOCIATIONS ACTION
+  !insertmacro ${ACTION} "ccjs" "ChemSema JSON Document"
+  !insertmacro ${ACTION} "ccjz" "ChemSema Compressed Document"
+  !insertmacro ${ACTION} "cdxml" "ChemDraw CDXML Document"
+  !insertmacro ${ACTION} "cdx" "ChemDraw CDX Document"
+  !insertmacro ${ACTION} "sdf" "MDL SDfile"
+  !insertmacro ${ACTION} "sd" "MDL SDfile"
+!macroend
+
+!macro CHEMSEMA_REMEMBER_ASSOCIATION EXT PROG
+  Var /GLOBAL ChemSemaPrior_${EXT}
+  ReadRegStr $ChemSemaPrior_${EXT} SHELL_CONTEXT "Software\Classes\.${EXT}" ""
+  ${If} $ChemSemaPrior_${EXT} == "${PROG}"
+    ReadRegStr $ChemSemaPrior_${EXT} SHELL_CONTEXT "Software\Classes\.${EXT}" "${PROG}_backup"
+    ; Older upgrades may already have lost the original value.
+    ${If} $ChemSemaPrior_${EXT} == "${PROG}"
+      StrCpy $ChemSemaPrior_${EXT} ""
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro CHEMSEMA_SAVE_ASSOCIATION EXT PROG
+  WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "${PROG}_backup" "$ChemSemaPrior_${EXT}"
+!macroend
+
+!macro CHEMSEMA_RESPECT_NEW_HANDLER EXT PROG
+  ; APP_UNASSOCIATE restores the backup unconditionally. A later change
+  ; to the default handler (including clearing it) must take precedence.
+  ReadRegStr $R0 SHELL_CONTEXT "Software\Classes\.${EXT}" ""
+  ${If} $R0 != "${PROG}"
+    WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "${PROG}_backup" "$R0"
+  ${EndIf}
+!macroend
+
+!macro CHEMSEMA_CLEAR_ASSOCIATION_BACKUP EXT PROG
+  DeleteRegValue SHELL_CONTEXT "Software\Classes\.${EXT}" "${PROG}_backup"
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro CHEMSEMA_ASSOCIATIONS CHEMSEMA_REMEMBER_ASSOCIATION
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro CHEMSEMA_ASSOCIATIONS CHEMSEMA_CLEAR_ASSOCIATION_BACKUP
+  !insertmacro UPDATEFILEASSOC
+!macroend
+
+
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro CHEMSEMA_ASSOCIATIONS CHEMSEMA_SAVE_ASSOCIATION
+  Push $R0
+  Push $R1
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "ccjz"
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "ccjs"
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "cdxml"
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "cdx"
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "sdf"
+  !insertmacro CHEMSEMA_QUOTE_FILE_OPEN_COMMAND "sd"
+  Pop $R1
+  Pop $R0
+  !insertmacro UPDATEFILEASSOC
   DetailPrint "Registering ChemSema Office/OLE integration..."
 
   IfFileExists "$INSTDIR\chemsema-office.exe" chemsema_office_found_root
@@ -152,6 +223,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Push $R0
+  !insertmacro CHEMSEMA_ASSOCIATIONS CHEMSEMA_RESPECT_NEW_HANDLER
+  Pop $R0
   DetailPrint "Unregistering ChemSema Office/OLE integration..."
   IfFileExists "$INSTDIR\chemsema-office.exe" chemsema_office_uninstall_found_root
   IfFileExists "$INSTDIR\resources\chemsema-office.exe" chemsema_office_uninstall_found_resources

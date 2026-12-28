@@ -1,4 +1,5 @@
 import { base64ToBytes, bytesToBase64 } from "./binary_helpers.js";
+import { canonicalChemSemaDocumentForSave } from "./engine_bridge.js";
 import { normalizeDesktopPath } from "./desktop_file_host.js";
 import {
   chemsemaOpenAcceptTypes,
@@ -12,6 +13,8 @@ import {
 
 const BROWSER_PENDING_DOCUMENT_KEY_PREFIX = "chemsema:pending-browser-document:";
 const BROWSER_PENDING_DOCUMENT_PARAM = "chemsemaPendingDocument";
+// Avoid serializing large files twice just to discover the storage quota.
+const BROWSER_HANDOFF_MAX_BYTES = 5 * 1024 * 1024;
 const BROWSER_PENDING_DOCUMENT_WAIT_MS = 10000;
 const BROWSER_PENDING_DOCUMENT_WAIT_INTERVAL_MS = 50;
 const BROWSER_PENDING_DOCUMENT_RESERVED_STATUS = "__chemsema_pending_document_reserved__";
@@ -42,12 +45,12 @@ export function createBrowserDocumentTabs(options) {
   const loadJsonDocumentIntoEditor = (...args) => options.loadJsonDocumentIntoEditor(...args);
   const currentDocumentRevision = (...args) => options.currentDocumentRevision(...args);
   const refreshCommandAvailability = (...args) => options.refreshCommandAvailability(...args);
-  const setZoomPercent = (...args) => options.setZoomPercent(...args);
   const renderDocumentTabs = (...args) => options.renderDocumentTabs(...args);
   const loadCdxDocumentIntoEditor = (...args) => options.loadCdxDocumentIntoEditor(...args);
   const openDocumentText = (...args) => options.openDocumentText(...args);
   const activeDocumentTabIsBlankUntitled = (...args) => options.activeDocumentTabIsBlankUntitled(...args);
   const currentDocumentIsDirty = (...args) => options.currentDocumentIsDirty(...args);
+  const documentTabIsDirty = (...args) => options.documentTabIsDirty(...args);
   const createDocumentTab = (...args) => options.createDocumentTab(...args);
   const restoreDocumentTabState = (...args) => options.restoreDocumentTabState(...args);
   const resetEditorEngine = (...args) => options.resetEditorEngine(...args);
@@ -75,16 +78,19 @@ export function createBrowserDocumentTabs(options) {
   }
   
   function storeBrowserPendingDocumentPayload(id, payload) {
-    localStorage.setItem(browserPendingDocumentStorageKey(id), JSON.stringify(payload));
+    try {
+      localStorage.setItem(browserPendingDocumentStorageKey(id), JSON.stringify(payload));
+      return true;
+    } catch (error) {
+      // An unavailable cross-tab handoff must not prevent opening the File
+      // in an editor tab. Other errors still need to reach the caller.
+      if (error.name === "QuotaExceededError" || error.name === "SecurityError") {
+        return false;
+      }
+      throw error;
+    }
   }
-  
-  function reserveBrowserPendingDocumentPayload(id) {
-    localStorage.setItem(browserPendingDocumentStorageKey(id), JSON.stringify({
-      status: BROWSER_PENDING_DOCUMENT_RESERVED_STATUS,
-      createdAt: Date.now(),
-    }));
-  }
-  
+
   function isReservedBrowserPendingDocument(raw) {
     if (!raw) {
       return false;
@@ -153,7 +159,12 @@ export function createBrowserDocumentTabs(options) {
       return null;
     }
     const id = createBrowserPendingDocumentId();
-    reserveBrowserPendingDocumentPayload(id);
+    if (!storeBrowserPendingDocumentPayload(id, {
+      status: BROWSER_PENDING_DOCUMENT_RESERVED_STATUS,
+      createdAt: Date.now(),
+    })) {
+      return null;
+    }
     const opened = openBrowserTab(browserTabUrlForPendingDocument(id), { focus: false });
     if (!opened) {
       localStorage.removeItem(browserPendingDocumentStorageKey(id));
@@ -195,17 +206,21 @@ export function createBrowserDocumentTabs(options) {
       localStorage.removeItem(browserPendingDocumentStorageKey(id));
       return false;
     }
-    storeBrowserPendingDocumentPayload(id, payload);
-    return true;
+    return storeBrowserPendingDocumentPayload(id, payload);
   }
   
   async function openBrowserFileInNewTab(file) {
+    if (file.size > BROWSER_HANDOFF_MAX_BYTES) {
+      return false;
+    }
     const payload = await browserPendingDocumentPayloadFromFile(file);
     if (!payload) {
       return false;
     }
     const id = createBrowserPendingDocumentId();
-    storeBrowserPendingDocumentPayload(id, payload);
+    if (!storeBrowserPendingDocumentPayload(id, payload)) {
+      return false;
+    }
     const opened = openBrowserTab(browserTabUrlForPendingDocument(id));
     if (!opened) {
       localStorage.removeItem(browserPendingDocumentStorageKey(id));
@@ -221,7 +236,11 @@ export function createBrowserDocumentTabs(options) {
     const opened = [];
     const remainingFiles = [];
     for (const file of droppedFiles) {
-      const reserved = reserveBrowserPendingDocumentTab();
+      if (/\.journal$/i.test(file.name)) {
+        remainingFiles.push(file);
+        continue;
+      }
+      const reserved = file.size > BROWSER_HANDOFF_MAX_BYTES ? null : reserveBrowserPendingDocumentTab();
       if (reserved) {
         opened.push({ id: reserved.id, file, opened: reserved.opened });
       } else {
@@ -233,20 +252,35 @@ export function createBrowserDocumentTabs(options) {
     }
     focusBrowserTab(opened[opened.length - 1]?.opened);
     const writes = await Promise.allSettled(
-      opened.map(async ({ id, file }) => {
-        try {
-          await writeBrowserFileToPendingDocument(id, file);
-        } catch (error) {
-          localStorage.removeItem(browserPendingDocumentStorageKey(id));
-          throw error;
-        }
-      }),
+      opened.map(({ id, file }) => writeBrowserFileToPendingDocument(id, file)),
     );
+    const transferred = [];
+    for (const [index, result] of writes.entries()) {
+      const tab = opened[index];
+      if (result.status === "fulfilled" && result.value) {
+        transferred.push(tab);
+      } else {
+        const key = browserPendingDocumentStorageKey(tab.id);
+        if (isReservedBrowserPendingDocument(localStorage.getItem(key))) {
+          localStorage.removeItem(key);
+          try {
+            const url = new URL(tab.opened.location.href);
+            if (url.searchParams.get(BROWSER_PENDING_DOCUMENT_PARAM) === tab.id) {
+              tab.opened.close();
+            }
+          } catch {
+            // Leave a closed or navigated tab alone.
+          }
+        }
+        remainingFiles.push(tab.file);
+      }
+    }
     const rejected = writes.find((result) => result.status === "rejected");
     if (rejected) {
       throw rejected.reason;
     }
-    return { opened, remainingFiles };
+    remainingFiles.sort((a, b) => droppedFiles.indexOf(a) - droppedFiles.indexOf(b));
+    return { opened: transferred, remainingFiles };
   }
   
   function wait(ms) {
@@ -301,16 +335,17 @@ export function createBrowserDocumentTabs(options) {
       saveActiveDocumentTabState();
     }
     const freshTab = documentTabs.find((entry) => entry.id === tab.id) || tab;
-    if (!freshTab.currentDocument) {
+    const engineJson = await freshTab.editorEngine?.documentJson?.();
+    if (!engineJson && !freshTab.currentDocument) {
       return null;
     }
     return {
       title: freshTab.title || documentTitleFromState(),
       fileName: freshTab.currentFileName || null,
       filePath: freshTab.currentFilePath || null,
-      documentJson: JSON.stringify(freshTab.currentDocument),
+      documentJson: engineJson || JSON.stringify(canonicalChemSemaDocumentForSave(freshTab.currentDocument)),
       savedDocumentJson: freshTab.savedDocumentJson || null,
-      savedRevision: freshTab.savedRevision ?? null,
+      dirty: documentTabIsDirty(freshTab),
       zoomPercent: Number(freshTab.zoomPercent || 100),
     };
   }
@@ -325,7 +360,13 @@ export function createBrowserDocumentTabs(options) {
       return false;
     }
     await desktopFileHost.detachDocumentWindow(snapshot, screenX, screenY);
-    await closeDocumentTab(tabId, { skipUnsavedPrompt: true });
+    const currentTab = documentTabs.find((entry) => entry.id === tabId);
+    const current = await documentSnapshotFromTab(currentTab);
+    if (current?.documentJson === snapshot.documentJson
+      && current.filePath === snapshot.filePath
+      && current.dirty === snapshot.dirty) {
+      await closeDocumentTab(tabId, { skipUnsavedPrompt: true });
+    }
     return true;
   }
   
@@ -334,17 +375,17 @@ export function createBrowserDocumentTabs(options) {
       return false;
     }
     const documentData = JSON.parse(payload.documentJson);
-    await loadJsonDocumentIntoEditor(documentData, payload.fileName || null, payload.filePath || null);
+    await loadJsonDocumentIntoEditor(documentData, payload.fileName || null, payload.filePath || null, {
+      restoreRecovery: false,
+    });
     if (typeof payload.savedDocumentJson === "string") {
       state.savedDocumentJson = payload.savedDocumentJson;
-      state.savedRevision = Number.isFinite(Number(payload.savedRevision))
-        ? Number(payload.savedRevision)
-        : currentDocumentRevision();
-      refreshCommandAvailability();
+      state.savedRevision = currentDocumentRevision();
     }
-    if (Number.isFinite(Number(payload.zoomPercent))) {
-      setZoomPercent(Number(payload.zoomPercent));
+    if (payload.dirty) {
+      state.unsavedDocument = true;
     }
+    refreshCommandAvailability();
     saveActiveDocumentTabState();
     renderDocumentTabs();
     return true;
@@ -402,6 +443,7 @@ export function createBrowserDocumentTabs(options) {
       saveActiveDocumentTabState();
       renderDocumentTabs();
       fitView();
+      return state.editorEngine;
     } catch (error) {
       await closeDocumentTab(tab.id, { skipUnsavedPrompt: true });
       if (previousTabId && documentTabRuntime.activeDocumentTabId !== previousTabId) {
@@ -421,6 +463,9 @@ export function createBrowserDocumentTabs(options) {
     await appRuntimeReady;
     await finishActiveTextEditor(true);
     saveActiveDocumentTabState();
+    if (/\.journal$/i.test(normalizedPath)) {
+      return openDocumentPath(normalizedPath);
+    }
     const existingTab = documentTabForFilePath(normalizedPath);
     if (existingTab) {
       void desktopFileHost?.traceEvent?.("app.openDocumentPathInTab.activateExisting", {
@@ -478,6 +523,7 @@ export function createBrowserDocumentTabs(options) {
     if (!file) {
       return;
     }
+    if (/\.journal$/i.test(file.name)) return options.openRecoveryFile(await file.text());
     if (canUseBrowserTabs && await openBrowserFileInNewTab(file)) {
       return;
     }
@@ -509,6 +555,7 @@ export function createBrowserDocumentTabs(options) {
   }
   
   async function openDroppedDocumentFileInTab(file) {
+    if (/\.journal$/i.test(file?.name)) return options.openRecoveryFile(await file.text());
     if (!file) {
       return;
     }

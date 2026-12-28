@@ -21,8 +21,7 @@ export async function pdfPreviewBase64FromSvg(svgText) {
     jpegBytes,
     imageWidth: canvas.width,
     imageHeight: canvas.height,
-    pageWidthPt: Math.max(1, metrics.width * CSS_PX_TO_PT),
-    pageHeightPt: Math.max(1, metrics.height * CSS_PX_TO_PT),
+    ...pageSizePtFromMetrics(metrics),
   });
   return uint8ToBase64(pdfBytes);
 }
@@ -52,6 +51,17 @@ export async function pdfPreviewBase64FromSvgPages(pages) {
     });
   }
   return uint8ToBase64(buildImagePagesPdf(rendered));
+}
+
+export function svgPageSizePt(svgText) {
+  return pageSizePtFromMetrics(svgMetrics(svgText));
+}
+
+function pageSizePtFromMetrics({ width, height }) {
+  return {
+    pageWidthPt: Math.max(1, width * CSS_PX_TO_PT),
+    pageHeightPt: Math.max(1, height * CSS_PX_TO_PT),
+  };
 }
 
 function svgMetrics(svgText) {
