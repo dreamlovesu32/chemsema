@@ -52,9 +52,11 @@ Read the current format contract from:
 chemsema-cli capabilities --out capabilities.json --pretty
 ```
 
-As of protocol v1, editable inputs include `ccjs`, `ccjz`, `cdxml`, `cdx`, and
-`sdf`. Document outputs include `json`, `ccjs`, `ccjz`, `cdxml`, `cdx`, `sdf`,
-`svg`, `png`, and Windows-only `emf`. Capture output includes `svg` and `png`.
+As of protocol v1, editable inputs include `ccjs`, `ccjz`, `cdxml`, `cdx`, `sdf`,
+and `mol`. Document outputs include `json`, `ccjs`, `ccjz`, `cdxml`, `cdx`, `sdf`,
+`mol`, `svg`, `png`, and Windows-only `emf`. Capture output includes `svg` and `png`.
+Use `mol` for a single structure. MOL export ends at the `M  END` line.
+Choose `sdf` for multiple records or SD data fields.
 Chemical analysis outputs include `chemical-graph-v2`, `smiles`, `inchi`, and
 `inchi-key`. These analysis outputs describe a complete molecule; they are not
 all editable drawing formats.

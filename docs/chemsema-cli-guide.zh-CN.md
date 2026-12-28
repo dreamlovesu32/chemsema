@@ -95,7 +95,7 @@ chemsema-cli conformance [--out <report.json>] [--pretty]
 chemsema-cli inspect <input> [--include summary,objects,molecules,resources,styles] [--out <path>] [--pretty]
 chemsema-cli targets <input> [--out <path>] [--pretty]
 chemsema-cli context <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] [--radius <pt>] [--out <context.json>] [--capture-out <path.svg|path.png>] [--scale <n>|--width <px>|--height <px>] [--pretty]
-chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf] [--pretty]
+chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf|mol] [--pretty]
 chemsema-cli detail <input> --target <object:id|molecule:index|node:id|bond:id> [--summary-only] [--include-resource] [--out <detail.json>] [--pretty]
 chemsema-cli capture <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] [--selection-only] [--crop-bounds <minX,minY,maxX,maxY>] [--out <path.svg|path.png>] [--scale <n>|--width <px>|--height <px>] [--expand <pt>] [--expand-rel <fraction>] [--pretty]
 chemsema-cli copy <input> [--target <selector>] [--payload <payload.json>] [--no-copy] [--pretty]
@@ -132,7 +132,7 @@ npm run cli -- conformance --pretty
 
 格式治理命令：
 
-- `validate` 先验证 CCJZ manifest/hash 或 CCJS 文本结构；`structural` 再检查引擎文档不变量，`chemical` 显式校验每个可编辑分子图，`roundtrip` 按重复 `--target-format` 或逗号列表实际执行 CCJS/CCJZ/CDXML/CDX/SDF 导出再导入。SDF 无法表达非分子 scene 或 relation 时返回 confirmed information loss，而不是伪装无损。
+- `validate` 先验证 CCJZ manifest/hash 或 CCJS 文本结构；`structural` 再检查引擎文档不变量，`chemical` 显式校验每个可编辑分子图，`roundtrip` 按重复 `--target-format` 或逗号列表实际执行 CCJS/CCJZ/CDXML/CDX/SDF/MOL 导出再导入。SDF 和 MOL 无法表达非分子 scene 或 relation 时返回 confirmed information loss，而不是伪装无损。
 - `canonicalize` 和 `migrate` 必须显式给出不同的 `--out`，拒绝原地覆盖源文件。两者都通过权威引擎写出当前 CCJS 0.2；`migrate` 用于强调旧版/外部输入升级，`canonicalize` 用于当前文档规范化。
 - `schema ccjs-v0.2|ccjz-container|journal` 返回随 CLI 分发的机器可读 schema；`conformance` 执行内置确定性容器和 journal probe。跨 Rust/JavaScript/Python 的完整容器检查使用仓库命令 `npm run conformance:ccjz`。
 - `validate` 使用 `chemsema.validation-report.v1`；每个 issue 固定包含 code、stage、JSON Pointer/entry、规范条款、severity、information-loss 和 message。roundtrip 的语义指纹精确比较，有视觉表达的目标再比较去身份、数值规范化后的 primitive 多重集，显式容差为 2 pt。合同与仍需发布归档的 corpus/full profile 见 [CCJS 0.2 稳定化架构](./ccjs-v0.2-stability-architecture.zh-CN.md)。
@@ -240,6 +240,7 @@ npm run cli -- convert input.cdxml output --format emf
 | `cdxml` | yes | yes | ChemDraw XML |
 | `cdx` | yes | yes | ChemDraw binary |
 | `sdf` | yes | yes | MDL SD file |
+| `mol` | yes | yes | 单个结构的 MDL molfile。多条记录或需保留 SD 数据字段时请使用 SDF。 |
 | `svg` | no | yes | 矢量导出 |
 | `png` | no | yes | 位图导出，默认 `--scale 10`；可用 `--scale`、`--width` 或 `--height` 控制分辨率 |
 | `emf` | no | 仅 Windows | 直接导出 Enhanced Metafile 矢量文件；与 Office/OLE 预览共用同一绘制器 |

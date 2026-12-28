@@ -111,7 +111,7 @@ chemsema-cli conformance [--out <report.json>] [--pretty]
 chemsema-cli inspect <input> [--include summary,objects,molecules,resources,styles] [--out <path>] [--pretty]
 chemsema-cli targets <input> [--out <path>] [--pretty]
 chemsema-cli context <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] [--radius <pt>] [--out <context.json>] [--capture-out <path.svg|path.png>] [--scale <n>|--width <px>|--height <px>] [--pretty]
-chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf] [--pretty]
+chemsema-cli bundle <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] --out-dir <directory> [--context-radius <pt>] [--capture-format png|svg] [--capture-width <px>] [--capture-height <px>] [--capture-scale <n>] [--subset-format ccjs|ccjz|cdxml|cdx|sdf|mol] [--pretty]
 chemsema-cli detail <input> --target <object:id|molecule:index|node:id|bond:id> [--summary-only] [--include-resource] [--out <detail.json>] [--pretty]
 chemsema-cli capture <input> --target <selector> [--target <selector> ...] [--targets <selector;selector>] [--selection-only] [--crop-bounds <minX,minY,maxX,maxY>] [--out <path.svg|path.png>] [--scale <n>|--width <px>|--height <px>] [--expand <pt>] [--expand-rel <fraction>] [--pretty]
 chemsema-cli copy <input> [--target <selector>] [--payload <payload.json>] [--no-copy] [--pretty]
@@ -148,7 +148,7 @@ npm run cli -- conformance --pretty
 
 Format-governance commands:
 
-- `validate` first checks CCJZ manifest/hash integrity or CCJS text structure. `structural` also checks engine document invariants, `chemical` explicitly validates every editable molecular graph, and `roundtrip` performs actual export/import for repeated or comma-separated `--target-format` values covering CCJS/CCJZ/CDXML/CDX/SDF. SDF rejects non-molecule scenes or relations as confirmed information loss instead of claiming a lossless round trip.
+- `validate` first checks CCJZ manifest/hash integrity or CCJS text structure. `structural` also checks engine document invariants, `chemical` explicitly validates every editable molecular graph, and `roundtrip` performs actual export/import for repeated or comma-separated `--target-format` values covering CCJS/CCJZ/CDXML/CDX/SDF/MOL. SDF and MOL reject non-molecule scenes or relations as confirmed information loss instead of claiming a lossless round trip.
 - `canonicalize` and `migrate` require an explicit, distinct `--out` and refuse in-place source overwrite. Both write current CCJS 0.2 through the authoritative engine; `migrate` emphasizes legacy/external upgrade while `canonicalize` normalizes an already supported document.
 - `schema ccjs-v0.2|ccjz-container|journal` returns bundled machine-readable schemas. `conformance` runs built-in deterministic-container and journal probes. Use repository command `npm run conformance:ccjz` for the complete Rust/JavaScript/Python cross-reader check.
 - `validate` uses `chemsema.validation-report.v1`; every issue has a stable code, stage, JSON Pointer/entry, specification clause, severity, information-loss class, and message. Round-trip semantics compare exactly; visual targets additionally compare identity-scrubbed, numerically normalized primitive multisets with an explicit 2 pt tolerance. The remaining publication corpus/full-profile requirements are tracked in the [CCJS 0.2 stability contract](./ccjs-v0.2-stability-architecture.zh-CN.md).
@@ -264,6 +264,7 @@ Supported formats:
 | `cdxml` | yes | yes | ChemDraw XML |
 | `cdx` | yes | yes | ChemDraw binary |
 | `sdf` | yes | yes | MDL SD file |
+| `mol` | yes | yes | MDL molfile for one structure. Use SDF for multiple records or SD data fields. |
 | `svg` | - | yes | vector export |
 | `png` | - | yes | raster export. Defaults to `--scale 10`; use `--scale`, `--width`, or `--height` |
 | `emf` | - | Windows only | direct Enhanced Metafile vector export; uses the same renderer as Office/OLE previews |
