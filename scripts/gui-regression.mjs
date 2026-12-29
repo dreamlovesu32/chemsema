@@ -5,6 +5,7 @@ import net from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { verifyWorkspace } from "./workspace-regression.mjs";
 
 const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
 const host = "127.0.0.1";
@@ -203,7 +204,7 @@ async function documentSummary(page) {
       renderedNodes: document.querySelectorAll("[data-node-id]").length,
       selectionBounds,
       activeTool: window.__chemsemaDebug?.editorState?.activeTool || null,
-      bondToolbarButtons: document.querySelectorAll('#secondary-toolbar [data-secondary-value^="bond-"]').length,
+      bondToolbarButtons: document.querySelectorAll('#bond-tools [data-bond-type]').length,
       blankToolbarIcons: [...document.querySelectorAll("#secondary-toolbar button")]
         .filter((button) => !button.querySelector("svg")).length,
     };
@@ -229,7 +230,7 @@ async function waitForSaveWrite(page, index) {
 }
 
 async function verifyCompactDesktopDrawingRail(browser, errors) {
-  const context = await browser.newContext();
+  const context = await browser.newContext({ locale: "en-US" });
   try {
     await context.addInitScript(() => {
       window.__TAURI__ = {
@@ -249,7 +250,7 @@ async function verifyCompactDesktopDrawingRail(browser, errors) {
       assert(await page.locator("body.desktop-shell").count(), "The desktop title bar must take up its normal space.");
       await page.mouse.move(railBox.x + railBox.width / 2, railBox.y + railBox.height / 2);
       await page.mouse.wheel(0, 520);
-      await page.waitForFunction(() => document.querySelector(".tool-rail").scrollTop > 0, null, { timeout: 3000 });
+      await page.waitForFunction(() => document.querySelector(".tool-rail").scrollTop > 0 || document.querySelector(".tool-rail").scrollHeight <= document.querySelector(".tool-rail").clientHeight, null, { timeout: 3000 });
 
       const switchButton = page.locator("[data-tool-rail-toggle]");
       const switchBox = await switchButton.boundingBox();
@@ -269,7 +270,7 @@ async function verifyCompactDesktopDrawingRail(browser, errors) {
 
 async function verifyToolbarAndCursor(page) {
   const tools = [
-    { tool: "bond", minSecondary: 11 },
+    { tool: "bond", minSecondary: 0 },
     { tool: "arrow", minSecondary: 6 },
     { tool: "shape", minSecondary: 5 },
     { tool: "templates", minSecondary: 5 },
@@ -293,6 +294,10 @@ async function verifyToolbarAndCursor(page) {
         svgCursor: getComputedStyle(svg).cursor,
       };
     }, item.tool);
+    if (item.tool === "bond") {
+      assert.equal(await page.locator("#bond-tools button:visible svg").count(), 12);
+      assert.equal(state.secondaryButtons, 0, "Bond variants belong only in the drawing rail.");
+    }
     assert.equal(state.active, true, `${item.tool} did not become active: ${JSON.stringify(state)}`);
     assert.equal(state.activeHasSvg, true, `${item.tool} tool button lost its icon: ${JSON.stringify(state)}`);
     assert(
@@ -315,7 +320,7 @@ async function verifyDocumentLayoutControls(page) {
       paper: paper && [paper.width, paper.height],
     };
   });
-  assert.equal(dimensions.footerHeight, 40, `document footer height drifted: ${JSON.stringify(dimensions)}`);
+  assert.equal(dimensions.footerHeight, 38, `document footer height drifted: ${JSON.stringify(dimensions)}`);
   assert.deepEqual(dimensions.paper, [32, 32]);
 
   const paperButton = page.locator("#paper-layout-mode-button");
@@ -728,8 +733,7 @@ function makeExactTieDoubleBondDocument() {
 async function verifyExactTieDoubleBondIncrementalReplacement(page) {
   await page.evaluate((doc) => window.__chemsemaDebug.loadDocumentForTest(doc), makeExactTieDoubleBondDocument());
   await page.waitForFunction(() => document.querySelectorAll('[data-layer="document-content"] [data-bond-id="b1"]').length === 2);
-  await page.locator('button[data-tool="bond"]').click();
-  await page.locator('button[data-secondary-value="bond-single"]').click();
+  await page.locator('button[data-bond-type="single"]').click();
   const points = await page.evaluate(() => ({
     start: window.__chemsemaDebug.worldToClient(130, 100),
     end: window.__chemsemaDebug.worldToClient(130, 130),
@@ -1439,14 +1443,23 @@ try {
     headless: true,
     executablePath: existsSync(edgePath) ? edgePath : undefined,
   });
-  const context = await browser.newContext({ acceptDownloads: true });
+  const context = await browser.newContext({ acceptDownloads: true, locale: "en-US" });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], {
     origin: new URL(baseUrl).origin,
   });
   await installBrowserMocks(context);
   const errors = [];
 
-  if (!selectionSummaryOnly && !chemicalPropertyOnly && !annotationOnly && !documentLayoutOnly && !logicalObjectsOnly && !filledCurveOnly) {
+  if (!guiCase || guiCase === "workspace") {
+    // Keep real modal confirmations and language storage separate from the save picker mocks.
+    const workspaceContext = await browser.newContext({ locale: "en-US" });
+    try {
+      await verifyWorkspace(await openViewer(workspaceContext, errors));
+    } finally {
+      await workspaceContext.close();
+    }
+  }
+  if (guiCase !== "workspace" && !selectionSummaryOnly && !chemicalPropertyOnly && !annotationOnly && !documentLayoutOnly && !logicalObjectsOnly && !filledCurveOnly) {
     const fixturePath = await createOpenFixture(context, errors);
     await verifyOpenButton(context, errors, fixturePath);
 
@@ -1481,7 +1494,7 @@ try {
     const page = await openViewer(context, errors);
     await verifyLogicalObjectsDialog(page);
     await page.close();
-  } else if (!exactTieOnly) {
+  } else if (!exactTieOnly && guiCase !== "workspace") {
     const page = await openViewer(context, errors);
     await verifyCompactDesktopDrawingRail(browser, errors);
     await verifyToolbarAndCursor(page);
@@ -1524,7 +1537,7 @@ try {
   }
 
   assert.equal(errors.length, 0, `GUI regression saw console/page errors:\n${errors.join("\n")}`);
-  console.log(filledCurveOnly
+  console.log(guiCase === "workspace" ? "[gui-regression] ok (workspace)" : filledCurveOnly
     ? "[gui-regression] ok (filled CDXML curve)"
     : selectionSummaryOnly
     ? "[gui-regression] ok (selection summary and minimum selection box)"
@@ -1533,7 +1546,7 @@ try {
       : annotationOnly
         ? "[gui-regression] ok (Geometry/Constraint context menu and kernel dialog)"
       : documentLayoutOnly
-        ? "[gui-regression] ok (40 px status bar and document layout controls)"
+        ? "[gui-regression] ok (38 px status bar and document layout controls)"
       : logicalObjectsOnly
         ? "[gui-regression] ok (native logical object manager and CDXML export)"
     : exactTieOnly

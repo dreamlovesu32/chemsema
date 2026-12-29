@@ -76,6 +76,12 @@ export async function auditCoverage({ registry, scenarios, scenarioPaths = [] })
       if (typeof selector === "string" && selector.includes(".is-selected") && selector.includes("[data-tool=")) {
         errors.push(`Scenario ${scenario.id} action ${action.id} must use is-active for a primary data-tool completion.`);
       }
+      if (typeof selector === "string" && selector.includes("[data-bond-type=")) {
+        if (!selector.includes(".is-active") || action.target?.scope?.role !== "complementary"
+          || action.target.scope.name !== "Main Drawing Rail") {
+          errors.push(`Scenario ${scenario.id} action ${action.id} must target an active bond variant in the Main Drawing Rail.`);
+        }
+      }
       if (typeof selector === "string" && selector.includes(".is-active") && selector.includes("[data-secondary-value=")) {
         errors.push(`Scenario ${scenario.id} action ${action.id} must use is-selected for a secondary data-secondary-value completion.`);
       }

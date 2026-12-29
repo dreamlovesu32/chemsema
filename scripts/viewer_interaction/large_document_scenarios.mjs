@@ -287,11 +287,20 @@ export function createLargeDocumentInteractionScenarios(scope) {
         && entry.x < innerWidth - 80
         && entry.y > 120
         && entry.y < innerHeight - 80) || null;
+    // Imported orbital graphics can cover a carbon center (e.g. figure1.cdxml).
+    // Use the editor's hit test, then keep the original candidate if none resolve
+    // so a real failure to select any atom is still reported by the test.
+    const atoms = entries.filter(entry => !entry.label && (!entry.element || entry.element === "C") && entry.degree > 0);
+    const atom = atoms.find(entry => {
+      const engine = window.__chemsemaDebug.state.editorEngine;
+      const hit = JSON.parse(engine.contextHitTestJson(entry.worldX, entry.worldY));
+      return hit?.kind === "atom" && hit.nodeId === entry.id;
+    }) || atoms[0] || null;
     return {
       hover,
       bond: bondEntries[0] || bondTarget,
       label: entries.find((entry) => entry.label && entry.degree > 0) || null,
-      atom: entries.find((entry) => !entry.label && (!entry.element || entry.element === "C") && entry.degree > 0) || null,
+      atom,
       bracket,
       bracketCount,
       textObject: visibleObjectTarget("text"),

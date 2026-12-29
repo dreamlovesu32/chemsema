@@ -64,7 +64,7 @@ export class PlaywrightBrowserDriver {
       await waitForPort(host, port);
     }
     this.browser = await launchBrowser({ headless: true });
-    this.page = await this.browser.newPage({ viewport: this.profile.viewport });
+    this.page = await this.browser.newPage({ viewport: this.profile.viewport, locale: "en-US" });
     await this.page.context().tracing.start({ screenshots: true, snapshots: true, sources: false });
     this.traceStarted = true;
     this.page.setDefaultTimeout(30000);
@@ -114,7 +114,7 @@ export class PlaywrightBrowserDriver {
       const diagnostic = await this.page.evaluate(() => ({
         runtimeState: document.body.dataset.runtimeState || null,
         editorHidden: document.querySelector(".editor-shell")?.hidden ?? null,
-        bondButtons: [...document.querySelectorAll('button[aria-label="Bond"]')].map((button) => ({
+        bondButtons: [...document.querySelectorAll('#bond-tools button[data-bond-type]')].map((button) => ({
           hidden: button.hidden,
           display: getComputedStyle(button).display,
           visibility: getComputedStyle(button).visibility,

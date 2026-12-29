@@ -20,16 +20,18 @@ const baseEditorState = {
 };
 
 const html = renderSecondaryToolbarHtml(baseEditorState);
-const bondButtons = [...html.matchAll(/data-secondary-value="bond-[^"]+"/g)];
-const svgCount = [...html.matchAll(/<svg\b/g)];
-
-assert.equal(bondButtons.length, 11, "bond toolbar should render every bond tool");
-assert.equal(svgCount.length, 11, "bond toolbar buttons should not render blank icons when engine icons are unavailable");
-assert.match(
-  html,
-  /cc-bond-icon-static/,
-  "bond toolbar should use its declared static icons before kernel icons are ready",
-);
+assert.equal(html, "", "Bond tools should not be duplicated above the canvas");
+const rail = {
+  children: [],
+  ownerDocument: { createElement: () => ({ dataset: {}, classList: { toggle() {} }, setAttribute() {} }) },
+  appendChild(button) { this.children.push(button); return button; },
+};
+const root = { querySelector: selector => selector === "#bond-tools" ? rail : null, querySelectorAll: () => [] };
+syncPrimaryToolButtons(baseEditorState, root);
+syncPrimaryToolButtons({ ...baseEditorState, bondType: "double" }, root);
+assert.equal(rail.children.length, 12);
+assert.equal(new Set(rail.children.map(button => button.dataset.bondType)).size, 12);
+for (const button of rail.children) assert.match(button.innerHTML, /cc-bond-icon-static/);
 
 const textHtml = renderSecondaryToolbarHtml({
   ...baseEditorState,
@@ -181,12 +183,12 @@ assert.doesNotMatch(
   /id="template-panel-mode-button"/,
   "the template entry belongs to the left rail and must not be duplicated in the footer",
 );
-assert.match(indexHtml, /id="paper-layout-mode-button"/, "the 40 px footer should expose the paper-layout toggle");
-const stylesCss = fs.readFileSync(new URL("../viewer/styles.css", import.meta.url), "utf8");
+assert.match(indexHtml, /id="paper-layout-mode-button"/, "the footer should expose the paper-layout toggle");
+const stylesCss = fs.readFileSync(new URL("../viewer/workspace.css", import.meta.url), "utf8");
 assert.match(
   stylesCss,
-  /--selection-status-bar-height:\s*40px/,
-  "the document status bar should have the agreed 40 px height",
+  /--selection-status-bar-height:\s*38px/,
+  "the document status bar should have the compact 38 px height",
 );
 
 console.log("[toolbar-regression] ok");

@@ -69,7 +69,7 @@ function assert(condition, message) {
 }
 
 async function openViewer(browser) {
-  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+  const page = await browser.newPage({ locale: "en-US", viewport: { width: 1400, height: 1000 } });
   const errors = [];
   capturePageErrors(page, errors);
   await page.goto(`${baseUrl}?v=${Date.now()}`, { waitUntil: "domcontentloaded" });
