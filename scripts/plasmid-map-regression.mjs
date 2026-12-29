@@ -238,10 +238,13 @@ try {
   assert.ok(selectionBeforeRailSwitch, "the edited plasmid should remain selected");
   await page.locator("[data-tool-rail-toggle]").click();
   await page.locator('[data-tool-rail-toggle][aria-pressed="false"]').waitFor();
-  assert.equal(
-    await page.locator('[data-tool-rail="main"]:visible').count(),
-    11,
-    "switching back should restore the complete Main Drawing Rail",
+  // The A5 rail also contains a decorative divider. Check the tools themselves.
+  await page.locator('#bond-tools:visible button[data-bond-type="single"]:visible').waitFor();
+  assert.deepEqual(
+    await page.locator('button[data-tool-rail="main"]:visible')
+      .evaluateAll(buttons => buttons.map(button => button.dataset.tool).sort()),
+    ["arrow", "bracket", "chain", "orbital", "shape", "symbol", "table", "templates", "text", "tlc-plate"],
+    "switching back should restore every main drawing tool",
   );
   assert.equal(
     await page.evaluate(() => window.__chemsemaDebug.editorState.activeTool),
