@@ -133,7 +133,7 @@ impl Engine {
             Err(_) => return false,
         };
         // Coordinates generated from unspecified SMILES are not evidence
-        // of alkene configuration. Keep this distinction on open-chain C=C.
+        // of configuration. Preserve unknown geometry for both C=C and C=N.
         let mut adjacency = vec![Vec::new(); molecule.atoms.len()];
         for (index, edge) in molecule.bonds.iter().enumerate() {
             adjacency[edge.begin].push((index, edge.end));
@@ -143,8 +143,10 @@ impl Engine {
             let bond = &molecule.bonds[index];
             let (a, b) = (bond.begin, bond.end);
             if bond.kind != ChemicalBondKind::Double
-                || [a, b].iter().any(|&n| molecule.atoms[n].atomic_number != 6
-                    || !(2..=3).contains(&adjacency[n].len()))
+                || !supports_geometric_stereo([a, b].map(|n| {
+                    let atom = &molecule.atoms[n];
+                    (atom.atomic_number, atom.charge, adjacency[n].len())
+                }))
                 || sanitization.double_bond_stereo.iter().any(|st| st.bond_index == index)
             {
                 return false;
@@ -886,8 +888,13 @@ impl Engine {
     }
 }
 
-// SDF and CDXML encode ordinary alkene configuration in the drawing.
-// Recover slash directions only for unambiguous acyclic carbon double bonds.
+// A neutral imine N has one substituent and a lone pair. Use the same
+// eligibility rule when marking unspecified input and reading coordinates.
+fn supports_geometric_stereo(ends: [(u8, i32, usize); 2]) -> bool {
+    ends.iter().any(|e| e.0 == 6)
+        && ends.into_iter().all(|end| matches!(end, (6, _, 2..=3) | (7, 0, 2)))
+}
+
 // Compare successive shells. A tie is inconclusive, so do not assign E/Z
 // or draw a crossed bond solely from the position of equivalent branches.
 fn equivalent_alkene_branches<T: Ord>(
@@ -934,8 +941,14 @@ fn infer_imported_alkenes(
     use chemsema_chemistry::{DoubleBondConfiguration, DoubleBondStereo};
     let mut descriptors = Vec::new();
     use crate::{BondAbsoluteStereo, BondLinePattern};
-    let definite = |bond: &Bond| {
-        bond.stereo.is_none()
+    let definite = |bond: &Bond, endpoint: Option<&str>| {
+        // A wedge from a neighboring tetrahedral center still has a
+        // well-defined in-plane direction at its wide end.
+        let wedge = bond.stereo.as_ref().is_some_and(|stereo| {
+            matches!(stereo.kind.as_str(), "solid-wedge" | "hashed-wedge" | "hollow-wedge")
+                && endpoint == Some(stereo.wide_end.as_str())
+        });
+        (bond.stereo.is_none() || wedge)
             && bond.properties.query_orders.is_empty()
             // ChemDraw also writes BS=N on the single bonds flanking E/Z bonds.
             && (bond.order == 1 || bond.properties.absolute_stereo != BondAbsoluteStereo::None)
@@ -945,12 +958,11 @@ fn infer_imported_alkenes(
                 bond.line_styles.right,
             ]
             .contains(&BondLinePattern::Wavy)
-            && bond
+            && matches!((wedge, bond
                 .meta
                 .pointer("/import/sdf/stereo")
                 .and_then(Value::as_i64)
-                .unwrap_or(0)
-                == 0
+                .unwrap_or(0)), (_, 0) | (true, 1 | 6))
     };
     let mut neighbors = vec![Vec::new(); nodes.len()];
     for (i, bond) in bonds.iter().enumerate() {
@@ -959,7 +971,7 @@ fn infer_imported_alkenes(
     }
     for (i, &source) in display.iter().enumerate() {
         if bonds[i].kind != ChemicalBondKind::Double
-            || !definite(source)
+            || !definite(source, None)
             || !(source.meta.pointer("/import/sdf").is_some()
                 || source.meta.pointer("/import/cdxml").is_some()
                 || source.meta.get("alkeneStyleEdited").is_some())
@@ -967,9 +979,9 @@ fn infer_imported_alkenes(
             continue;
         }
         let (a, b) = (bonds[i].begin, bonds[i].end);
-        if [a, b]
-            .iter()
-            .any(|&v| nodes[v].atomic_number != 6 || !(2..=3).contains(&neighbors[v].len()))
+        if !supports_geometric_stereo([a, b].map(|v| {
+            (nodes[v].atomic_number, nodes[v].charge, neighbors[v].len())
+        }))
         {
             continue;
         }
@@ -1005,7 +1017,11 @@ fn infer_imported_alkenes(
                 }
                 let neighbor = nodes[other];
                 if bonds[edge].kind != ChemicalBondKind::Single
-                    || !definite(display[edge])
+                    || !definite(display[edge], Some(if bonds[edge].begin == center {
+                        "begin"
+                    } else {
+                        "end"
+                    }))
                     || (neighbors[center].len() == 2
                         && neighbor.atomic_number == 1
                         && neighbor.atom_properties.isotope_mass.is_none())
@@ -1662,6 +1678,13 @@ mod tests {
     #[test]
     fn sdf_alkene_substituents_can_differ_beyond_the_first_shell() {
         for text in [
+            "C/C=C/[C@H](O)C",
+            r"C/C=C\[C@H](O)C",
+            "C/C=N/O",
+            r"C/C=N\O",
+            "C/C(=N/O)C(C)C",
+            r"C/C(=N\O)C(C)C",
+            "CC=NO",
             "F/C=C(/C=C/F)C=C",
             "F/C=C(/C=C/F)C=C/Br",
             r"C(/Br)(Cl)=C(I)\C=C\F",
