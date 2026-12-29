@@ -285,6 +285,8 @@ export function createEditorToolbarHost(options) {
     editorState.colorPalette = currentToolbarColorPalette(editorState.documentColors);
     editorState.elementPalette = currentElementPalette();
     secondaryToolbar.innerHTML = renderSecondaryToolbarHtml(editorState);
+    const source = editorState.activeTool === "delete" ? editorState.secondaryToolbarTool : editorState.activeTool;
+    secondaryToolbar.dataset.contextTool = editorState.toolRailMode === "templates" ? "library" : source;
     textSymbolPalette?.setElementPayload?.(editorState.elementPalette);
     syncPrimaryToolButtons(editorState, document);
   }

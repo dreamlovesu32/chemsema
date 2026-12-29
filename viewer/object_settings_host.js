@@ -1,3 +1,5 @@
+import { PT_PER_CM } from "./units.js";
+
 export function createObjectSettingsHost({ root = document.body, engine, commandEngine, onApply } = {}) {
   return {
     async chooseObjectSettings() {
@@ -37,6 +39,9 @@ class ObjectSettingsDialog {
     this.root = root;
     this.payload = normalizePayload(payload);
     this.apply = apply;
+    // Store edits in points (or percent). The unedited values sent for display
+    // are rounded by the engine and must never be written back to the selection.
+    this.edits = new Map();
     this.unit = this.payload.unit || "cm";
     this.backdrop = null;
   }
@@ -70,6 +75,7 @@ class ObjectSettingsDialog {
             </select>
           </label>
         </div>
+        <p class="object-settings-scope">Changes affect the selection only.</p>
         <div class="object-settings-grid">
           ${this.payload.fields.map((field) => this.fieldHtml(field)).join("")}
         </div>
@@ -85,7 +91,7 @@ class ObjectSettingsDialog {
     return `
       <label>
         <span>${escapeHtml(field.label)}</span>
-        <input name="${escapeHtml(field.key)}" type="text" inputmode="decimal">
+        <input name="${escapeHtml(field.key)}" type="text" inputmode="decimal" placeholder="${field.mixed ? "Mixed" : ""}">
         <em data-object-setting-unit-for="${escapeHtml(field.key)}">${escapeHtml(unitForField(field, this.unit))}</em>
       </label>
     `;
@@ -98,6 +104,7 @@ class ObjectSettingsDialog {
       }
     });
     this.backdrop.addEventListener("keydown", (event) => {
+      event.stopPropagation();
       if (event.key === "Escape") {
         this.close(false);
       }
@@ -106,7 +113,25 @@ class ObjectSettingsDialog {
       event.preventDefault();
       void this.submit();
     });
+    this.backdrop.addEventListener("input", ({ target }) => {
+      const field = this.payload.fields.find(({ key }) => key === target.name);
+      if (!field) return;
+      const raw = target.value.trim();
+      const value = Number(raw);
+      const scale = unitForField(field, this.unit) === "cm" ? PT_PER_CM : 1;
+      const valid = !raw || (Number.isFinite(value * scale) && (value > 0 || (value === 0 && field.key === "marginWidth")));
+      target.classList.toggle("is-invalid", !valid);
+      target.setAttribute("aria-invalid", String(!valid));
+      if (!raw || value === displayValueForField(field, this.unit)) this.edits.delete(field.key);
+      else if (valid) this.edits.set(field.key, value * scale);
+    });
     this.backdrop.querySelector("[name='unit']").addEventListener("change", (event) => {
+      const invalid = this.backdrop.querySelector(".is-invalid");
+      if (invalid) {
+        event.target.value = this.unit;
+        invalid.focus();
+        return;
+      }
       this.unit = event.target.value === "pt" ? "pt" : "cm";
       this.populate();
     });
@@ -118,7 +143,10 @@ class ObjectSettingsDialog {
       const input = this.backdrop.querySelector(`[name='${cssEscape(field.key)}']`);
       const unitLabel = this.backdrop.querySelector(`[data-object-setting-unit-for='${cssEscape(field.key)}']`);
       if (input) {
-        input.value = formatNumber(displayValueForField(field, this.unit));
+        const scale = unitForField(field, this.unit) === "cm" ? PT_PER_CM : 1;
+        input.value = this.edits.has(field.key)
+          ? String(Number((this.edits.get(field.key) / scale).toPrecision(9)))
+          : formatNumber(displayValueForField(field, this.unit));
         input.classList.remove("is-invalid");
       }
       if (unitLabel) {
@@ -127,30 +155,18 @@ class ObjectSettingsDialog {
     }
   }
 
-  values() {
-    const values = {};
-    for (const field of this.payload.fields) {
-      const input = this.backdrop.querySelector(`[name='${cssEscape(field.key)}']`);
-      const rawValue = String(input?.value ?? "").trim();
-      input.classList.remove("is-invalid");
-      if (!rawValue) {
-        continue;
-      }
-      const value = Number(rawValue);
-      values[field.key] = value;
-    }
-    return values;
-  }
-
   async submit() {
-    const values = this.values();
-    if (!values) {
-      return;
-    }
+    const invalid = this.backdrop.querySelector(".is-invalid");
+    if (invalid) return invalid.focus();
+    if (!this.edits.size) return this.close(false);
+    const submit = this.backdrop.querySelector("[type=submit]");
+    if (submit.disabled) return;
+    submit.disabled = true;
     try {
-      const changed = await this.apply({ unit: this.unit, values });
+      const changed = await this.apply({ unit: "pt", values: Object.fromEntries(this.edits) });
       this.close(changed);
     } catch {
+      submit.disabled = false;
       const first = this.backdrop.querySelector("input");
       first?.classList.add("is-invalid");
       first?.focus?.();

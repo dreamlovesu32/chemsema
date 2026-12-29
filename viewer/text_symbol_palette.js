@@ -1,3 +1,5 @@
+import { icon } from "./interface_icons.js";
+
 export function createTextSymbolPalette({
   mount,
   payload,
@@ -49,14 +51,14 @@ export function createTextSymbolPalette({
   elementToggle.type = "button";
   elementToggle.className = "quick-palette-toggle quick-palette-toggle-element";
   elementToggle.dataset.quickPaletteMode = "element";
-  elementToggle.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="16.5" text-anchor="middle" font-size="10pt" font-family="Arial, Helvetica, sans-serif">P</text></svg>`;
-  const elementToggleText = elementToggle.querySelector("text");
+  elementToggle.innerHTML = icon("periodic") + '<span class="active-element"></span>';
+  const elementToggleText = elementToggle.querySelector(".active-element");
 
   const symbolToggle = document.createElement("button");
   symbolToggle.type = "button";
   symbolToggle.className = "quick-palette-toggle quick-palette-toggle-symbol";
   symbolToggle.dataset.quickPaletteMode = "symbol";
-  symbolToggle.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="16.5" text-anchor="middle" font-size="10pt" font-family="Arial, Helvetica, sans-serif">&#937;</text></svg>`;
+  symbolToggle.innerHTML = icon("omega");
 
   controls.append(elementToggle, symbolToggle);
   root.append(controls, panel);
@@ -198,6 +200,8 @@ export function createTextSymbolPalette({
     const titleText = mode === "element" ? elementCatalog.title : symbolCatalog.title;
     if (elementToggleText) {
       elementToggleText.textContent = elementCatalog.current.symbol || "P";
+      elementToggleText.hidden = !(open && mode === "element");
+      elementToggle.querySelector("svg").style.display = elementToggleText.hidden ? "" : "none";
     }
     title.textContent = titleText;
     panel.setAttribute("aria-label", titleText);

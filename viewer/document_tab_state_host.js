@@ -1,3 +1,4 @@
+import { icon } from "./interface_icons.js";
 import { withOfficeWrite } from "./office_write_queue.js";
 export function createDocumentTabStateHost(scope) {
   const { state, documentTabs, documentTabsRoot, tabStateKeys, getActiveDocumentTabId, setActiveDocumentTabId, getActiveTextEditor, setActiveTextEditor, setActiveSelectionGesture, getDocumentTabInteractions, textEditorLayer, getZoomPercent, setStoredZoomPercent, syncWindowTitle, syncEngineToolState, syncZoomControl, renderSecondaryToolbar, renderDocument, refreshCommandAvailability, finishActiveTextEditor, desktopFileHost, syncDocumentFromEngine, scheduleDeferredDocumentSync, confirmCloseDocumentTab, resetEditorEngine, fitView, escapeHtml } = scope;
@@ -381,7 +382,7 @@ export function createDocumentTabStateHost(scope) {
       const dragging = getDocumentTabInteractions()?.isDetaching(tab.id);
       return `
         <div class="document-tab${active ? " is-active" : ""}${dragging ? " is-dragging" : ""}" role="tab" tabindex="0" aria-selected="${active ? "true" : "false"}" data-document-tab-id="${tab.id}" title="${title}">
-          <span class="document-tab-title">${title}</span>
+          ${icon("tab")}<span class="document-tab-title">${title}</span>
           <button class="document-tab-close" type="button" data-document-tab-close="${tab.id}" aria-label="Close ${title}" title="Close">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10"/><path d="M17 7 7 17"/></svg>
           </button>

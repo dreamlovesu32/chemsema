@@ -219,6 +219,7 @@ export function createEditorStateRuntimeHost(scope) {
   }
 
   function refreshCommandAvailability() {
+    scope.syncWorkspace?.();
     refreshTextHistoryButtons();
     void updateCanvasContextMenuAvailability();
   }

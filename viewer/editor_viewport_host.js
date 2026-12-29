@@ -340,6 +340,7 @@ export function createEditorViewportHost(options) {
       return;
     }
     const value = String(zoomPercent);
+    options.onZoomChanged?.(zoomPercent);
     const documentZoom = zoomInput.querySelector("option[data-document-zoom]");
     if (documentZoom?.value !== value) {
       documentZoom?.remove();

@@ -61,6 +61,7 @@ import { createEditorDocumentRenderer } from "./editor_document_renderer.js?v=20
 import { createEditorReadHost } from "./editor_read_host.js";
 import { createEditorRuntimeHost } from "./editor_runtime_host.js";
 import { createEditorStateRuntimeHost } from "./editor_state_runtime_host.js";
+import { updateWorkspace } from "./workspace.js";
 import { createEditorToolbarHost } from "./editor_toolbar_host.js";
 import { createEditorViewportHost } from "./editor_viewport_host.js";
 import { createEditorPointerController } from "./editor_pointer_controller.js?v=20260629-deep-stability";
@@ -377,11 +378,6 @@ const {
   imageFileInput,
   textEditorLayer,
 } = createAppDomRefs();
-// Browser file handoff can fall back to in-page tabs. Keep the tab list
-// outside the hidden native window controls in that case.
-if (!desktopFileHost?.available && documentTabsRoot && desktopTitlebar) {
-  desktopTitlebar.before(documentTabsRoot);
-}
 const runtimeGate = createRuntimeGate();
 const documentLayoutHost = createDocumentLayoutHost({
   root: document.body,
@@ -1031,6 +1027,7 @@ const {
 } = editorReadHost;
 
 const editorViewportHost = createEditorViewportHost({
+  onZoomChanged: value => { document.getElementById("workspace-zoom").textContent = value + "%"; },
   state,
   viewerSvg,
   viewerContainer,
@@ -1637,6 +1634,7 @@ editorStateRuntimeHost = createEditorStateRuntimeHost({
   markCurrentDocumentSaved,
   canSaveCurrentDocument,
   updateCanvasContextMenuAvailability,
+  syncWorkspace: () => updateWorkspace(state, editorState, currentSelectionItemCount()),
 });
 function renderSelectionOnlyUpdate(...args) { return editorStateRuntimeHost.renderSelectionOnlyUpdate(...args); }
 function selectClickTarget(...args) { return editorStateRuntimeHost.selectClickTarget(...args); }
@@ -1969,7 +1967,10 @@ const editorToolbarHost = createEditorToolbarHost({
   uiActions,
 });
 
-function renderSecondaryToolbar(...args) { return editorToolbarHost.renderSecondaryToolbar(...args); }
+function renderSecondaryToolbar() {
+  editorToolbarHost.renderSecondaryToolbar();
+  updateWorkspace(state, editorState, currentSelectionItemCount());
+}
 function currentDocumentColors(...args) { return editorToolbarHost.currentDocumentColors(...args); }
 function currentToolbarColorPalette(...args) { return editorToolbarHost.currentToolbarColorPalette(...args); }
 function currentElementPalette(...args) { return editorToolbarHost.currentElementPalette(...args); }
@@ -2425,6 +2426,10 @@ function loadInitialDocumentTabs(...args) { return editorRuntimeHost.loadInitial
 ensureTextSymbolPalette();
 
 bindEditorControls({
+  contextMenuHost: canvasContextMenuHost,
+  activateTab: activateDocumentTab,
+  openLayout: documentLayoutHost.openDialog,
+  openSmiles: () => smilesDialogHost.open(currentViewportCenterWorld()),
   state,
   editorState,
   desktopFileHost,
@@ -2533,7 +2538,10 @@ window.addEventListener("lostpointercapture", uiActions.listener("editor.capture
     return editorPointerController.cancelActivePointerGesture(event.pointerId);
   }
 }));
-window.addEventListener("pointerup", () => {
+window.addEventListener("pointerup", (event) => {
+  // The pointer controller owns captured releases, including asynchronous commits.
+  // Clearing their transform here can restore the old SVG after the model has moved.
+  if (event.defaultPrevented) return;
   queueMicrotask(() => {
     if (!activeSelectionGesture) {
       clearDocumentObjectPreviewTransform();

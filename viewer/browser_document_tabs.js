@@ -620,8 +620,11 @@ export function createBrowserDocumentTabs(options) {
   }
   
   async function confirmApplyDocumentStylePreset(preset) {
-    const label = preset === "acs-document-1996" ? "ACS 1996" : "Default";
-    const message = `Apply ${label} to this document? This will rescale the drawing and update existing bond, label, and graphic metrics.`;
+    const chinese = globalThis.document?.documentElement?.lang === "zh-CN";
+    const label = preset === "acs-document-1996" ? "ACS 1996" : chinese ? "默认" : "Default";
+    const message = chinese
+      ? `将“${label}”应用到整篇文档？这会缩放已有图形，重设化学键、标签和图形参数，并影响后续绘制。可撤销。`
+      : `Apply ${label} to this document? This will rescale the drawing, reset bond, label and graphic metrics, and affect new drawings. You can undo this change.`;
     if (desktopFileHost?.confirmApplyStylePreset) {
       return desktopFileHost.confirmApplyStylePreset(label, message);
     }

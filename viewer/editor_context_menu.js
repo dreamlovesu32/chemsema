@@ -1,3 +1,5 @@
+import { menuIcon } from "./interface_icons.js";
+import { localizeControls } from "./interface_language.js";
 import { editChromatographyProperties } from "./chromatography_dialog.js";
 import { editSpectrumAxes } from "./spectrum_axes_dialog.js";
 
@@ -70,19 +72,16 @@ export function createCanvasContextMenuHost(options) {
     if (!submenu) {
       return;
     }
-    submenu.style.left = "";
-    submenu.style.right = "";
-    submenu.style.top = "-4px";
-    const placement = contextSubmenuPlacement(
-      entry.getBoundingClientRect(),
-      submenu.getBoundingClientRect(),
-      availableViewportBounds(),
-    );
-    submenu.style.top = `${placement.offsetTop}px`;
-    if (placement.openLeft) {
-      submenu.style.left = "auto";
-      submenu.style.right = "calc(100% - 2px)";
-    }
+    // A long menu scrolls independently of its flyouts on compact displays.
+    const rect = entry.getBoundingClientRect();
+    const bounds = availableViewportBounds();
+    submenu.style.maxHeight = Math.max(0, bounds.bottom - bounds.top - 12) + "px";
+    submenu.style.left = rect.right - 2 + "px";
+    submenu.style.top = rect.top - 4 + "px";
+    const box = submenu.getBoundingClientRect();
+    const placement = contextSubmenuPlacement(rect, box, bounds);
+    submenu.style.top = rect.top + placement.offsetTop + "px";
+    if (placement.openLeft) submenu.style.left = Math.max(bounds.left + 6, rect.left - box.width + 2) + "px";
   }
 
   function uniformValue(values) {
@@ -154,6 +153,36 @@ export function createCanvasContextMenuHost(options) {
     };
     menu.addEventListener("focusin", scheduleSubmenuPosition);
     menu.addEventListener("pointerover", scheduleSubmenuPosition);
+    menu.addEventListener("scroll", (event) => {
+      for (const entry of event.target.querySelectorAll(":scope > .has-submenu:is(:hover,:focus-within)")) {
+        positionSubmenu(entry);
+      }
+    }, true);
+    menu.addEventListener("keydown", (event) => {
+      const item = event.target.closest(".canvas-context-menu-item");
+      if (!item) return;
+      event.stopPropagation();
+      const level = item.closest("[role=menu]");
+      const current = level.parentElement.closest(".canvas-context-menu-entry");
+      const first = item.nextElementSibling?.querySelector("button:enabled");
+      if (event.key === "Escape" || event.key === "Tab") {
+        closeCanvasContextMenu();
+        options.focusCanvas?.();
+      } else if (event.key === "ArrowRight" && first) {
+        positionSubmenu(item.parentElement);
+        first.focus();
+      } else if (event.key === "ArrowLeft" && current) {
+        current.querySelector("button").focus();
+      } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        const buttons = [...level.querySelectorAll(":scope > .canvas-context-menu-entry > button:enabled")];
+        const index = buttons.indexOf(item);
+        const delta = event.key === "ArrowUp" ? -1 : 1;
+        const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+          : (index + delta + buttons.length) % buttons.length;
+        buttons[next]?.focus();
+      } else return;
+      event.preventDefault();
+    });
 
     return menu;
   }
@@ -231,14 +260,14 @@ export function createCanvasContextMenuHost(options) {
 
     const check = document.createElement("span");
     check.className = "canvas-context-menu-check";
-    check.textContent = item.checked ? "*" : "";
+    check.innerHTML = item.checked ? "✓" : menuIcon(item.label);
     const label = document.createElement("span");
     label.className = "canvas-context-menu-label";
     label.textContent = item.label || "";
     const shortcut = document.createElement("span");
     shortcut.className = "canvas-context-menu-shortcut";
     const copySmiles = item.command === "chemical-copy" && item.value === "smiles";
-    shortcut.textContent = item.submenu?.length ? ">" : item.shortcut || (copySmiles ? "Ctrl+Alt+C" : "");
+    shortcut.textContent = item.submenu?.length ? "›" : item.shortcut || (copySmiles ? "Ctrl+Alt+C" : "");
     if (copySmiles) {
       button.setAttribute("aria-keyshortcuts", "Control+Alt+C");
     }
@@ -268,6 +297,7 @@ export function createCanvasContextMenuHost(options) {
     renderedMenuItemsJson = itemsJson;
     canvasContextMenu.innerHTML = "";
     items.forEach((item) => canvasContextMenu.appendChild(canvasContextMenuItem(item)));
+    localizeControls(canvasContextMenu);
   }
 
   async function openCanvasContextMenu(event) {
@@ -296,9 +326,11 @@ export function createCanvasContextMenuHost(options) {
     renderCanvasContextMenu(await buildCanvasContextMenuItems(hit));
     canvasContextMenu.hidden = false;
     const margin = 6;
+    const bounds = availableViewportBounds();
+    canvasContextMenu.style.maxHeight = Math.max(0, bounds.bottom - bounds.top - margin * 2) + "px";
+    canvasContextMenu.scrollTop = 0;
     const width = canvasContextMenu.offsetWidth;
     const height = canvasContextMenu.offsetHeight;
-    const bounds = availableViewportBounds();
     const left = Math.max(bounds.left + margin, Math.min(event.clientX, bounds.right - width - margin));
     const top = Math.max(bounds.top + margin, Math.min(event.clientY, bounds.bottom - height - margin));
     canvasContextMenu.style.left = `${left}px`;
@@ -370,11 +402,11 @@ export function createCanvasContextMenuHost(options) {
     return uniformValue(lines.map((object) => object.payload?.arrowHead?.[endpoint] || "none"));
   }
 
-  async function buildCanvasContextMenuItems(hit) {
+  async function buildCanvasContextMenuItems(hit, { includeClipboard = true } = {}) {
     if (!options.state().editorEngine?.contextMenuJson) {
       return [];
     }
-    const hasPaste = await currentClipboardHasPasteContent();
+    const hasPaste = includeClipboard && await currentClipboardHasPasteContent();
     return options.parseEngineJson(
       await options.state().editorEngine.contextMenuJson(JSON.stringify(hit || { kind: "canvas" }), hasPaste),
       [],
@@ -1078,6 +1110,8 @@ export function createCanvasContextMenuHost(options) {
 
   return {
     canvasContextMenu,
+    buildCanvasContextMenuItems,
+    runCanvasContextMenuCommand,
     copyChemicalAnalysis,
     updateCanvasContextMenuAvailability,
     closeCanvasContextMenu,

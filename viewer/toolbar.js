@@ -1,3 +1,4 @@
+import { icon } from "./interface_icons.js";
 import { cssPxToPt } from "./units.js";
 
 export const TEXT_FONT_OPTIONS = [
@@ -445,25 +446,6 @@ function textFormatIconSvg(kind, editorState = null) {
   return editorState?.textIconSvgs?.[kind] || "";
 }
 
-function selectModeIconSpec(mode = "box") {
-  if (mode === "free") {
-    return {
-      title: "Free selection",
-      svg: iconSvg(
-        `<path class="cc-stroke" d="M7 8.1c2.2-3 8.2-3.1 10.4-.1 2.8 3.8-.4 8.9-6.1 8.8-5.2-.1-8.1-4-6.1-7.2.6-.9 1.4-1.5 2.6-1.9" stroke-dasharray="2.05 2.05"/>`,
-        "cc-tool-icon cc-select-mode-icon",
-      ),
-    };
-  }
-  return {
-    title: "Box selection",
-    svg: iconSvg(
-      `<rect class="cc-stroke" x="5.2" y="5.2" width="13.6" height="13.6" rx="1.5" stroke-dasharray="2.1 2.1"/>`,
-      "cc-tool-icon cc-select-mode-icon",
-    ),
-  };
-}
-
 function arrangeIconSvg(kind) {
   const icons = {
     "align-left": `<path class="cc-guide" d="M6 5v14"/><path class="cc-stroke-strong" d="M9 7h9"/><path class="cc-stroke-strong" d="M9 12h6"/><path class="cc-stroke-strong" d="M9 17h11"/>`,
@@ -493,7 +475,7 @@ function commandIconSvg(name) {
     "zoom-in": iconSvg(`<circle class="cc-stroke" cx="10.3" cy="10.3" r="6"/><path class="cc-stroke" d="m14.8 14.8 5.2 5.2"/><path class="cc-stroke" d="M10.3 7.2v6.2"/><path class="cc-stroke" d="M7.2 10.3h6.2"/>`, "cc-command-icon"),
     "zoom-out": iconSvg(`<circle class="cc-stroke" cx="10.3" cy="10.3" r="6"/><path class="cc-stroke" d="m14.8 14.8 5.2 5.2"/><path class="cc-stroke" d="M7.2 10.3h6.2"/>`, "cc-command-icon"),
     fit: iconSvg(`<path class="cc-stroke" d="M4.5 9V4.5H9"/><path class="cc-stroke" d="M19.5 9V4.5H15"/><path class="cc-stroke" d="M4.5 15v4.5H9"/><path class="cc-stroke" d="M19.5 15v4.5H15"/><rect class="cc-stroke" x="8.1" y="8.1" width="7.8" height="7.8"/>`, "cc-command-icon"),
-    select: selectModeIconSpec("box").svg,
+    select: icon("boxsel"),
     text: iconSvg(`<path class="cc-stroke" d="M7.5 19 12 5.1 16.5 19"/><path class="cc-stroke" d="M9 14.1h6"/>`, "cc-tool-icon"),
     arrow: straightArrowSvg(),
     shape: iconSvg(`<rect class="cc-shape cc-empty-fill" x="5.5" y="5.5" width="10.2" height="10.2"/><circle class="cc-shape cc-empty-fill" cx="16.8" cy="16.8" r="3.45"/>`, "cc-tool-icon"),
@@ -562,7 +544,7 @@ export function syncPrimaryChromeIcons(root = document) {
     deleteToolButton.innerHTML = deleteSvg;
   }
   for (const [tool, svg] of [
-    ["select", selectModeIconSpec("box").svg],
+    ["select", icon("boxsel")],
     ["text", commandIconSvg("text")],
     ["arrow", arrowIconSvg("solid")],
     ["bracket", generatedBracketIconSvg("round")],
@@ -590,7 +572,7 @@ export function renderSecondaryToolbarHtml(editorState) {
     ? (editorState.secondaryToolbarTool || "bond")
     : editorState.activeTool;
   if (activeTool === "bond") {
-    return bondToolbarHtml(editorState);
+    return "";
   }
   if (activeTool === "delete") {
     return "";
@@ -888,16 +870,26 @@ function bondToolIconSpec(type = "single", editorState = null) {
 }
 
 function syncPrimaryBondToolButton(editorState, root) {
-  const bondButton = root.querySelector('.tool-button[data-tool="bond"]');
-  if (!bondButton) {
-    return;
+  const group = root.querySelector("#bond-tools");
+  if (!group) return;
+  for (const [index, type] of BOND_TOOL_ICON_TYPES.entries()) {
+    const { title, svg } = bondToolIconSpec(type, editorState);
+    const button = group.children[index] || group.appendChild(group.ownerDocument.createElement("button"));
+    if (!button.dataset.bondType) {
+      button.type = "button";
+      button.className = "tool-button";
+      button.dataset.bondType = type;
+      button.title = title;
+      button.setAttribute("aria-label", title);
+    }
+    if (button.iconSource !== svg) {
+      button.innerHTML = svg;
+      button.iconSource = svg;
+    }
+    const active = editorState.activeTool === "bond" && editorState.bondType === type;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
   }
-  const spec = bondToolIconSpec(editorState.bondType, editorState);
-  if (spec.svg) {
-    bondButton.innerHTML = spec.svg;
-  }
-  bondButton.setAttribute("aria-label", spec.title);
-  bondButton.setAttribute("title", spec.title);
 }
 
 function syncPrimaryArrowToolButton(editorState, root) {
@@ -905,20 +897,20 @@ function syncPrimaryArrowToolButton(editorState, root) {
   if (!arrowButton) {
     return;
   }
-  arrowButton.innerHTML = currentArrowIconSvg(editorState);
+  arrowButton.innerHTML = editorState.arrowType === "solid" && editorState.arrowHeadSize === "small"
+    ? icon("arrow") : currentArrowIconSvg(editorState);
   arrowButton.setAttribute("aria-label", currentArrowTitle(editorState));
   arrowButton.setAttribute("title", currentArrowTitle(editorState));
 }
 
 function syncPrimarySelectToolButton(editorState, root) {
-  const selectButton = root.querySelector('.tool-button[data-tool="select"]');
-  if (!selectButton) {
-    return;
+  for (const button of root.querySelectorAll("[data-select-mode]")) {
+    const mode = button.dataset.selectMode;
+    if (!button.firstElementChild) button.innerHTML = icon(mode === "free" ? "lasso" : "boxsel");
+    const active = editorState.activeTool === "select" && (editorState.selectMode || "box") === mode;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
   }
-  const spec = selectModeIconSpec(editorState.selectMode || "box");
-  selectButton.innerHTML = spec.svg;
-  selectButton.setAttribute("aria-label", spec.title);
-  selectButton.setAttribute("title", spec.title);
 }
 
 function syncPrimaryTemplateToolButton(editorState, root) {
@@ -937,7 +929,7 @@ function syncPrimaryChainToolButton(editorState, root) {
   if (!chainButton) {
     return;
   }
-  chainButton.innerHTML = chainToolIconSvg(editorState);
+  chainButton.innerHTML = icon("zig");
   chainButton.setAttribute("aria-label", "Chain");
   chainButton.setAttribute("title", "Chain");
 }
@@ -947,10 +939,7 @@ function syncPrimaryTextToolButton(editorState, root) {
   if (!textButton) {
     return;
   }
-  const svg = textFormatIconSvg("tool", editorState);
-  if (svg) {
-    textButton.innerHTML = svg;
-  }
+  textButton.innerHTML = icon("text");
   textButton.setAttribute("aria-label", "Text");
   textButton.setAttribute("title", "Text");
 }
@@ -961,7 +950,7 @@ function syncPrimarySymbolToolButton(editorState, root) {
     return;
   }
   const kind = SYMBOL_TOOL_ICON_TYPES.includes(editorState.symbolKind) ? editorState.symbolKind : "circle-plus";
-  symbolButton.innerHTML = symbolIconSvg(kind, editorState);
+  symbolButton.innerHTML = kind === "circle-plus" ? icon("charge") : symbolIconSvg(kind, editorState);
 }
 
 function syncPrimaryElementToolButton(editorState, root) {
@@ -986,7 +975,7 @@ function syncPrimaryShapeToolButton(editorState, root) {
   const title = SHAPE_TOOL_STYLE_KINDS.includes(kind)
     ? `${SHAPE_KIND_TITLES[kind]} ${SHAPE_STYLE_TITLES[style]}`
     : SHAPE_KIND_TITLES[kind];
-  shapeButton.innerHTML = shapeIconSvg(kind, style, editorState);
+  shapeButton.innerHTML = kind === "circle" && style === "solid" ? icon("box") : shapeIconSvg(kind, style, editorState);
   shapeButton.setAttribute("aria-label", title);
   shapeButton.setAttribute("title", title);
 }
@@ -998,7 +987,7 @@ function syncPrimaryChromatographyToolButton(editorState, root) {
   }
   const isGelPlate = editorState.chromatographyKind === "gel-plate";
   const title = isGelPlate ? "Gel electrophoresis plate" : "TLC plate";
-  chromatographyButton.innerHTML = commandIconSvg(isGelPlate ? "gel-plate" : "tlc-plate");
+  chromatographyButton.innerHTML = isGelPlate ? commandIconSvg("gel-plate") : icon("plate");
   chromatographyButton.setAttribute("aria-label", title);
   chromatographyButton.setAttribute("title", title);
 }
@@ -1025,7 +1014,7 @@ function syncPrimaryOrbitalToolButton(editorState, root) {
   if (!orbitalButton) {
     return;
   }
-  orbitalButton.innerHTML = orbitalGlyphSvg(
+  orbitalButton.innerHTML = editorState.orbitalTemplate === "s" ? icon("orbit") : orbitalGlyphSvg(
     editorState.orbitalTemplate || "s",
     editorState.orbitalStyle || "hollow",
     editorState.orbitalPhase || "plus",
@@ -1034,13 +1023,7 @@ function syncPrimaryOrbitalToolButton(editorState, root) {
 }
 
 function selectToolbarHtml(editorState) {
-  const mode = editorState.selectMode;
-  const free = selectModeIconSpec("free");
-  const box = selectModeIconSpec("box");
   return [
-    toolbarButton("select-free", free.title, free.svg, mode === "free"),
-    toolbarButton("select-box", box.title, box.svg, mode === "box"),
-    secondaryDivider(),
     toolbarButton("align-left", "Align left", arrangeIconSvg("align-left")),
     toolbarButton("align-right", "Align right", arrangeIconSvg("align-right")),
     toolbarButton("align-top", "Align top", arrangeIconSvg("align-top")),
@@ -1056,16 +1039,6 @@ function selectToolbarHtml(editorState) {
     secondaryDivider(),
     colorPickerControl("selection-color", editorState.selectionColor || editorState.textColor, editorState.colorPalette),
   ].join("");
-}
-
-function bondToolbarHtml(editorState) {
-  const type = editorState.bondType;
-  return BOND_TOOL_ICON_TYPES
-    .map((value) => {
-      const spec = bondToolIconSpec(value, editorState);
-      return toolbarButton(`bond-${value}`, spec.title, spec.svg, type === value);
-    })
-    .join("");
 }
 
 function arrowIconSvg(type = "solid", editorState = null) {

@@ -1326,7 +1326,10 @@ export function createEditorPointerController(options) {
     if (commitBackendPreview && result.changed) {
       options.renderDocumentPrimitiveChange(result);
     } else if (commitPreviewDom && result.changed) {
-      options.commitDocumentObjectPreviewTransform();
+      if (!options.commitDocumentObjectPreviewTransform()) {
+        // A cancelled or superseded DOM preview cannot stand in for the committed object.
+        commitPreviewDom = false;
+      }
     }
     options.clearDocumentObjectPreviewTransform();
     if ((commitPreviewDom || commitBackendPreview) && result.changed) {
@@ -1339,12 +1342,10 @@ export function createEditorPointerController(options) {
       await syncDeferredDocumentModelAfterCommit();
       await options.renderSelectionOnlyUpdate(point, null, {
         deferEngineReads: true,
-        useInteractionList: false,
       });
     } else {
       options.renderDocumentChange?.(result) || options.renderDocument();
     }
-    clearEditorOverlayRoot();
     recordInteractionCommitTiming({
       kind: gesture.kind,
       commandType: result.commandType || "move-selection",

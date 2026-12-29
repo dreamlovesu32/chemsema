@@ -1,3 +1,4 @@
+import { bindWorkspace, currentStyle } from "./workspace.js";
 import {
   SHAPE_TOOL_ICON_STYLES,
   SHAPE_TOOL_STYLE_KINDS,
@@ -61,18 +62,19 @@ const HOVER_BOND_SHORTCUT_STYLES = {
 };
 
 export function bindEditorControls(options) {
-  bindCommandButtons(options);
+  const runCommand = bindCommandButtons(options);
   bindFileInput(options);
   bindBrowserFileDrop(options);
   bindBrowserImagePaste(options);
   bindZoomInput(options);
   bindKeyboard(options);
-  bindDesktopCommands(options);
+  bindDesktopCommands(options, runCommand);
   bindDesktopRecentFiles(options);
   bindToolButtons(options);
   bindToolRailToggle(options);
   bindDocumentStylePreset(options);
   bindSecondaryToolbar(options);
+  bindWorkspace(options, runCommand, (value) => handleSecondaryToolbarValue(value, options));
 }
 
 function bindDesktopRecentFiles(options) {
@@ -131,83 +133,21 @@ function bindCommandButtons(options) {
         event.preventDefault();
       }
     });
-    button.addEventListener("click", async () => {
-      const command = button.dataset.command;
-      if (command === "open") {
-        await runSafe(options.chooseAndOpenDocumentTab, "Open failed", "Failed to open document");
-        return;
-      }
-      if (command === "insert-image") {
-        if (options.openImageFilePicker) {
-          options.openImageFilePicker();
-        } else {
-          options.imageFileInput?.click();
-        }
-        return;
-      }
-      if (command === "new") {
-        await runSafe(options.newDocumentTab, "New failed", "Failed to create document tab");
-        return;
-      }
-      if (command === "save") {
-        await runSafe(options.saveCurrentDocument, "Save failed", "Failed to save document");
-        return;
-      }
-      if (command === "save-as") {
-        await runSafe(options.saveCurrentDocumentAs, "Save failed", "Failed to save document");
-        return;
-      }
-      if (command === "save-cdxml") {
-        await runSafe(options.saveCurrentDocumentCdxml, "Save CDXML failed", "Failed to save CDXML");
-        return;
-      }
-      if (command === "save-svg") {
-        await runSafe(options.saveCurrentDocumentSvg, "Save SVG failed", "Failed to save SVG");
-        return;
-      }
-      if (command === "save-pdf") {
-        await runSafe(options.saveCurrentDocumentPdf, "Save PDF failed", "Failed to save PDF");
-        return;
-      }
-      if (command === "save-emf") {
-        await runSafe(options.saveCurrentDocumentEmf, "Save EMF failed", "Failed to save EMF");
-        return;
-      }
-      if (await options.runEditorCommand(command)) {
-        return;
-      }
-      if (command === "zoom-in") {
-        options.setZoomPercent(options.nextZoomStep(1));
-      } else if (command === "zoom-out") {
-        options.setZoomPercent(options.nextZoomStep(-1));
-      } else if (command === "fit") {
-        options.fitView();
-      }
-    });
+    button.addEventListener("click", () => runCommand(button.dataset.command));
   });
+  return runCommand;
 
-  async function runSafe(action, alertPrefix, logMessage) {
-    return options.uiActions.start(`file-command.${alertPrefix}`, action, {
-      metadata: { logMessage },
-    });
-  }
-}
-
-function bindDesktopCommands(options) {
-  if (!options.desktopFileHost?.available) {
-    return;
-  }
-  const runSafe = async (action, alertPrefix, logMessage) => {
-    return options.uiActions.start(`desktop-command.${alertPrefix}`, action, {
-      metadata: { logMessage },
-    });
-  };
-  const runCommand = async (command) => {
-    if (!command) {
-      return;
-    }
+  async function runCommand(command) {
     if (command === "open") {
       await runSafe(options.chooseAndOpenDocumentTab, "Open failed", "Failed to open document");
+      return;
+    }
+    if (command === "insert-image") {
+      if (options.openImageFilePicker) {
+        options.openImageFilePicker();
+      } else {
+        options.imageFileInput?.click();
+      }
       return;
     }
     if (command === "new") {
@@ -248,8 +188,24 @@ function bindDesktopCommands(options) {
     } else if (command === "fit") {
       options.fitView();
     }
-  };
+  }
 
+  async function runSafe(action, alertPrefix, logMessage) {
+    return options.uiActions.start(`file-command.${alertPrefix}`, action, {
+      metadata: { logMessage },
+    });
+  }
+}
+
+function bindDesktopCommands(options, runCommand) {
+  if (!options.desktopFileHost?.available) {
+    return;
+  }
+  const runSafe = async (action, alertPrefix, logMessage) => {
+    return options.uiActions.start(`desktop-command.${alertPrefix}`, action, {
+      metadata: { logMessage },
+    });
+  };
   options.desktopFileHost.listenMenu(runCommand);
   options.desktopFileHost.listenOpenPaths(async (paths, payload) => {
     await options.desktopFileHost?.traceEvent?.("editorBindings.openPaths.begin", { paths });
@@ -534,6 +490,7 @@ function bindZoomInput(options) {
 
 function bindKeyboard(options) {
   document.addEventListener("keydown", options.uiActions.listener("keyboard.command", async (event) => {
+    if (event.defaultPrevented || event.isComposing) return;
     const target = event.target;
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "p"
       && options.openDocumentPrintPreview && !document.querySelector("dialog[open]")) {
@@ -808,15 +765,16 @@ async function runEditorToolShortcut(event, options) {
   }
   const key = event.key === " " ? " " : event.key.toLowerCase();
   const bondValue = BOND_TOOL_SHORTCUTS[key];
+  const shortcut = TOOL_SHORTCUTS[key];
+  if (!bondValue && !shortcut) return false;
+  if (shortcut?.tool !== "select" && options.editorState.toolRailMode !== "main") {
+    await options.switchToolRailMode?.();
+  }
   if (bondValue) {
     await options.cancelActivePointerGesture?.();
     await options.activateEditorTool?.("bond");
     await handleSecondaryToolbarValue(bondValue, options);
     return true;
-  }
-  const shortcut = TOOL_SHORTCUTS[key];
-  if (!shortcut) {
-    return false;
   }
   await options.cancelActivePointerGesture?.();
   await options.activateEditorTool?.(shortcut.tool);
@@ -827,7 +785,22 @@ async function runEditorToolShortcut(event, options) {
 }
 
 function bindToolButtons(options) {
-  document.querySelectorAll("[data-tool]").forEach((button) => {
+  for (const group of [document.querySelector("#bond-tools"), document.querySelector(".tool-rail")]) {
+    group?.addEventListener("click", options.uiActions.listener("toolbar.choose-variant", async (event) => {
+      const button = event.target.closest(group.id === "bond-tools" ? "[data-bond-type]" : "[data-select-mode]");
+      if (!button) return;
+      const tool = button.dataset.selectMode ? "select" : "bond";
+      await options.cancelActivePointerGesture?.();
+      if (tool === "bond") options.editorState.bondType = button.dataset.bondType;
+      else options.editorState.selectMode = button.dataset.selectMode;
+      if (!await options.activateEditorTool(tool)) {
+        await options.syncEngineToolState();
+        options.renderSecondaryToolbar();
+        options.syncCanvasCursor();
+      }
+    }));
+  }
+  document.querySelectorAll("[data-tool]:not([data-select-mode]):not([data-tool=bond])").forEach((button) => {
     button.addEventListener("click", options.uiActions.listener("toolbar.select-tool", async () => {
       await setActiveTool(button, options);
     }));
@@ -915,13 +888,15 @@ function bindDocumentStylePreset(options) {
   });
 
   menu.addEventListener("click", options.uiActions.listener("document-style.apply", async (event) => {
-    const item = event.target.closest("[data-document-style-preset]");
+    const item = event.target.closest("[data-document-style-preset], [data-reapply-style]");
     if (!item) {
       return;
     }
     event.preventDefault();
-    const preset = item.dataset.documentStylePreset || "default";
+    const current = currentStyle(options.state);
+    const preset = item.dataset.documentStylePreset || current;
     closeMenu(true);
+    if (item.dataset.documentStylePreset === current || preset === "custom") return;
     await options.finishActiveTextEditor(true);
     const confirmed = await options.confirmApplyDocumentStylePreset?.(preset);
     if (!confirmed) {

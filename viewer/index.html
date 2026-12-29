@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>chemsema editor</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="./styles.css?v=20260629-palette-select-guard" />
+    <link rel="stylesheet" href="./styles.css?v=20261229-workspace" />
+    <link rel="stylesheet" href="./workspace.css" />
   </head>
   <body data-view-mode="document" data-runtime-state="loading" aria-busy="true">
     <section id="runtime-gate" class="runtime-gate" role="status" aria-live="assertive">
@@ -19,8 +20,9 @@
       </div>
     </section>
     <div id="desktop-titlebar" class="desktop-titlebar" aria-label="Window title bar" hidden>
-      <div class="titlebar-brand" data-titlebar-drag-region aria-hidden="true">
+      <div class="titlebar-brand" data-titlebar-drag-region>
         <img src="./brand-icon.svg?v=20260603-titlebar-icon" alt="" draggable="false" />
+        <strong>ChemSema</strong>
       </div>
       <div class="document-tabbar" aria-label="Document tabs">
         <div id="document-tabs" class="document-tabs" role="tablist" aria-label="Open documents"></div>
@@ -29,6 +31,7 @@
         </button>
       </div>
       <div class="titlebar-drag-region" data-titlebar-drag-region></div>
+      <button id="interface-language" type="button" lang="zh-CN" title="切换语言 / Switch language">中文 / EN</button>
       <div class="window-controls" aria-label="Window controls">
         <button class="window-control" type="button" data-window-command="minimize" aria-label="Minimize" title="Minimize">
           <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5h8"/></svg>
@@ -44,6 +47,7 @@
     </div>
     <div class="editor-shell" hidden>
       <header class="editor-topbar" aria-label="Editor toolbar">
+        <nav id="workspace-menu" aria-label="Main menu"></nav>
         <div class="toolbar-row toolbar-row-primary">
           <div class="toolbar-group">
             <button class="icon-button" type="button" data-command="new" aria-label="New file" title="New file">
@@ -61,6 +65,7 @@
             <button class="icon-button" type="button" data-command="save-as" aria-label="Save as" title="Save as">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h12l2 2v14H5z"/><path d="M8 4v6h8V4"/><path d="M8 16h7"/><path d="m14.5 18.5 4-4 1.5 1.5-4 4H14.5z"/></svg>
             </button>
+            <button id="workspace-print" class="icon-button" type="button" aria-label="Print preview" title="Print preview"></button>
           </div>
 
           <div class="toolbar-divider" aria-hidden="true"></div>
@@ -115,16 +120,24 @@
           <div class="toolbar-divider" aria-hidden="true"></div>
 
           <div class="toolbar-group document-style-group">
+            <span class="style-label">Document style</span>
             <button id="document-style-button" class="style-preset-button" type="button" aria-haspopup="menu" aria-expanded="false" title="Apply style preset">
-              Style
+              <span id="style-name">Default</span>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
             </button>
             <div id="document-style-menu" class="style-preset-menu" role="menu" hidden>
               <button type="button" role="menuitem" data-document-style-preset="default">Default</button>
               <button type="button" role="menuitem" data-document-style-preset="acs-document-1996">ACS 1996</button>
+              <button type="button" role="menuitem" data-reapply-style>Reapply current style…</button>
             </div>
           </div>
+          <div class="tool-options">
+            <button class="options-scroll" type="button" aria-label="Previous options" hidden>‹</button>
+            <div id="secondary-toolbar" class="toolbar-row toolbar-row-secondary" role="toolbar" aria-label="Secondary toolbar"></div>
+            <button class="options-scroll" type="button" aria-label="More options" hidden>›</button>
+          </div>
           <button id="recent-files-button" class="style-preset-button recent-files-button" type="button" aria-haspopup="dialog" hidden>Recent files</button>
+          <button id="export-menu-button" class="style-preset-button" type="button" aria-haspopup="menu" aria-expanded="false">Export</button>
           <dialog id="recent-files-dialog" class="recent-files-dialog" aria-labelledby="recent-files-title">
             <h2 id="recent-files-title">Recent files</h2>
             <p id="recent-files-status" role="status" hidden></p>
@@ -132,57 +145,58 @@
             <button id="recent-files-close" type="button">Close</button>
           </dialog>
         </div>
-        <div id="secondary-toolbar" class="toolbar-row toolbar-row-secondary" role="toolbar" aria-label="Secondary toolbar"></div>
       </header>
 
       <aside class="tool-rail" aria-label="Main Drawing Rail" data-tool-rail-mode="main">
-        <button class="tool-button" type="button" data-tool="select" aria-label="Box selection" title="Box selection">
-          <svg class="chemsema-icon cc-tool-icon cc-select-mode-icon" viewBox="0 0 24 24" aria-hidden="true"><rect class="cc-stroke" x="5.2" y="5.2" width="13.6" height="13.6" rx="1.5" stroke-dasharray="2.1 2.1"/></svg>
-        </button>
-        <div class="tool-rail-divider" aria-hidden="true"></div>
-        <button class="tool-button is-active" type="button" data-tool="bond" data-tool-rail="main" aria-label="Bond" title="Bond">
-          <svg xmlns="http://www.w3.org/2000/svg" class="chemsema-icon cc-bond-icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="18.569817,8.971682 6.089817,16.171682 5.430183,15.028318 17.910183,7.828318" fill="currentColor" stroke="none" stroke-width="0" /></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="text" data-tool-rail="main" aria-label="Text" title="Text">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 19 12 5l4.5 14"/><path d="M9 14h6"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="arrow" data-tool-rail="main" aria-label="Arrow" title="Arrow">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h12"/><path class="filled" d="M15.5 7.5 21 12l-5.5 4.5z"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="bracket" data-tool-rail="main" aria-label="Bracket" title="Bracket">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H6v14h3"/><path d="M15 5h3v14h-3"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="symbol" data-tool-rail="main" aria-label="Charge and electron symbols" title="Charge and electron symbols">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><path d="M12 8.5v7"/><path d="M8.5 12h7"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="shape" data-tool-rail="main" aria-label="Shape" title="Shape">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="10" height="10"/><circle cx="16.5" cy="16.5" r="3.5"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="table" data-tool-rail="main" aria-label="Table" title="Table Tool">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15"/><path d="M12 4.5v15M4.5 12h15"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="tlc-plate" data-tool-rail="main" aria-label="TLC plate" title="TLC plate">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15"/><path d="M5 8.1h14M5 16.1h14" stroke-dasharray="1.5 1.5"/><circle cx="9" cy="13" r="1.3"/><circle cx="12" cy="11.2" r="1.3"/><circle cx="15" cy="14.4" r="1.3"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="orbital" data-tool-rail="main" aria-label="Orbital" title="Orbital">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c3.3 0 5.4 2.6 5.4 6.2S15.3 16.4 12 20c-3.3-3.6-5.4-6.2-5.4-9.8S8.7 4 12 4z"/><path d="M12 4c0 0 2 2.4 2 6.2S12 20 12 20"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="templates" data-tool-rail="main" aria-label="Rings" title="Rings">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,4 19,8 19,16 12,20 5,16 5,8"/></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="chain" data-tool-rail="main" aria-label="Chain" title="Chain">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.2 14.5 8.4 9.8 12.6 14.5 16.8 9.8"/><text x="18.2" y="18.2" text-anchor="middle" style="font-family:'Times New Roman',serif;font-size:6.2px;font-style:italic">n</text></svg>
-        </button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="enzyme" aria-label="Enzymes" title="Enzymes" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="receptor-channel" aria-label="Receptors and channels" title="Receptors and channels" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="antibody" aria-label="Antibodies" title="Antibodies" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="g-protein" aria-label="G proteins" title="G proteins" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="helix-nucleic" aria-label="Helices and nucleic acids" title="Helices and nucleic acids" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="ribosome" aria-label="Ribosomes" title="Ribosomes" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="membrane" aria-label="Membranes" title="Membranes" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="organelle" aria-label="Organelles" title="Organelles" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="illustration" aria-label="Biology annotations" title="Biology annotations" hidden></button>
-        <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="plasmid" aria-label="Plasmid maps" title="Plasmid maps" hidden></button>
+        <div class="rail-tools">
+          <button type="button" class="tool-button" data-select-mode="free" title="Free selection" aria-label="Free selection"></button>
+          <button type="button" class="tool-button" data-tool="select" data-select-mode="box" title="Box selection" aria-label="Box selection"></button>
+          <div class="tool-rail-divider" aria-hidden="true"></div>
+          <div id="bond-tools" role="group" aria-label="Bonds" data-tool-rail="main">
+            <button class="tool-button" type="button" data-tool="bond" data-bond-type="single" aria-label="Single bond" title="Single bond"></button>
+          </div>
+          <div class="tool-rail-divider" data-tool-rail="main" aria-hidden="true"></div>
+          <button class="tool-button" type="button" data-tool="templates" data-tool-rail="main" aria-label="Rings" title="Rings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,4 19,8 19,16 12,20 5,16 5,8"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="chain" data-tool-rail="main" aria-label="Chain" title="Chain">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.2 14.5 8.4 9.8 12.6 14.5 16.8 9.8"/><text x="18.2" y="18.2" text-anchor="middle" style="font-family:'Times New Roman',serif;font-size:6.2px;font-style:italic">n</text></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="text" data-tool-rail="main" aria-label="Text" title="Text">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 19 12 5l4.5 14"/><path d="M9 14h6"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="arrow" data-tool-rail="main" aria-label="Arrow" title="Arrow">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h12"/><path class="filled" d="M15.5 7.5 21 12l-5.5 4.5z"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="bracket" data-tool-rail="main" aria-label="Bracket" title="Bracket">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5H6v14h3"/><path d="M15 5h3v14h-3"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="symbol" data-tool-rail="main" aria-label="Charge and electron symbols" title="Charge and electron symbols">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><path d="M12 8.5v7"/><path d="M8.5 12h7"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="shape" data-tool-rail="main" aria-label="Shape" title="Shape">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="10" height="10"/><circle cx="16.5" cy="16.5" r="3.5"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="table" data-tool-rail="main" aria-label="Table" title="Table Tool">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="4.5" width="15" height="15"/><path d="M12 4.5v15M4.5 12h15"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="tlc-plate" data-tool-rail="main" aria-label="TLC plate" title="TLC plate">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="15"/><path d="M5 8.1h14M5 16.1h14" stroke-dasharray="1.5 1.5"/><circle cx="9" cy="13" r="1.3"/><circle cx="12" cy="11.2" r="1.3"/><circle cx="15" cy="14.4" r="1.3"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="orbital" data-tool-rail="main" aria-label="Orbital" title="Orbital">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c3.3 0 5.4 2.6 5.4 6.2S15.3 16.4 12 20c-3.3-3.6-5.4-6.2-5.4-9.8S8.7 4 12 4z"/><path d="M12 4c0 0 2 2.4 2 6.2S12 20 12 20"/></svg>
+          </button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="enzyme" aria-label="Enzymes" title="Enzymes" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="receptor-channel" aria-label="Receptors and channels" title="Receptors and channels" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="antibody" aria-label="Antibodies" title="Antibodies" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="g-protein" aria-label="G proteins" title="G proteins" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="helix-nucleic" aria-label="Helices and nucleic acids" title="Helices and nucleic acids" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="ribosome" aria-label="Ribosomes" title="Ribosomes" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="membrane" aria-label="Membranes" title="Membranes" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="organelle" aria-label="Organelles" title="Organelles" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="illustration" aria-label="Biology annotations" title="Biology annotations" hidden></button>
+          <button class="tool-button" type="button" data-tool="biodraw" data-tool-rail="biology" data-bio-family="plasmid" aria-label="Plasmid maps" title="Plasmid maps" hidden></button>
+        </div>
         <button class="tool-rail-switch tool-rail-template-switch" type="button" data-template-rail-toggle hidden
           aria-label="Open Template Library Rail" title="Template Library Rail" aria-pressed="false">
           <span class="template-library-loading-dot" aria-hidden="true"></span>
@@ -199,7 +213,10 @@
       </main>
 
       <footer class="selection-status-bar" aria-label="Selection chemistry summary">
+        <span id="active-tool-name"></span>
         <div id="selection-chemistry-summary" class="selection-chemistry-summary" aria-live="polite"></div>
+        <span id="workspace-zoom"></span>
+        <span id="workspace-mode"></span>
         <div class="document-mode-controls" aria-label="Document workspace modes">
           <button id="paper-layout-mode-button" class="document-mode-button" type="button" aria-label="Switch to paper layout" title="Paper layout" aria-pressed="false">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2.75h10.5L20 7.2v14.05H5z"/><path d="M15.5 2.75V7.2H20M8 11h9M8 14h9M8 17h6"/></svg>
@@ -225,6 +242,6 @@
       <div class="document-print-pages" tabindex="0" role="region" aria-label="Preview pages"></div>
     </dialog>
 
-    <script type="module" src="./app.js?v=20260808-history-sync-1"></script>
+    <script type="module" src="./app.js?v=20261229-workspace"></script>
   </body>
 </html>
