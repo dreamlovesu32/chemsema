@@ -1826,6 +1826,34 @@ mod tests {
     }
 
     #[test]
+    fn inchi_respects_atoms_without_implicit_hydrogens() {
+        for (smiles, expected) in [
+            ("[CH3]", "InChI=1S/CH3/h1H3"),
+            ("[13CH3]", "InChI=1S/CH3/h1H3/i1+1"),
+            ("[O]", "InChI=1S/O"),
+            ("[H]", "InChI=1S/H"),
+            ("[OH]", "InChI=1S/HO/h1H"),
+            ("C[CH2]", "InChI=1S/C2H5/c1-2/h1H2,2H3"),
+            ("[CH3][C@H](F)[CH2]", "InChI=1S/C3H6F/c1-3(2)4/h3H,1H2,2H3/t3-/m1/s1"),
+            ("C", "InChI=1S/CH4/h1H4"),
+            ("O", "InChI=1S/H2O/h1H2"),
+        ] {
+            let mut engine = Engine::new();
+            engine.execute_command(EditorCommand::InsertSmiles {
+                smiles: smiles.into(),
+                x: 10.0,
+                y: 10.0,
+            }).unwrap();
+            engine.select_all();
+            let output = engine.chemical_analysis_output(
+                ChemicalAnalysisFormat::Inchi,
+                &CommandTargetSet::default(),
+            ).unwrap();
+            assert_eq!(output["value"], expected, "{smiles}");
+        }
+    }
+
+    #[test]
     fn tetrahedral_import_has_one_wedge_and_official_inchi_stereo() {
         fn analyze(smiles: &str) -> (String, String) {
             let mut engine = Engine::new();

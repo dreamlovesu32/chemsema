@@ -70,8 +70,20 @@ fn write_molfile(
         bond_count,
         usize::from(!sanitization.tetrahedral_centers.is_empty())
     ));
-    for (atom, point) in molecule.atoms.iter().zip(&points) {
-        output.push_str(&atom_line(*point, &atom.symbol));
+    for (index, (atom, point)) in molecule.atoms.iter().zip(&points).enumerate() {
+        // V2000 valence 0 requests automatic hydrogen completion. Bracket
+        // atoms forbid it, and their explicit H bonds are emitted below.
+        let valence = if atom.no_implicit {
+            let total = sanitization.valence_twice[index] / 2 + u16::from(atom.explicit_hydrogens);
+            match total {
+                0 => 15, // V2000 sentinel for zero valence
+                1..=14 => total,
+                _ => return Err("explicit valence exceeds the V2000 range".into()),
+            }
+        } else {
+            0
+        };
+        output.push_str(&atom_line(*point, &atom.symbol, valence));
     }
     let mut hydrogen_positions = Vec::new();
     for (atom_index, atom) in molecule.atoms.iter().enumerate() {
@@ -83,7 +95,7 @@ fn write_molfile(
                 y: points[atom_index].y + 0.85 * angle.sin(),
             };
             hydrogen_positions.push((atom_index, point));
-            output.push_str(&atom_line(point, "H"));
+            output.push_str(&atom_line(point, "H", 0));
         }
     }
     let (bond_stereo, hydrogen_stereo) =
@@ -327,9 +339,9 @@ fn verify_double_bond_stereo(
     Ok(())
 }
 
-fn atom_line(point: Point2, symbol: &str) -> String {
+fn atom_line(point: Point2, symbol: &str, valence: u16) -> String {
     format!(
-        "{:>10.4}{:>10.4}{:>10.4} {:<3} 0  0  0  0  0  0  0  0  0  0  0  0\n",
+        "{:>10.4}{:>10.4}{:>10.4} {:<3} 0  0  0  0  0{valence:>3}  0  0  0  0  0  0\n",
         point.x, -point.y, 0.0, symbol
     )
 }
