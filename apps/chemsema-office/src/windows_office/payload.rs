@@ -1,7 +1,8 @@
 use super::*;
 
 pub(super) fn copy_clipboard_payload(payload_path: PathBuf) -> Result<(), String> {
-    let payload = read_ole_object_payload(&payload_path)?;
+    let mut payload = read_ole_object_payload(&payload_path)?;
+    payload.prepare_clipboard_interchange();
 
     unsafe {
         let hr = OleInitialize(null());

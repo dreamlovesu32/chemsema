@@ -233,12 +233,22 @@ struct OleObjectPayload {
     document_was_supplied: bool,
     render_list_json: Option<String>,
     cdxml: Option<String>,
+    clipboard_cdx: Option<Vec<u8>>,
     svg: String,
     svg_was_supplied: bool,
     text: Option<String>,
 }
 
 impl OleObjectPayload {
+    // Encode once for a clipboard copy. COM queries formats repeatedly, and
+    // persisted OLE objects must never carry a stale copy of a previous selection.
+    fn prepare_clipboard_interchange(&mut self) {
+        self.clipboard_cdx = self
+            .cdxml
+            .as_deref()
+            .and_then(|xml| chemsema_engine::cdxml_to_cdx(xml).ok());
+    }
+
     fn blank() -> Self {
         let chemsema_document_json =
             serde_json::to_string(&chemsema_engine::ChemSemaDocument::blank())
@@ -249,6 +259,7 @@ impl OleObjectPayload {
             document_was_supplied: false,
             render_list_json: None,
             cdxml: None,
+            clipboard_cdx: None,
             svg: String::from_utf8(ole_preview_svg_stream_payload()).unwrap_or_default(),
             svg_was_supplied: false,
             text: None,
@@ -280,6 +291,7 @@ impl OleObjectPayload {
                 .render_list_json
                 .filter(|value| !value.trim().is_empty()),
             cdxml: cdxml.clone(),
+            clipboard_cdx: None,
             svg: supplied_svg
                 .clone()
                 .or(generated_svg)
@@ -690,6 +702,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: None,
             cdxml: Some("<CDXML></CDXML>".to_string()),
+            clipboard_cdx: None,
             svg: "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_string(),
             svg_was_supplied: true,
             text: Some("<CDXML></CDXML>".to_string()),
@@ -725,6 +738,44 @@ mod tests {
         );
         assert!(!format_names.contains("CF_UNICODETEXT"));
         assert!(format_names.contains(FORMAT_CDXML_MIME));
+    }
+
+    #[test]
+    fn clipboard_interchange_is_binary_and_keeps_ole_first() {
+        let mut payload = OleObjectPayload::blank();
+        payload.cdxml = Some(r#"<CDXML><page id="1"><fragment id="2"><n id="3" p="10 20"/><n id="4" p="40 20" Element="8"/><b id="5" B="3" E="4" Order="2"/></fragment></page></CDXML>"#.into());
+        payload.prepare_clipboard_interchange();
+        let formats = ole_clipboard_formats(&payload, SIZE::default());
+        assert_eq!(
+            formats[0].cfFormat,
+            clipboard_format(CLIPBOARD_FORMAT_EMBEDDED_OBJECT)
+        );
+        assert!(!formats.iter().any(|f| f.cfFormat == CF_UNICODETEXT_FORMAT));
+        let cdx = clipboard_format(FORMAT_CHEMDRAW_INTERCHANGE);
+        let format = formats.iter().find(|f| f.cfFormat == cdx).unwrap();
+        unsafe {
+            let mut medium = STGMEDIUM::default();
+            assert_eq!(
+                write_clipboard_format_to_medium(&payload, SIZE::default(), format, &mut medium),
+                S_OK
+            );
+            assert_eq!(medium.tymed, TYMED_HGLOBAL as u32);
+            let handle = medium.u.hGlobal;
+            let source = GlobalLock(handle);
+            assert!(!source.is_null());
+            let bytes =
+                std::slice::from_raw_parts(source.cast::<u8>(), GlobalSize(handle)).to_vec();
+            GlobalUnlock(handle);
+            ReleaseStgMedium(&mut medium);
+            assert!(bytes.starts_with(b"VjCD0100"));
+            let xml = chemsema_engine::cdx_to_cdxml(&bytes).unwrap();
+            assert!(xml.contains(r#"Element="8""#) && xml.contains(r#"Order="2""#));
+        }
+        payload.cdxml = Some("<CDXML".into());
+        payload.prepare_clipboard_interchange();
+        assert!(!ole_clipboard_formats(&payload, SIZE::default())
+            .iter()
+            .any(|f| f.cfFormat == cdx));
     }
 
     #[test]
@@ -840,6 +891,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: None,
             cdxml: None,
+            clipboard_cdx: None,
             svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400"></svg>"#
                 .to_string(),
             svg_was_supplied: true,
@@ -886,6 +938,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: None,
             cdxml: None,
+            clipboard_cdx: None,
             svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400"></svg>"#
                 .to_string(),
             svg_was_supplied: true,

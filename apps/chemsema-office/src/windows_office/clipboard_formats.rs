@@ -105,6 +105,14 @@ pub(super) fn ole_clipboard_formats(payload: &OleObjectPayload, _extent: SIZE) -
         );
     }
 
+    if payload.clipboard_cdx.is_some() {
+        push_format(
+            &mut formats,
+            clipboard_format(FORMAT_CHEMDRAW_INTERCHANGE),
+            TYMED_HGLOBAL as u32,
+        );
+    }
+
     // PowerPoint prefers Unicode source text over the editable embedded object.
     if payload.chemsema_fragment_json.is_some() || payload.document_was_supplied {
         push_format(
@@ -219,6 +227,15 @@ pub(super) unsafe fn write_clipboard_format_to_medium(
     }
     if format.cfFormat == clipboard_format(FORMAT_CHEMSEMA_DOCUMENT_JSON) {
         return hglobal_text_medium(&payload.chemsema_document_json, false, medium);
+    }
+    if format.cfFormat == clipboard_format(FORMAT_CHEMDRAW_INTERCHANGE) {
+        let Some(bytes) = payload.clipboard_cdx.as_deref() else {
+            return DV_E_FORMATETC;
+        };
+        return match hglobal_for_bytes(bytes) {
+            Ok(handle) => hglobal_medium(handle, medium),
+            Err(hr) => hr,
+        };
     }
     if format.cfFormat == clipboard_format(FORMAT_CDXML_MIME) {
         return payload

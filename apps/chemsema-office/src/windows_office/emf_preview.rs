@@ -1170,6 +1170,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: Some(stale_full_document_render_list),
             cdxml: None,
+            clipboard_cdx: None,
             svg: String::new(),
             svg_was_supplied: false,
             text: None,
@@ -1232,6 +1233,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: Some(render_list_json),
             cdxml: None,
+            clipboard_cdx: None,
             svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400"></svg>"#
                 .to_string(),
             svg_was_supplied: true,
@@ -1270,6 +1272,7 @@ mod tests {
             document_was_supplied: true,
             render_list_json: None,
             cdxml: None,
+            clipboard_cdx: None,
             svg: String::new(),
             svg_was_supplied: false,
             text: None,
