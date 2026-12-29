@@ -984,7 +984,15 @@ fn render_fragment_atom_properties(
                         .unwrap_or(0)
                         > 0
             });
-    let automatic_label_encodes_radical = node.label.as_ref().is_some_and(|label| {
+    let label_encodes_radical = node.label.as_ref().is_some_and(|label| {
+        let source = label.source_text.as_deref().unwrap_or(&label.text);
+        // Explicit ChemDraw labels can carry the same dot as generated labels.
+        if properties.radical == crate::AtomRadical::Doublet
+            && node.atomic_number == 6
+            && matches!(source.trim(), "C•" | "CH•" | "CH2•" | "CH3•")
+        {
+            return true;
+        }
         label
             .meta
             .pointer("/carbonValenceLabel/source")
@@ -1004,7 +1012,7 @@ fn render_fragment_atom_properties(
                     .contains(':'),
             }
     });
-    if !has_attached_radical_symbol && !automatic_label_encodes_radical {
+    if !has_attached_radical_symbol && !label_encodes_radical {
         let radical_text = match properties.radical {
             crate::AtomRadical::None => None,
             crate::AtomRadical::Singlet => Some("••"),

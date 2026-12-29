@@ -50,6 +50,45 @@ fn element_tool_places_selected_element_with_chemdraw_hydrogens() {
 }
 
 #[test]
+fn chemdraw_explicit_doublet_carbon_label_recognizes_only_matching_valence_and_draws_one_dot() {
+    for (formula, count, radical, valid) in [
+        ("CH2•", 2, "Doublet", true),
+        ("CH3•", 3, "Doublet", false),
+        ("CH2•", 2, "None", false),
+    ] {
+        let mut engine = Engine::new();
+        engine
+            .load_cdxml_document(&format!(
+                r#"<CDXML><page id="1"><fragment id="2">
+                <n id="3" p="0 0"/><n id="4" p="30 0" Radical="{radical}" NumHydrogens="{count}">
+                <t p="30 0"><s font="3" size="10" face="96">{formula}</s></t></n>
+                <b id="5" B="3" E="4"/></fragment></page></CDXML>"#
+            ))
+            .unwrap();
+        let fragment = engine.state().document.editable_fragment().unwrap().fragment;
+        let node = fragment.nodes.iter().find(|n| n.label.is_some()).unwrap();
+        for meta in [&node.meta, &node.label.as_ref().unwrap().meta] {
+            assert_eq!(
+                meta.pointer("/labelRecognition/status")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("invalid"),
+                !valid,
+                "{formula} {radical}"
+            );
+        }
+        if valid {
+            // Attached label glyphs already include the dot. A separate atom
+            // property annotation would render another one above the label.
+            assert_eq!(node.label.as_ref().unwrap().text.matches('•').count(), 1);
+            assert!(!engine.render_list().iter().any(|primitive| matches!(
+                primitive,
+                RenderPrimitive::Text { text, .. } if text == "•"
+            )));
+        }
+    }
+}
+
+#[test]
 fn radical_updates_generated_carbon_formula_hydrogens_and_label() {
     let mut engine = Engine::new();
     engine.set_tool_state(ToolState {

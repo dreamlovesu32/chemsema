@@ -1517,6 +1517,17 @@ pub(super) fn label_recognition_meta_for_node_text(
     if is_bullet_carbon_atom_label(trimmed, node) {
         return None;
     }
+    if let Some(formula) = trimmed.strip_suffix('•') {
+        if node.atomic_number == 6
+            && node.charge == 0
+            && node.atom_properties.radical == crate::AtomRadical::Doublet
+        {
+            let expected = carbon_valence_hydrogen_count_for_node(fragment, node_id);
+            return (formula != implicit_hydrogen_label_text_for_count("C", expected)
+                || !element_hydrogen_label_is_valid_for_node(formula, fragment, node))
+            .then(|| crate::invalid_abbreviation_meta(trimmed));
+        }
+    }
     if let Some(meta) = element_oxidation_state_label_meta_for_node(trimmed, node) {
         return Some(meta);
     }
