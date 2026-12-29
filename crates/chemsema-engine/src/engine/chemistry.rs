@@ -709,7 +709,16 @@ impl Engine {
                     .isotope_mass
                     .and_then(|mass| u16::try_from(mass).ok())
                     .filter(|mass| *mass > 0);
-                let bracket_hydrogens = node.atom_properties.radical != crate::AtomRadical::None
+                // ChemDraw may retain a CH2 label and NumHydrogens while dropping
+                // Radical on save. Respect the open valence without guessing spin.
+                let open_carbon = node.atomic_number == 6
+                    && node.label.is_some()
+                    && meta_u8(&node.meta, "/import/cdxml/explicitNumHydrogens")
+                        == Some(node.num_hydrogens)
+                    && node.num_hydrogens
+                        < super::carbon_valence_hydrogen_count_for_node(fragment, &node.id);
+                let bracket_hydrogens = open_carbon
+                    || node.atom_properties.radical != crate::AtomRadical::None
                     || node.charge != 0
                     || isotope.is_some();
                 ChemicalAtom {
@@ -1593,6 +1602,40 @@ mod tests {
                 .find(|atom| atom.atomic_number == 6)
                 .unwrap();
             assert_eq!(carbon.isotope, mass.map(|value| value as u16));
+        }
+    }
+
+    #[test]
+    fn cdxml_labeled_open_carbon_respects_hydrogens_without_radical_attribute() {
+        for (count, expected) in [(2, "C[CH2]"), (3, "CC")] {
+            let mut engine = Engine::new();
+            engine
+                .load_cdxml_document(&format!(
+                    r#"<CDXML><page id="1"><fragment id="2">
+                    <n id="3" p="0 0"/><n id="4" p="30 0" NumHydrogens="{count}">
+                    <t><s face="96">CH{count}</s></t></n>
+                    <b id="5" B="3" E="4"/></fragment></page></CDXML>"#
+                ))
+                .unwrap();
+            let object = engine
+                .state
+                .document
+                .editable_fragment()
+                .unwrap()
+                .object
+                .id
+                .clone();
+            let mol = engine
+                .chemical_molecule_for_targets(&CommandTargetSet {
+                    objects: vec![object],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                write_canonical_smiles(&mol).unwrap(),
+                write_canonical_smiles(&chemsema_chemistry::parse_smiles(expected).unwrap())
+                    .unwrap()
+            );
         }
     }
 

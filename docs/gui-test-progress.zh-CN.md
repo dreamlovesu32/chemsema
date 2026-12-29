@@ -8,6 +8,10 @@
 
 ### A5 功能验收续跑
 
+- CD04 / W11，专机从 0849eea 升级到 02f3ed2。实际拖画两根键，跨分子加选端点，右键设碳-13，一步撤销再重做。三次系统剪贴板 SMILES 和原生结构、手性自由基 InChI 和 InChIKey 均通过独立检查。见 `isotope01b/result`、`multi/iso-vm.log`。
+
+- 来宾 ChemDraw 另存六份文件。CDXML 和 MOL 输入的无环键、单键或双键条件均保留。但两份含手性自由基的 CDXML 另存后缺少 Radical，仍有 CH2 标签和明确氢数 2。旧版再分析会多补一个氢。修复后仅按明确氢数保留开放价，不推断自旋。Rust 723 项通过，新 WASM `f9a9821f` 重开六份原件均通过，两条 SMILES 与 ChemDraw 复制结果等价，浏览器 484 组历史标识符加两份新文件均通过。自由基符号和自旋属性保真仍待核验。证据见 `isocd02/check.log`、`isocd02/after.log`、`multi/openids/check.log`、`multi/open-green2.log`。
+
 - W11 新画端点的同位素氢数。在开有手性自由基的文档中另画两根独立单键，Shift 加选两端点，右键设碳-13，复制曾得到两个 `C[13C]`。新画骨架碳的显示氢数为零，被当成了实际氢数。改为按键级更新，并在分析旧快照时区分显示零和用户指定零。新 WASM `91f4bd59` 实际绘图得到两个 `C[13CH3]`；新旧两份 CCJS 分别走四种格式重开 8/8，RDKit 独立读取 CDXML、SDF 确认，484 组 InChI 和 InChIKey 与既有对照一致。Rust 库、键工具、命令、SDF 测试合计 722 项通过。见 `multi/rehearsal2` 首败、`multi/rehearsal3`、`multi/hfiles/check.log`、`multi/hids/check.log`、`multi/hydrogen-final.log`。
 
 - W11，SDF 查询条件。修复跨分子多选回归发现的丢失。V2000 和 V3000 均可读写 5、6、7 类查询键，环或链拓扑及环键计数。Rust 库、命令和 SDF 测试共 440 项通过。新版 WASM `9ff05c5b` 通过 30 个环状查询样例往返，RDKit 逐条检查了从浏览器另存及重开再导出的两批各 92 条记录。初次脚本把水平 SVG 线的零高度边界框判为不可见，复跑检查 23 个独立键 ID，并留存重开截图。原 484 组 InChI 和 InChIKey 结果无变化。见 `multi/sdf-red.log`、`multi/sdf-final.log`、`multi/sdf/re-*`、`multi/sdf/{batch,reexport}.sdf.log`、`multi/identifiers/check.log`。专机与来宾 ChemDraw 对照待做。
