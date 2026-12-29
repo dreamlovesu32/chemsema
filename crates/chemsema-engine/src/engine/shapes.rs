@@ -737,7 +737,23 @@ impl Engine {
             return None;
         }
         let rotation = angle_between(center, major_axis_end);
-        let minor_radius = major_radius * DEFAULT_BIO_SHAPE_MINOR_RATIO;
+        let parameters = crate::BioShapeParameters::defaults_for(kind);
+        // CDXML locates the DNA baseline and helix centreline at MinorAxisEnd.
+        // The user's drag goes through the visible middle of the strand.
+        let minor_radius = match kind {
+            crate::BioShapeKind::Dna => parameters.dna_wave_height? * 0.5,
+            crate::BioShapeKind::HelixProtein => parameters.cylinder_height? * 0.5,
+            _ => major_radius * DEFAULT_BIO_SHAPE_MINOR_RATIO,
+        };
+        let center = if kind == crate::BioShapeKind::HelixProtein {
+            let angle = rotation.to_radians();
+            Point::new(
+                center.x + minor_radius * angle.sin(),
+                center.y - minor_radius * angle.cos(),
+            )
+        } else {
+            center
+        };
         let mut extra = BTreeMap::new();
         extra.insert("kind".to_string(), json!("bioShape"));
         let data = crate::BioShapeData {
@@ -754,7 +770,7 @@ impl Engine {
             hash_spacing: self.options.hash_spacing,
             fade_percent: 10.0,
             alpha: None,
-            parameters: crate::BioShapeParameters::defaults_for(kind),
+            parameters,
         };
         Some(SceneObject {
             id: object_id,
@@ -775,12 +791,7 @@ impl Engine {
             }),
             payload: crate::ObjectPayload {
                 resource_ref: None,
-                bbox: Some([
-                    -major_radius,
-                    -minor_radius,
-                    major_radius * 2.0,
-                    minor_radius * 2.0,
-                ]),
+                bbox: Some(super::bio_shapes::bio_shape_local_bbox(&data)),
                 spectrum: None,
                 geometry: None,
                 constraint: None,
@@ -1758,19 +1769,19 @@ fn resized_shape_object_from_handle(
 }
 
 fn bio_shape_hit(object: &SceneObject, point: Point) -> bool {
-    let Some(local) = bio_shape_world_to_local(object, point) else {
+    let Some((u, v)) = bio_shape_world_to_normalized(object, point) else {
         return false;
     };
     let Some(data) = object.payload.bio_shape.as_ref() else {
         return false;
     };
-    let center = Point::new(data.center[0], data.center[1]);
-    let major = center.distance(Point::new(data.major_axis_end[0], data.major_axis_end[1]));
-    let minor = center.distance(Point::new(data.minor_axis_end[0], data.minor_axis_end[1]));
-    local.x >= center.x - major
-        && local.x <= center.x + major
-        && local.y >= center.y - minor
-        && local.y <= center.y + minor
+    if u.abs() > 1.0 + crate::EPSILON {
+        return false;
+    }
+    let minor = Point::new(data.center[0], data.center[1])
+        .distance(Point::new(data.minor_axis_end[0], data.minor_axis_end[1]));
+    let (top, bottom) = super::bio_shapes::bio_shape_vertical_range(data, minor);
+    (top - crate::EPSILON..=bottom + crate::EPSILON).contains(&(v * minor))
 }
 
 fn bio_shape_hover(object: &SceneObject, point: Point) -> Option<ShapeHoverHit> {
@@ -1815,24 +1826,25 @@ fn bio_shape_handle_definitions(object: &SceneObject) -> Option<Vec<(Point, Shap
         )],
         crate::BioShapeKind::Dna => {
             let wave_height = p.dna_wave_height?;
+            let axis = 1.0 - wave_height / (2.0 * minor_radius);
             let wave_length = p.dna_wave_length?;
             let wave_width = p.dna_wave_width?;
             let wave_offset = p.dna_wave_offset?;
             vec![
                 (
-                    local(-0.82, wave_height / (minor_radius * 2.0))?,
+                    local(-0.82, 1.0 - wave_height / minor_radius)?,
                     ShapeEditHandle::BioDnaHeight,
                 ),
                 (
-                    local(-wave_length / (major_radius * 2.0), 0.0)?,
+                    local(-wave_length / (major_radius * 2.0), axis)?,
                     ShapeEditHandle::BioDnaSpacing,
                 ),
                 (
-                    local(-0.82, wave_width / minor_radius)?,
+                    local(-0.82, axis + wave_width / minor_radius)?,
                     ShapeEditHandle::BioDnaStrandWidth,
                 ),
                 (
-                    local(-0.82, -wave_offset / minor_radius)?,
+                    local(-0.82, axis - wave_offset / minor_radius)?,
                     ShapeEditHandle::BioDnaOffset,
                 ),
             ]
@@ -1844,19 +1856,22 @@ fn bio_shape_handle_definitions(object: &SceneObject) -> Option<Vec<(Point, Shap
             let cylinder_distance = p.cylinder_distance?;
             vec![
                 (
-                    local(-0.82, cylinder_height / (minor_radius * 2.0))?,
+                    local(-0.82, 1.0 + cylinder_height / (minor_radius * 2.0))?,
                     ShapeEditHandle::BioHelixHeight,
                 ),
                 (
-                    local(-0.82, -pipe_width / minor_radius)?,
+                    local(-0.82, 1.0 - pipe_width / minor_radius)?,
                     ShapeEditHandle::BioHelixStrandWidth,
                 ),
                 (
-                    local(-cylinder_width / major_radius, 0.30)?,
+                    local(
+                        -cylinder_width / major_radius,
+                        1.0 + cylinder_height / (2.0 * minor_radius),
+                    )?,
                     ShapeEditHandle::BioHelixCylinderWidth,
                 ),
                 (
-                    local(-cylinder_distance / major_radius, 0.0)?,
+                    local(-cylinder_distance / major_radius, 1.0)?,
                     ShapeEditHandle::BioHelixSpacing,
                 ),
             ]
@@ -1905,6 +1920,14 @@ fn edited_bio_shape_object_from_handle(
     let center = Point::new(data.center[0], data.center[1]);
     let major_radius = center.distance(Point::new(data.major_axis_end[0], data.major_axis_end[1]));
     let minor_radius = center.distance(Point::new(data.minor_axis_end[0], data.minor_axis_end[1]));
+    let axis = match data.kind {
+        crate::BioShapeKind::Dna => {
+            1.0 - data.parameters.resolved_for(data.kind).dna_wave_height? / (2.0 * minor_radius)
+        }
+        crate::BioShapeKind::HelixProtein => 1.0,
+        _ => 0.0,
+    };
+    let from_axis = (local.1 - axis).abs() * minor_radius;
     let p = &mut data.parameters;
     match handle {
         ShapeEditHandle::BioReceptorWidth => {
@@ -1914,22 +1937,22 @@ fn edited_bio_shape_object_from_handle(
             p.gprotein_upper_height = Some(round2(((local.1 - 0.65) * 500.0).clamp(5.0, 80.0)));
         }
         ShapeEditHandle::BioDnaHeight => {
-            p.dna_wave_height = Some(round2((local.1.abs() * minor_radius * 2.0).max(0.1)));
+            p.dna_wave_height = Some(round2(((1.0 - local.1) * minor_radius).max(0.1)));
         }
         ShapeEditHandle::BioDnaSpacing => {
             p.dna_wave_length = Some(round2((local.0.abs() * major_radius * 2.0).max(0.1)));
         }
         ShapeEditHandle::BioDnaStrandWidth => {
-            p.dna_wave_width = Some(round2((local.1.abs() * minor_radius).max(0.05)));
+            p.dna_wave_width = Some(round2(from_axis.max(0.05)));
         }
         ShapeEditHandle::BioDnaOffset => {
-            p.dna_wave_offset = Some(round2((local.1.abs() * minor_radius).max(0.0)));
+            p.dna_wave_offset = Some(round2(from_axis));
         }
         ShapeEditHandle::BioHelixHeight => {
-            p.cylinder_height = Some(round2((local.1.abs() * minor_radius * 2.0).max(0.1)));
+            p.cylinder_height = Some(round2((from_axis * 2.0).max(0.1)));
         }
         ShapeEditHandle::BioHelixStrandWidth => {
-            p.pipe_width = Some(round2((local.1.abs() * minor_radius).max(0.05)));
+            p.pipe_width = Some(round2(from_axis.max(0.05)));
         }
         ShapeEditHandle::BioHelixCylinderWidth => {
             p.cylinder_width = Some(round2((local.0.abs() * major_radius).max(0.1)));
@@ -2283,6 +2306,37 @@ fn set_shape_point(object: &mut SceneObject, key: &str, point: Point) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_strands_follow_drag_and_hit_both_sides_of_the_visible_axis() {
+        let engine = Engine::new();
+        for kind in [crate::BioShapeKind::Dna, crate::BioShapeKind::HelixProtein] {
+            for (dx, dy) in [(90.0, 0.0), (0.0, -90.0), (-72.0, 54.0)] {
+                let center = Point::new(120.0, 150.0);
+                let shape = engine
+                    .bio_shape_scene_object(
+                        kind,
+                        center,
+                        Point::new(center.x + dx, center.y + dy),
+                        "strand".into(),
+                        "style".into(),
+                    )
+                    .unwrap();
+                let mut doc = engine.state.document.clone();
+                doc.objects.push(shape.clone());
+                let primitives = crate::render_document(&doc);
+                let [x0, y0, x1, y1] = crate::render_primitives_bounds(primitives.iter()).unwrap();
+                let offset = ((x0 + x1) * 0.5 - center.x) * (-dy / 90.0)
+                    + ((y0 + y1) * 0.5 - center.y) * (dx / 90.0);
+                assert!(offset.abs() < 5.0, "{kind:?} displaced by {offset} pt");
+                let cross = |d: f64| Point::new(center.x - d * dy / 90.0, center.y + d * dx / 90.0);
+                assert!(bio_shape_hit(&shape, cross(-5.0)));
+                assert!(bio_shape_hit(&shape, cross(5.0)));
+                assert!(!bio_shape_hit(&shape, cross(-45.0)));
+                assert!(!bio_shape_hit(&shape, cross(45.0)));
+            }
+        }
+    }
 
     #[test]
     fn orbital_tool_rotates_orbital_handle_without_resizing() {

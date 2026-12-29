@@ -195,6 +195,13 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_textdrafthistory_free: (a: number, b: number) => void;
+    readonly textdrafthistory_can_redo: (a: number) => number;
+    readonly textdrafthistory_can_undo: (a: number) => number;
+    readonly textdrafthistory_new: () => number;
+    readonly textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly textdrafthistory_redo: (a: number) => [number, number];
+    readonly textdrafthistory_undo: (a: number) => [number, number];
     readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly wasmengine_activeArrowEditDegrees: (a: number) => number;
     readonly wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
@@ -370,13 +377,6 @@ export interface InitOutput {
     readonly wasmengine_updateSelectionResize: (a: number, b: number, c: number) => number;
     readonly wasmengine_updateSelectionRotate: (a: number, b: number, c: number, d: number) => number;
     readonly wasmengine_updateTlcSpotDragJson: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly __wbg_textdrafthistory_free: (a: number, b: number) => void;
-    readonly textdrafthistory_can_redo: (a: number) => number;
-    readonly textdrafthistory_can_undo: (a: number) => number;
-    readonly textdrafthistory_new: () => number;
-    readonly textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly textdrafthistory_redo: (a: number) => [number, number];
-    readonly textdrafthistory_undo: (a: number) => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

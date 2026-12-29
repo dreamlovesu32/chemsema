@@ -449,10 +449,7 @@ fn every_specialized_bio_handle_is_parameter_derived_and_does_not_jump() {
             Box::new(move |data: &chemsema_engine::BioShapeData| {
                 let (_, minor) = radii(data);
                 let p = data.parameters.resolved_for(data.kind);
-                (
-                    -0.82,
-                    p.dna_wave_height.expect("wave height") / (minor * 2.0),
-                )
+                (-0.82, 1.0 - p.dna_wave_height.expect("wave height") / minor)
             }) as Box<dyn Fn(&chemsema_engine::BioShapeData) -> (f64, f64)>,
         ),
         (
@@ -493,7 +490,7 @@ fn every_specialized_bio_handle_is_parameter_derived_and_does_not_jump() {
                 let p = data.parameters.resolved_for(data.kind);
                 (
                     -0.82,
-                    p.cylinder_height.expect("cylinder height") / (minor * 2.0),
+                    1.0 + p.cylinder_height.expect("cylinder height") / (minor * 2.0),
                 )
             }) as Box<dyn Fn(&chemsema_engine::BioShapeData) -> (f64, f64)>,
         ),
@@ -502,7 +499,7 @@ fn every_specialized_bio_handle_is_parameter_derived_and_does_not_jump() {
             Box::new(move |data: &chemsema_engine::BioShapeData| {
                 let (_, minor) = radii(data);
                 let p = data.parameters.resolved_for(data.kind);
-                (-0.82, -p.pipe_width.expect("strand width") / minor)
+                (-0.82, 1.0 - p.pipe_width.expect("strand width") / minor)
             }),
         ),
         (
@@ -510,7 +507,11 @@ fn every_specialized_bio_handle_is_parameter_derived_and_does_not_jump() {
             Box::new(move |data: &chemsema_engine::BioShapeData| {
                 let (major, _) = radii(data);
                 let p = data.parameters.resolved_for(data.kind);
-                (-p.cylinder_width.expect("cylinder width") / major, 0.30)
+                let (_, minor) = radii(data);
+                (
+                    -p.cylinder_width.expect("cylinder width") / major,
+                    1.0 + p.cylinder_height.unwrap() / (minor * 2.0),
+                )
             }),
         ),
         (
@@ -520,7 +521,7 @@ fn every_specialized_bio_handle_is_parameter_derived_and_does_not_jump() {
                 let p = data.parameters.resolved_for(data.kind);
                 (
                     -p.cylinder_distance.expect("cylinder distance") / major,
-                    0.0,
+                    1.0,
                 )
             }),
         ),
