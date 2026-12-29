@@ -1785,22 +1785,18 @@ fn bio_shape_hit(object: &SceneObject, point: Point) -> bool {
 }
 
 fn bio_shape_hover(object: &SceneObject, point: Point) -> Option<ShapeHoverHit> {
-    if !bio_shape_hit(object, point) {
-        return None;
-    }
+    // Edge handles extend beyond the body, particularly at fractional zoom.
     let definitions = bio_shape_handle_definitions(object)?;
-    let handles: Vec<Point> = definitions.iter().map(|(point, _)| *point).collect();
-    let active_handle = definitions
-        .into_iter()
+    let (_, handle) = definitions
+        .iter()
         .filter_map(|(handle_point, handle)| {
             let distance = handle_point.distance(point);
             (distance <= ENDPOINT_HIT_RADIUS).then_some((distance, handle))
         })
-        .min_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, handle)| handle);
+        .min_by(|left, right| left.0.total_cmp(&right.0))?;
     Some(ShapeHoverHit {
-        active_handle,
-        handles,
+        active_handle: Some(*handle),
+        handles: definitions.iter().map(|(point, _)| *point).collect(),
     })
 }
 
@@ -2306,6 +2302,29 @@ fn set_shape_point(object: &mut SceneObject, key: &str, point: Point) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dna_height_handle_accepts_a_rounded_pixel_outside_the_ribbon() {
+        let engine = Engine::new();
+        let shape = engine
+            .bio_shape_scene_object(
+                crate::BioShapeKind::Dna,
+                Point::new(0.0, 0.0),
+                Point::new(90.0, 0.0),
+                "dna".into(),
+                "style".into(),
+            )
+            .unwrap();
+        // At 100% zoom the -7.2 pt edge is -9.6 CSS px, rounded to -10 px.
+        let point = Point::new(-73.5, -7.5);
+        assert!(!bio_shape_hit(&shape, point));
+        let hit = bio_shape_hover(&shape, point).expect("visible height handle");
+        assert!(matches!(
+            hit.active_handle,
+            Some(ShapeEditHandle::BioDnaHeight)
+        ));
+        assert!(bio_shape_hover(&shape, Point::new(-73.5, -40.0)).is_none());
+    }
 
     #[test]
     fn long_strands_follow_drag_and_hit_both_sides_of_the_visible_axis() {

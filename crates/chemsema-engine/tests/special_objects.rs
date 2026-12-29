@@ -1247,6 +1247,27 @@ fn plasmid_markers_keep_distinct_owners_at_the_same_position() {
 }
 
 #[test]
+fn gel_band_alpha_uses_chemdraw_reader_units() {
+    let xml = include_str!("fixtures/cdxml/gel-electrophoresis.cdxml");
+    let mut doc = parse_cdxml_document(xml, None).unwrap();
+    let gel = doc
+        .objects
+        .iter_mut()
+        .find_map(|o| o.payload.gel_electrophoresis.as_mut())
+        .unwrap();
+    gel.lanes[0].bands[0].alpha = 0.5;
+    let saved = document_to_cdxml(&doc);
+    let band = saved
+        .split_once("<gepband ")
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0;
+    assert!(band.contains(r#"alpha="32768""#), "{band}");
+}
+
+#[test]
 fn gel_alpha_roundtrip_keeps_nearly_invisible_bands_translucent() {
     let xml = include_str!("fixtures/cdxml/gel-electrophoresis.cdxml");
     let mut doc = parse_cdxml_document(xml, None).unwrap();

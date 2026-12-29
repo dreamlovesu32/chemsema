@@ -16,6 +16,17 @@ fn cdxml_alpha(value: f64) -> String {
     }
 }
 
+// ChemDraw 22.2 reads gepband opacity as a 16-bit integer even though it
+// writes decimal fractions. Avoid integer 1, ambiguous with normalized 100%.
+fn gel_band_alpha(value: f64) -> String {
+    let raw = (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    if raw == 1 {
+        cdxml_alpha(value)
+    } else {
+        raw.to_string()
+    }
+}
+
 fn plasmid_map_point(center: Point, radius: f64, angle_degrees: f64) -> Point {
     let radians = angle_degrees.to_radians();
     Point::new(
@@ -3199,7 +3210,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                         ("CurveType", band.curve_type.to_string()),
                         ("ShowValue", yes_no(band.show_value)),
                         ("Visible", yes_no(band.visible)),
-                        ("alpha", cdxml_alpha(band.alpha)),
+                        ("alpha", gel_band_alpha(band.alpha)),
                         ("color", self.colors.id_for(&band.color)),
                         ("Z", band.z_index.to_string()),
                     ],

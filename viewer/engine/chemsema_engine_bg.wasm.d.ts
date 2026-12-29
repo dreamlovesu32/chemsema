@@ -2,13 +2,13 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_textdrafthistory_free: (a: number, b: number) => void;
+export const __wbg_wasmengine_free: (a: number, b: number) => void;
 export const textdrafthistory_can_redo: (a: number) => number;
 export const textdrafthistory_can_undo: (a: number) => number;
 export const textdrafthistory_new: () => number;
 export const textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
 export const textdrafthistory_redo: (a: number) => [number, number];
 export const textdrafthistory_undo: (a: number) => [number, number];
-export const __wbg_wasmengine_free: (a: number, b: number) => void;
 export const wasmengine_activeArrowEditDegrees: (a: number) => number;
 export const wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
 export const wasmengine_applyArrowEndpointOptionsToSelection: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => number;

@@ -196,13 +196,13 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_textdrafthistory_free: (a: number, b: number) => void;
+    readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly textdrafthistory_can_redo: (a: number) => number;
     readonly textdrafthistory_can_undo: (a: number) => number;
     readonly textdrafthistory_new: () => number;
     readonly textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly textdrafthistory_redo: (a: number) => [number, number];
     readonly textdrafthistory_undo: (a: number) => [number, number];
-    readonly __wbg_wasmengine_free: (a: number, b: number) => void;
     readonly wasmengine_activeArrowEditDegrees: (a: number) => number;
     readonly wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
     readonly wasmengine_applyArrowEndpointOptionsToSelection: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => number;
