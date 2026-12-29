@@ -248,7 +248,7 @@ function numberField(name, label, value, minimum, step, unit = "") {
   const inputStep = Number.isInteger(step) ? step : "any";
   return `
     <label class="numeric-dialog-field">
-      <span>${label}</span><input name="${name}" type="number" min="${minimum}" step="${inputStep}" value="${escapeHtml(value)}"><em>${unit}</em>
+      <span>${label}</span><input name="${name}" type="number" required min="${minimum}" step="${inputStep}" value="${escapeHtml(value)}"><em>${unit}</em>
     </label>
   `;
 }
@@ -259,7 +259,8 @@ function textInput(name, label, value) {
 
 function numberInput(name, label, value, step) {
   const inputStep = Number.isInteger(step) ? step : "any";
-  return `<label><span>${label}</span><input name="${name}" type="number" step="${inputStep}" value="${escapeHtml(value)}"></label>`;
+  const required = name === "labelAngle" ? "" : "required";
+  return `<label><span>${label}</span><input name="${name}" type="number" ${required} step="${inputStep}" value="${escapeHtml(value)}"></label>`;
 }
 
 function validate(data) {

@@ -3050,6 +3050,13 @@ body.native-frame-shell .document-tab-close svg {
   width: min(560px, calc(100vw - 32px));
 }
 
+.bio-shape-type {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .bio-shape-dialog-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

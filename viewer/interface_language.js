@@ -34,6 +34,12 @@ export function translate(text) {
   if (numbered) return lookup(numbered[1]) + " " + numbered[2];
   const gridCapacity = label.match(/^The grid needs at least (\d+) cells\.$/);
   if (gridCapacity) return `网格至少需要 ${gridCapacity[1]} 个单元格。`;
+  const interval = label.match(/^(Region|Marker) (.+) must stay within 1–(\d+)\.$/);
+  if (interval) return `${interval[1] === "Region" ? "区域" : "标记"} ${interval[2]} 的位置必须在 1–${interval[3]} 范围内。`;
+  const region = label.match(/^Region (.+) has invalid geometry or opacity\.$/);
+  if (region) return `区域 ${region[1]} 的尺寸、偏移或不透明度无效。`;
+  const marker = label.match(/^Marker (.+) has invalid label geometry\.$/);
+  if (marker) return `标记 ${marker[1]} 的标签偏移或角度无效。`;
   const pages = label.match(/^(\d+) pages?$/);
   if (pages) return pages[1] + " 页";
   const resolved = label.match(/^Resolved: (.+) pages, (.+)$/);

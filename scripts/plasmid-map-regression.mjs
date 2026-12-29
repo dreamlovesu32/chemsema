@@ -149,6 +149,38 @@ try {
       && object.payload.bioShape.alpha === 0.65;
   }, bioShapeObject.id);
 
+  for (const [kind, x] of [["dna", 200], ["helix-protein", 560]]) {
+    await page.locator('[data-bio-family="helix-nucleic"]').click();
+    await page.locator(`[data-secondary-value="biodraw-kind-${kind}"]`).click();
+    await page.mouse.move(canvasBox.x + x, canvasBox.y + 160);
+    await page.mouse.down();
+    await page.mouse.move(canvasBox.x + x + 100, canvasBox.y + 160, { steps: 6 });
+    await page.mouse.up();
+    const readShape = () => page.evaluate((type) => {
+      const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+      return doc.entities.scene.find(o => o.payload?.bioShape?.kind === type)?.payload.bioShape;
+    }, kind);
+    const before = await readShape();
+    assert.ok(before);
+    await page.locator('button[data-tool="select"]:visible').click();
+    await page.mouse.click(canvasBox.x + x, canvasBox.y + 160, { button: "right" });
+    await bioShapeEditItem.click();
+    assert.equal(await bioShapeDialog.locator('input:invalid').count(), 0, kind);
+    const width = bioShapeDialog.locator('[name="lineWidth"]');
+    const submit = bioShapeDialog.locator('button[type="submit"]');
+    for (const invalid of ["", "-1"]) {
+      await width.fill(invalid);
+      await submit.click();
+      assert.ok(await width.isVisible());
+      assert.deepEqual(await readShape(), before);
+    }
+    await width.fill("1.234");
+    await submit.click();
+    await bioShapeDialog.waitFor({ state: "detached" });
+    const after = await readShape();
+    assert.deepEqual(after, { ...before, lineWidth: 1.234 });
+  }
+
   await page.locator('button[data-tool="biodraw"][data-bio-family="plasmid"]').click();
   await page.waitForFunction(
     () => window.__chemsemaDebug?.editorState?.activeTool === "biodraw",
@@ -178,6 +210,13 @@ try {
   const marker = dialog.locator('[data-plasmid-row="marker"]').first();
   await marker.locator('[name="position"]').fill("1000");
   await marker.locator('[name="label"]').fill("ori");
+  const offset = marker.locator('[name="offset"]');
+  const originalOffset = await offset.inputValue();
+  await offset.fill("");
+  await dialog.locator('button[type="submit"]').click();
+  assert.ok(await offset.evaluate(input => input.validity.valueMissing));
+  await offset.fill(originalOffset);
+  assert.equal(await marker.locator('[name="labelAngle"]').inputValue(), "");
   const nativeInvalid = await dialog.locator(":invalid").evaluateAll((elements) =>
     elements.map((element) => ({
       name: element.getAttribute("name"),
