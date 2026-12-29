@@ -1873,7 +1873,7 @@ impl<'a> CdxmlDocumentWriter<'a> {
                 self.write_collapsed_terminal_fragment(out, object, fragment);
             }
             if let Some(label) = exported_label {
-                self.write_node_label(out, object, node, label);
+                self.write_node_label(out, object, node, label, radical == Some("Doublet"));
             }
             for assignment in &node.nmr_assignments {
                 self.write_nmr_assignment(out, object, node, assignment);
@@ -1912,7 +1912,36 @@ impl<'a> CdxmlDocumentWriter<'a> {
         object: &SceneObject,
         node: &Node,
         label: &NodeLabel,
+        doublet: bool,
     ) {
+        // ChemDraw recomputes Radical from explicit labels when saving. Its
+        // electron symbol already supplies the mark for represented doublets.
+        let text = label.source_text.as_deref().unwrap_or(&label.text);
+        if doublet
+            && node.atomic_number == 6
+            && node.charge == 0
+            && node.atom_properties.isotope_mass.is_none()
+            && matches!(text, "C" | "CH" | "CH2" | "CH3")
+            && !self.document.logical_objects.representations.iter().any(|rep| {
+                rep.target_entity_id.as_deref() == Some(node.id.as_str())
+                    && rep.attribute.eq_ignore_ascii_case("Radical")
+            })
+        {
+            let mut marked = label.clone();
+            marked.source_text = Some(format!("{text}•"));
+            let mut runs = label_source_runs_for_export(label).unwrap_or_else(|| label.runs.clone());
+            if let Some(first) = runs.first() {
+                let mut dot = first.clone();
+                dot.text = "•".to_string();
+                runs.push(dot);
+            }
+            marked.runs = runs;
+            if let Some(meta) = marked.meta.as_object_mut() {
+                meta.remove("sourceRuns");
+            }
+            self.write_node_label_at(out, object, node, &marked, 8);
+            return;
+        }
         self.write_node_label_at(out, object, node, label, 8);
     }
 

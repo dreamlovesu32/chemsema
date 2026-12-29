@@ -8,6 +8,10 @@
 
 ### A5 功能验收续跑
 
+- W11 / CD04，bf8de2d 专机用 ChemDraw 另存的首败原件复验，编辑、撤销、重做三次复制均保留开放价。见 `open01/result` 和 `multi/open-vm.log`。随后用同一手性分子做六组 ChemDraw 22.2 对照，`radcd01/verified.log` 记录各组 SMILES、警告、氢数和电子点关联。CH2 后缀点及 CH2 加关联电子点均能保留双重态，只有关联点而去掉标签时复制成了 [C]，前缀点会出现价态警告。
+
+- 对无独立电子点、无电荷及同位素的简单双重态碳标签，CDXML 导出补齐后缀点。显式关联和已有标签点不重复添加。Rust 725 项通过，WASM `5f20a097` 完成 8 条格式往返和 486 组标识符复验。见 `multi/rad-red.log`、`multi/rad-green2.log`（已有电子点首败）、`multi/rad-green3.log`、`multi/radfiles/check.log` 和 `multi/radids/check.log`。六组对照使用了受控输入，产品实际导出件另行验收。
+
 - CD04 / W11，专机从 0849eea 升级到 02f3ed2。实际拖画两根键，跨分子加选端点，右键设碳-13，一步撤销再重做。三次系统剪贴板 SMILES 和原生结构、手性自由基 InChI 和 InChIKey 均通过独立检查。见 `isotope01b/result`、`multi/iso-vm.log`。
 
 - 来宾 ChemDraw 另存六份文件。CDXML 和 MOL 输入的无环键、单键或双键条件均保留。但两份含手性自由基的 CDXML 另存后缺少 Radical，仍有 CH2 标签和明确氢数 2。旧版再分析会多补一个氢。修复后仅按明确氢数保留开放价，不推断自旋。Rust 723 项通过，新 WASM `f9a9821f` 重开六份原件均通过，两条 SMILES 与 ChemDraw 复制结果等价，浏览器 484 组历史标识符加两份新文件均通过。自由基符号和自旋属性保真仍待核验。证据见 `isocd02/check.log`、`isocd02/after.log`、`multi/openids/check.log`、`multi/open-green2.log`。

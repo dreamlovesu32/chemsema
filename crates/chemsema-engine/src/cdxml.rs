@@ -1835,6 +1835,43 @@ mod interchange_tests {
     }
 
     #[test]
+    fn doublet_carbon_label_keeps_one_radical_mark_in_chemdraw_text() {
+        for (label, radical, expected) in [
+            ("CH2", "Doublet", "CH2•"),
+            ("CH2•", "Doublet", "CH2•"),
+            ("CH2", "None", "CH2"),
+        ] {
+            let source = format!(
+                r#"<CDXML><page id="1"><fragment id="2">
+                <n id="3" p="0 0"/><n id="4" p="30 0" NumHydrogens="2" Radical="{radical}">
+                <t p="30 0"><s font="3" size="10" face="96">{label}</s></t></n>
+                <b id="5" B="3" E="4"/></fragment></page></CDXML>"#
+            );
+            let mut document = parse_cdxml_document(&source, None).unwrap();
+            for _ in 0..2 {
+                let saved = document_to_cdxml(&document);
+                assert!(saved.contains(&format!("UTF8Text=\"{expected}\"")), "{saved}");
+                assert_eq!(saved.matches('•').count(), 2 * expected.matches('•').count());
+                document = parse_cdxml_document(&saved, None).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn attached_electron_already_represents_the_doublet_label() {
+        let source = r#"<CDXML><page id="1"><fragment id="2">
+            <n id="3" p="0 0"/><n id="4" p="30 0" NumHydrogens="2" Radical="Doublet">
+            <t p="30 0"><s font="3" size="10" face="96">CH2</s></t></n>
+            <b id="5" B="3" E="4"/></fragment>
+            <graphic id="6" GraphicType="Symbol" SymbolType="Electron" BoundingBox="34 0 38 0">
+            <represent object="4" attribute="Radical"/></graphic></page></CDXML>"#;
+        let document = parse_cdxml_document(source, None).unwrap();
+        let saved = document_to_cdxml(&document);
+        assert!(saved.contains("SymbolType=\"Electron\""), "{saved}");
+        assert!(!saved.contains('•'), "{saved}");
+    }
+
+    #[test]
     fn compound_electron_symbols_do_not_duplicate_an_automatic_carbon_label() {
         for (symbol, charge) in [("RadicalCation", 1), ("RadicalAnion", -1)] {
             for attribute in ["Charge", "Radical"] {
