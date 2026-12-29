@@ -43,11 +43,13 @@ export async function discardDocumentRecovery(manager, tab) {
   return manager.compact(recoveryDocumentKey(tab.currentDocument, tab.currentFilePath, tab.currentFileName, tab.editorEngine));
 }
 
-export function createDocumentRecoveryManager(store) {
+export function createDocumentRecoveryManager(store, { onAppendError } = {}) {
   const owned = new Map();
+  const paused = new Set();
   const locks = globalThis.navigator?.locks;
   const lockName = key => "chemsema-recovery-" + key.slice(key.lastIndexOf(":") + 1);
   function release(key) {
+    paused.delete(key);
     owned.get(key)?.();
     owned.delete(key);
   }
@@ -62,7 +64,20 @@ export function createDocumentRecoveryManager(store) {
   }
 
   async function append(documentKey, baseDocument, patch) {
-    if (!documentKey) return false;
+    if (!documentKey || paused.has(documentKey)) return false;
+    try {
+      return await persistPatch(documentKey, baseDocument, patch);
+    } catch (error) {
+      if (!onAppendError) throw error;
+      // The engine already committed. Keep Save As and undo available, but
+      // never append a later patch across a missing revision.
+      paused.add(documentKey);
+      onAppendError(error, documentKey);
+      return false;
+    }
+  }
+
+  async function persistPatch(documentKey, baseDocument, patch) {
     await own(documentKey);
     const existing = await store.get(documentKey);
     const journal = existing

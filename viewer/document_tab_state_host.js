@@ -94,8 +94,15 @@ export function createDocumentTabStateHost(scope) {
     return Number.isFinite(Number(revision)) ? Number(revision) : null;
   }
 
+  function savedContent() {
+    if (currentDocumentRevision() == null) return currentDocumentSaveFingerprint();
+    // The viewer's cached document may still be awaiting a pointer patch.
+    const json = state.editorEngine?.documentJson?.();
+    return typeof json === "string" && json ? json : currentDocumentSaveFingerprint();
+  }
+
   function markCurrentDocumentSaved() {
-    state.savedDocumentJson = null;
+    state.savedDocumentJson = savedContent();
     state.savedRevision = currentDocumentRevision();
     state.unsavedDocument = false;
     const tab = activeDocumentTab();
@@ -323,6 +330,14 @@ export function createDocumentTabStateHost(scope) {
         deferredSync: true,
       });
       return;
+    }
+    // Revisions increase on undo and redo too. Compare content only at
+    // history navigation, never on hover or during a deferred drag.
+    if ((event.commandType === "undo" || event.commandType === "redo")
+      && !state.unsavedDocument && state.savedDocumentJson != null
+      && Number(event.revision) === currentDocumentRevision()
+      && savedContent() === state.savedDocumentJson) {
+      state.savedRevision = currentDocumentRevision();
     }
     saveActiveDocumentTabState();
     const tab = activeDocumentTab();

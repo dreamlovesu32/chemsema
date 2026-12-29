@@ -157,6 +157,15 @@ const engineHost = createEngineHost();
 const desktopFileHost = createDesktopFileHost();
 const documentRecoveryManager = createDocumentRecoveryManager(
   new DurableRecoveryJournalStore(desktopFileHost, new IndexedDbRecoveryJournalStore()),
+  {
+    onAppendError(error) {
+      console.warn("[chemsema] Recovery journal paused", error);
+      transientNotificationHost.show(document.documentElement.lang === "zh-CN"
+        ? "无法写入恢复记录，自动恢复已暂停。请尽快另存到可写且空间充足的位置。"
+        : "Auto-recovery paused because the recovery log could not be written. Save As to a writable location with free space.",
+      { error: true, duration: 6500 });
+    },
+  },
 );
 
 function currentRecoveryDocumentKey(documentData = state.currentDocument, filePath = state.currentFilePath, fileName = state.currentFileName, engine = state.editorEngine) {

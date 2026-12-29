@@ -290,3 +290,34 @@ async function checkImportedRecovery(format) {
     state.editorEngine?.free();
   }
 }
+
+test("a full recovery volume does not interrupt a committed edit or create a journal gap", async () => {
+  let full = true;
+  const stored = new Map();
+  const errors = [];
+  const manager = createDocumentRecoveryManager({
+    get: key => stored.get(key),
+    put: (key, text) => {
+      if (full) throw new Error("disk full");
+      stored.set(key, text);
+    },
+    delete: key => stored.delete(key),
+  }, { onAppendError: error => errors.push(error.message) });
+  const key = "path:D:/original.ccjs";
+  const edit = revision => manager.append(key, { revision: revision - 1 }, {
+    beforeRevision: revision - 1, revision, upsertEntities: [],
+  });
+  assert.equal(await edit(1), false);
+  full = false;
+  assert.equal(await edit(2), false);
+  assert.deepEqual(errors, ["disk full"]);
+  assert.equal(stored.has(key), false);
+  assert.equal(await manager.append("path:C:/other.ccjs", {}, {
+    beforeRevision: 0, revision: 1, upsertEntities: [],
+  }), true);
+  await manager.compact(key);
+  assert.equal(await edit(3), true);
+  const { journal } = await parseRecoveryJournal(stored.get(key));
+  assert.equal(journal.records.length, 1);
+  assert.equal(journal.records[0].patch.beforeRevision, 2);
+});
