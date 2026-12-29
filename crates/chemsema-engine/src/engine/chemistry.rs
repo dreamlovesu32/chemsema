@@ -717,7 +717,17 @@ impl Engine {
                     symbol: node.element.clone(),
                     isotope,
                     charge: node.charge,
-                    explicit_hydrogens: if bracket_hydrogens {
+                    // Older native drawings stored zero display H on skeletal
+                    // isotope sites. Resolve those without rewriting the snapshot.
+                    explicit_hydrogens: if isotope.is_some()
+                        && node.atomic_number == 6
+                        && node.label.is_none()
+                        && node.num_hydrogens == 0
+                        && !node.atom_properties.abnormal_valence
+                        && node.meta.pointer("/import/sdf/valence").is_none()
+                    {
+                        super::formula_hydrogen_count_for_node(fragment, &node.id)
+                    } else if bracket_hydrogens {
                         node.num_hydrogens
                     } else if source_matches {
                         meta_u8(&node.meta, "/chemistry/smiles/explicitHydrogens").unwrap_or(0)
@@ -1517,6 +1527,35 @@ mod tests {
         assert!(error.contains("ring 1"));
         assert_eq!(engine.document_json().unwrap(), before);
         assert!(!engine.can_undo());
+    }
+
+    #[test]
+    fn skeletal_isotope_analysis_distinguishes_display_zero_from_explicit_zero() {
+        let mut engine = Engine::new();
+        engine.execute_command(EditorCommand::InsertSmiles {
+            smiles: "CC".into(),
+            x: 10.0,
+            y: 10.0,
+        }).unwrap();
+        engine.select_all();
+        for (override_count, expected) in [(None, 3), (Some(0), 0), (Some(2), 2)] {
+            let entry = engine.state.document.editable_fragment_mut().unwrap();
+            let node = &mut entry.fragment.nodes[0];
+            node.meta = Value::Null;
+            node.atom_properties.isotope_mass = Some(13);
+            node.num_hydrogens = 0;
+            node.label = None;
+            crate::set_node_user_num_hydrogens_override(node, override_count);
+            let before = engine.document_json().unwrap();
+            let output = engine.chemical_analysis_output(
+                ChemicalAnalysisFormat::Smiles,
+                &CommandTargetSet::default(),
+            ).unwrap();
+            let parsed = chemsema_chemistry::parse_smiles(output["value"].as_str().unwrap()).unwrap();
+            let tagged = parsed.atoms.iter().find(|a| a.isotope == Some(13)).unwrap();
+            assert_eq!(tagged.explicit_hydrogens, expected);
+            assert_eq!(engine.document_json().unwrap(), before);
+        }
     }
 
     #[test]

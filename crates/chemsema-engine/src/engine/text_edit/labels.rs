@@ -2776,8 +2776,21 @@ pub(super) fn implicit_hydrogen_count(fragment: &crate::MoleculeFragment, node_i
     if node.atom_properties.abnormal_valence {
         return 0;
     }
-    if node.is_placeholder || node.atomic_number == 1 || node.atomic_number == 6 {
+    if node.is_placeholder || node.atomic_number == 1 {
         return 0;
+    }
+    if node.atomic_number == 6 {
+        // Skeletal carbons normally omit H from their display state. Once
+        // bracket notation is required, zero would encode a bare carbon.
+        return if node.label.is_none()
+            && (node.atom_properties.isotope_mass.is_some()
+                || node.atom_properties.radical != crate::AtomRadical::None
+                || node.charge != 0)
+        {
+            carbon_valence_hydrogen_count_for_node(fragment, node_id)
+        } else {
+            0
+        };
     }
     let connection_count = implicit_hydrogen_valence_usage(fragment, node);
     let radical_count = crate::node_radical_count(node);

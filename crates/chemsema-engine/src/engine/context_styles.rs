@@ -1125,7 +1125,8 @@ impl Engine {
         }
         if matches!(
             update,
-            AtomPropertyUpdate::Radical(_)
+            AtomPropertyUpdate::Isotope(_)
+                | AtomPropertyUpdate::Radical(_)
                 | AtomPropertyUpdate::FreeSites(_)
                 | AtomPropertyUpdate::ShowTerminalCarbonLabel(_)
                 | AtomPropertyUpdate::ShowNonTerminalCarbonLabel(_)

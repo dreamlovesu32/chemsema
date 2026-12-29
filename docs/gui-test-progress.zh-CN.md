@@ -8,6 +8,8 @@
 
 ### A5 功能验收续跑
 
+- W11 新画端点的同位素氢数。在开有手性自由基的文档中另画两根独立单键，Shift 加选两端点，右键设碳-13，复制曾得到两个 `C[13C]`。新画骨架碳的显示氢数为零，被当成了实际氢数。改为按键级更新，并在分析旧快照时区分显示零和用户指定零。新 WASM `91f4bd59` 实际绘图得到两个 `C[13CH3]`；新旧两份 CCJS 分别走四种格式重开 8/8，RDKit 独立读取 CDXML、SDF 确认，484 组 InChI 和 InChIKey 与既有对照一致。Rust 库、键工具、命令、SDF 测试合计 722 项通过。见 `multi/rehearsal2` 首败、`multi/rehearsal3`、`multi/hfiles/check.log`、`multi/hids/check.log`、`multi/hydrogen-final.log`。
+
 - W11，SDF 查询条件。修复跨分子多选回归发现的丢失。V2000 和 V3000 均可读写 5、6、7 类查询键，环或链拓扑及环键计数。Rust 库、命令和 SDF 测试共 440 项通过。新版 WASM `9ff05c5b` 通过 30 个环状查询样例往返，RDKit 逐条检查了从浏览器另存及重开再导出的两批各 92 条记录。初次脚本把水平 SVG 线的零高度边界框判为不可见，复跑检查 23 个独立键 ID，并留存重开截图。原 484 组 InChI 和 InChIKey 结果无变化。见 `multi/sdf-red.log`、`multi/sdf-final.log`、`multi/sdf/re-*`、`multi/sdf/{batch,reexport}.sdf.log`、`multi/identifiers/check.log`。专机与来宾 ChemDraw 对照待做。
 
 - W11 / W13 多选。旧键盘脚本适配左栏后通过 36 项。复现跨分子 Shift 加选后右键缺少原子和键批量入口。修复后，纯原子或纯键多选显示对应属性与查询，混合及含锁定目标的选择不展开批量命令。280 项键工具和 55 项命令测试通过。在 23 个独立分子中选 3 个端点或键，分别修改碳-13、环键计数、双键及单或双查询键。四组均通过一次撤销、重做和 CCJS 重开资源核对。CDXML 和 CDX 往返保留三处改动。此构建的 SDF 丢失环键计数和查询键，修复见上条。见 `multi/batch` 首败和 `multi/{atoms,aquery,bonds,bquery}`、`multi/files.log`。暂未计为专机通过。

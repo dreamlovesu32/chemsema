@@ -645,6 +645,65 @@ fn multi_fragment_context_menu_does_not_offer_partial_edits_of_locked_targets() 
 }
 
 #[test]
+fn drawn_carbon_isotope_retains_hydrogens_across_bond_edits_and_copy() {
+    use chemsema_engine::{CommandTargetSet, EditorCommand};
+    let mut engine = Engine::new();
+    engine.set_tool_state(bond_tool());
+    click(&mut engine, px(300.0), px(260.0));
+    let fragment = engine
+        .state()
+        .document
+        .editable_fragment()
+        .unwrap()
+        .fragment;
+    let atom = fragment.nodes[0].id.clone();
+    let bond = fragment.bonds[0].id.clone();
+    engine
+        .execute_command(EditorCommand::SelectTargets {
+            targets: CommandTargetSet {
+                nodes: vec![atom.clone()],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(engine.set_atom_property_for_selection("isotope", Some("13")));
+    for (style, count) in [(None, 3), (Some("double-center"), 2), (Some("triple"), 1)] {
+        if let Some(style) = style {
+            engine
+                .execute_command(EditorCommand::ApplyBondStyle {
+                    bond_ids: vec![bond.clone()],
+                    style: style.to_string(),
+                })
+                .unwrap();
+        }
+        let fragment = engine
+            .state()
+            .document
+            .editable_fragment()
+            .unwrap()
+            .fragment;
+        let carbon = fragment.nodes.iter().find(|n| n.id == atom).unwrap();
+        assert_eq!(carbon.num_hydrogens, count, "{style:?}");
+        let saved = engine.document_json().unwrap();
+        let mut reopened = Engine::new();
+        reopened.load_document_json(&saved).unwrap();
+        reopened.select_all();
+        let output: serde_json::Value = serde_json::from_str(
+            &reopened
+                .execute_command_json(
+                    r#"{"type":"chemical-analysis","format":"smiles","targets":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let parsed =
+            chemsema_chemistry::parse_smiles(output["output"]["value"].as_str().unwrap()).unwrap();
+        let tagged = parsed.atoms.iter().find(|a| a.isotope == Some(13)).unwrap();
+        assert_eq!(tagged.explicit_hydrogens, count);
+    }
+}
+
+#[test]
 fn later_molecule_context_atom_property_edits_selected_molecules_and_undoes_once() {
     let (mut engine, _, later_id, _, _, _) = separate_molecules();
     let earlier_id = engine.state().document.editable_fragments()[0]
