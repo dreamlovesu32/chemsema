@@ -4,6 +4,9 @@ import { translate } from "../../viewer/interface_language.js";
 
 test("scientific controls translate in both directions without changing units or arbitrary labels", () => {
   const labels = [
+    ["Template Library Layout", "模板库布局"], ["Cell width", "单元格宽度"],
+    ["The grid needs at least 44 cells.", "网格至少需要 44 个单元格。"],
+    ["The smaller grid would remove a template. Rearrange templates first.", "缩小网格会丢失模板，请先调整模板位置。"],
     ["TLC Plate Properties", "薄层色谱板属性"],
     ["Gel Electrophoresis Properties", "凝胶电泳属性"],
     ["Lane 12", "泳道 12"], ["Spot 3", "斑点 3"], ["Band 4", "条带 4"],

@@ -32,6 +32,8 @@ export function translate(text) {
   }
   const numbered = label.match(/^(Lane|Band|Spot) (\d+)$/);
   if (numbered) return lookup(numbered[1]) + " " + numbered[2];
+  const gridCapacity = label.match(/^The grid needs at least (\d+) cells\.$/);
+  if (gridCapacity) return `网格至少需要 ${gridCapacity[1]} 个单元格。`;
   const pages = label.match(/^(\d+) pages?$/);
   if (pages) return pages[1] + " 页";
   const resolved = label.match(/^Resolved: (.+) pages, (.+)$/);
@@ -41,8 +43,8 @@ export function translate(text) {
 }
 
 // Only translate interface labels. Never inspect a drawing, user text, paths or tab names.
-const controls = ".editor-topbar, .tool-rail, .window-controls, .selection-status-bar, .quick-palette-controls, .quick-palette-header, .canvas-context-menu, .document-layout-quick-menu, .workspace-help, dialog, [class$='-dialog'], .runtime-gate";
-const excluded = "#active-tool-name, #style-name, #workspace-mode, option:not([value]), svg, textarea, [contenteditable], .document-tabs, #recent-files-list, .selection-chemistry-summary-formula, .selection-chemistry-summary-value, .active-element, [data-logical-item], .template-library-button, [data-file-name]";
+const controls = ".editor-topbar, .tool-rail, .window-controls, .selection-status-bar, .quick-palette-controls, .quick-palette-header, .template-palette, .canvas-context-menu, .document-layout-quick-menu, .workspace-help, dialog, [class$='-dialog'], .runtime-gate";
+const excluded = "#active-tool-name, #style-name, #workspace-mode, option:not([value]), svg, textarea, [contenteditable], .document-tabs, #recent-files-list, .selection-chemistry-summary-formula, .selection-chemistry-summary-value, .active-element, [data-logical-item], .template-library-button, .template-palette-header strong, [data-template-id], [data-file-name]";
 const originals = new WeakMap();
 
 function localize(node, attr, value) {

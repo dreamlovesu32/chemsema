@@ -307,6 +307,8 @@ export function createTemplateLibraryHost(options) {
     }
     const savedLayout = storedState().layouts[library.id];
     if (savedLayout) spec.data = structuredClone(savedLayout);
+    // The floating palette otherwise intercepts clicks on the modal form.
+    closePopup();
     const next = await new TemplateGridDialog({ root, spec }).open();
     if (!next) return;
     const cdxml = state.editorEngine.applyTemplateLibraryLayoutJson(
@@ -323,7 +325,11 @@ export function createTemplateLibraryHost(options) {
     const storage = storedState();
     storage.layouts[library.id] = next;
     writeStoredState(storage);
-    renderPalette(library, palette, anchor);
+    if (editorState.activeTemplateLibraryId !== library.id) {
+      editorState.activeTemplateLibraryId = library.id;
+      options.renderSecondaryToolbar?.();
+    }
+    renderPalette(library, palette, libraryAnchor(libraryId) || anchor);
   }
 
   function bindGridReordering(library, palette, anchor) {

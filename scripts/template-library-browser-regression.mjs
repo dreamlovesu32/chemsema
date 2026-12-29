@@ -25,12 +25,18 @@ async function serveSyntheticLibrary(context) {
     json: {
       schema: "chemsema.template-library-catalog.v2",
       libraries: [{ id: libraryId, name: libraryName, path: "./template-libraries/qa-synthetic.cdxml",
-        iconCdxml: pages[0], templateCount: pages.length }],
+        iconCdxml: pages[0], templateCount: pages.length },
+        { id: "qa-second", name: "Rows", path: "./template-libraries/qa-second.cdxml",
+          iconCdxml: pages[1], templateCount: pages.length }],
     },
   }));
   await context.route("**/template-libraries/qa-synthetic.cdxml", route => route.fulfill({
     contentType: "application/xml",
     body: library,
+  }));
+  await context.route("**/template-libraries/qa-second.cdxml", route => route.fulfill({
+    contentType: "application/xml",
+    body: library.replaceAll("QA pair", "Other pair"),
   }));
 }
 
@@ -64,6 +70,7 @@ try {
   browser = await launchBrowser({ headless: true });
   const context = await browser.newContext({
     acceptDownloads: true,
+    locale: synthetic ? "zh-CN" : "en-US",
     viewport: { width: 1440, height: 1000 },
   });
   if (synthetic) await serveSyntheticLibrary(context);
@@ -116,9 +123,17 @@ try {
   await libraryButton.click({ button: "right" });
   const dialog = page.locator(".template-grid-dialog");
   await dialog.waitFor();
+  assert.equal(await grid.isVisible(), false, "the floating palette must not cover the layout dialog");
   assert.equal(await dialog.locator('[name="rows"]').inputValue(), "8");
   assert.equal(await dialog.locator('[name="columns"]').inputValue(), "6");
   assert.equal(await dialog.locator('[name="paneHeight"]').inputValue(), "25.25");
+  if (synthetic) {
+    assert.equal(await dialog.locator(".numeric-dialog-title").textContent(), "模板库布局");
+    await dialog.locator('[name="rows"]').fill("6");
+    await dialog.locator('button[type="submit"]').click();
+    assert.match(await dialog.locator("[data-template-grid-error]").textContent(), /先调整模板位置/);
+    assert.equal(await page.evaluate(() => localStorage.getItem("chemsema.template-library-state.v2")), null);
+  }
   await dialog.locator('[name="rows"]').fill("7");
   await dialog.locator('[name="columns"]').fill("7");
   await dialog.locator('button[type="submit"]').click();
@@ -173,6 +188,21 @@ try {
     JSON.parse(localStorage.getItem("chemsema.template-library-state.v2") || "{}"));
   assert.equal(reset.layouts[libraryId], undefined);
   if (synthetic) {
+    // The cached library opened with the right button must own the palette
+    // after applying its layout, even if another library was active.
+    await page.locator('[data-template-library-id="qa-second"]').click();
+    await page.locator('[data-template-id^="qa-second:"]').first().waitFor();
+    assert.equal(await page.locator(".template-palette-header strong").textContent(), "Rows");
+    await libraryButton.click({ button: "right" });
+    await dialog.waitFor();
+    await dialog.locator('button[type="submit"]').click();
+    await grid.waitFor();
+    const exported = page.waitForEvent("download");
+    await page.locator("[data-template-export]").click();
+    const selectedDownload = await exported;
+    assert.equal(selectedDownload.suggestedFilename(), `${libraryName}.cdxml`);
+    const cdxml = await (await selectedDownload.createReadStream()).toArray();
+    assert.match(Buffer.concat(cdxml).toString(), /QA pair 1"/);
     const search = page.locator(".template-palette-search input");
     const filter = page.locator("[data-template-filter]");
     const visible = grid.locator("[data-template-cell]:visible");
@@ -217,7 +247,13 @@ try {
     await grid.locator("[data-template-favorite]").last().click();
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator('body[data-runtime-state="ready"]').waitFor();
+    await page.locator("#interface-language").click();
+    assert.equal(await page.locator("html").getAttribute("lang"), "en");
     await page.locator("[data-template-rail-toggle]").click();
+    await libraryButton.click({ button: "right" });
+    await dialog.waitFor();
+    assert.equal(await dialog.locator(".numeric-dialog-title").textContent(), "Template Library Layout");
+    await dialog.locator("button[data-template-grid-close]").click();
     await libraryButton.click();
     await grid.waitFor();
     await filter.selectOption("favorites");
