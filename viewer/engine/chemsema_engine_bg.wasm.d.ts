@@ -1,13 +1,6 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
-export const __wbg_textdrafthistory_free: (a: number, b: number) => void;
-export const textdrafthistory_can_redo: (a: number) => number;
-export const textdrafthistory_can_undo: (a: number) => number;
-export const textdrafthistory_new: () => number;
-export const textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
-export const textdrafthistory_redo: (a: number) => [number, number];
-export const textdrafthistory_undo: (a: number) => [number, number];
 export const __wbg_wasmengine_free: (a: number, b: number) => void;
 export const wasmengine_activeArrowEditDegrees: (a: number) => number;
 export const wasmengine_annotationDialogJson: (a: number, b: number, c: number) => [number, number];
@@ -183,6 +176,13 @@ export const wasmengine_updateSelectionMove: (a: number, b: number, c: number, d
 export const wasmengine_updateSelectionResize: (a: number, b: number, c: number) => number;
 export const wasmengine_updateSelectionRotate: (a: number, b: number, c: number, d: number) => number;
 export const wasmengine_updateTlcSpotDragJson: (a: number, b: number, c: number) => [number, number, number, number];
+export const __wbg_textdrafthistory_free: (a: number, b: number) => void;
+export const textdrafthistory_can_redo: (a: number) => number;
+export const textdrafthistory_can_undo: (a: number) => number;
+export const textdrafthistory_new: () => number;
+export const textdrafthistory_record: (a: number, b: number, c: number, d: number, e: number) => void;
+export const textdrafthistory_redo: (a: number) => [number, number];
+export const textdrafthistory_undo: (a: number) => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -581,6 +581,70 @@ fn later_molecule_label_and_bond_shortcuts_respect_lock() {
 }
 
 #[test]
+fn multi_fragment_context_menu_exposes_only_applicable_chemical_actions() {
+    use chemsema_engine::{CommandTargetSet, EditorCommand};
+    let (mut engine, _, later_node, later_bond, _, _) = separate_molecules();
+    let first = engine.state().document.editable_fragments()[0].fragment;
+    let first_node = first.nodes[0].id.clone();
+    let first_bond = first.bonds[0].id.clone();
+    let before = engine.document_json().unwrap();
+    for (nodes, bonds, atoms_only, bonds_only) in [
+        (vec![first_node.clone(), later_node], vec![], true, false),
+        (vec![], vec![first_bond.clone(), later_bond], false, true),
+        (vec![first_node], vec![first_bond], false, false),
+    ] {
+        engine
+            .execute_command(EditorCommand::SelectTargets {
+                targets: CommandTargetSet {
+                    nodes,
+                    bonds,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let menu: serde_json::Value =
+            serde_json::from_str(&engine.context_menu_json(r#"{"kind":"selection"}"#, false))
+                .unwrap();
+        let has = |label: &str| menu.as_array().unwrap().iter().any(|v| v["label"] == label);
+        assert_eq!(has("Atom Properties"), atoms_only);
+        assert_eq!(has("Atom Query"), atoms_only);
+        assert_eq!(has("Bond Type"), bonds_only);
+        assert_eq!(has("Bond Query & Reaction"), bonds_only);
+        assert!(!has("Edit Label"));
+        assert!(has("Rotate..."));
+        assert_eq!(engine.document_json().unwrap(), before);
+    }
+}
+
+#[test]
+fn multi_fragment_context_menu_does_not_offer_partial_edits_of_locked_targets() {
+    use chemsema_engine::{CommandTargetSet, EditorCommand};
+    let (mut engine, owner, later_node, later_bond, _, _) = separate_molecules();
+    let first = engine.state().document.editable_fragments()[0].fragment;
+    let nodes = vec![first.nodes[0].id.clone(), later_node];
+    let bonds = vec![first.bonds[0].id.clone(), later_bond];
+    engine
+        .execute_command(EditorCommand::SetObjectsLocked {
+            object_ids: vec![owner],
+            locked: true,
+        })
+        .unwrap();
+    for targets in [
+        CommandTargetSet { nodes, ..Default::default() },
+        CommandTargetSet { bonds, ..Default::default() },
+    ] {
+        engine
+            .execute_command(EditorCommand::SelectTargets { targets })
+            .unwrap();
+        let menu = engine.context_menu_json(r#"{"kind":"selection"}"#, false);
+        assert!(menu.contains("Rotate..."));
+        for action in ["atom-property", "bond-style", "bond-property"] {
+            assert!(!menu.contains(action), "{action}");
+        }
+    }
+}
+
+#[test]
 fn later_molecule_context_atom_property_edits_selected_molecules_and_undoes_once() {
     let (mut engine, _, later_id, _, _, _) = separate_molecules();
     let earlier_id = engine.state().document.editable_fragments()[0]

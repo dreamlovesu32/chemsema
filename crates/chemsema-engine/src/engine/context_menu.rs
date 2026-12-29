@@ -545,7 +545,34 @@ impl Engine {
         items: &mut Vec<JsonValue>,
         selected_types: &BTreeSet<&str>,
     ) {
-        if selected_types.len() == 1 && selected_types.contains("line") {
+        // The batch setters operate on explicit, unlocked targets. Never offer
+        // an action that would silently skip part of a mixed selection.
+        let selection = &self.state.selection;
+        if self.selected_scene_object_count() == 0 {
+            if selection.bonds.is_empty() {
+                let targets = selection
+                    .nodes
+                    .iter()
+                    .chain(&selection.label_nodes)
+                    .collect::<BTreeSet<_>>();
+                if targets.len() > 1 && self.selected_label_nodes().len() == targets.len() {
+                    items.extend([
+                        separator(),
+                        self.atom_properties_menu(),
+                        self.atom_query_menu(),
+                    ]);
+                }
+            } else if selection.nodes.is_empty()
+                && selection.label_nodes.is_empty()
+                && self.selected_bonds().len() == selection.bonds.len()
+            {
+                items.extend([
+                    separator(),
+                    self.bond_type_menu(),
+                    self.bond_query_reaction_menu(),
+                ]);
+            }
+        } else if selected_types.len() == 1 && selected_types.contains("line") {
             items.extend([
                 separator(),
                 self.line_style_menu(),
