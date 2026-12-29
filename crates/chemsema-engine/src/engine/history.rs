@@ -400,11 +400,23 @@ impl Engine {
     }
 
     pub(super) fn selection_targets_only_scene_objects(&self) -> bool {
+        fn contains_symbol(object: &SceneObject) -> bool {
+            object.object_type == "symbol" || object.children.iter().any(contains_symbol)
+        }
+
         self.state.selection.nodes.is_empty()
             && self.state.selection.bonds.is_empty()
             && self.state.selection.label_nodes.is_empty()
             && (!self.state.selection.arrow_objects.is_empty()
                 || !self.state.selection.text_objects.is_empty())
+            // Moving a symbol can detach it or bind it to a different atom.
+            // Both history and the command delta must include fragment changes.
+            && !self.selected_transform_object_ids().iter().any(|id| {
+                self.state
+                    .document
+                    .find_scene_object(id)
+                    .is_some_and(contains_symbol)
+            })
     }
 
     pub(super) fn command_needs_repeating_unit_refresh(

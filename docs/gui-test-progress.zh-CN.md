@@ -8,6 +8,10 @@
 
 ### A5 功能验收续跑
 
+- W17，拖走电荷或电子符号再撤销，曾只还原符号位置，宿主原子电荷、自由基和关联记录丢失。含符号的变换改用包含分子资源的历史和变更范围。Rust 726 项通过。WASM `b148de10` 浏览器实操覆盖 8 种符号，附着与独立放置、拖动宿主、独立拖离、撤销重做，分别检查坐标、原子属性和文档资源。首败见 `w17/draw1/check.log`、`w17/s-red.log`，复验见 `w17/s-all.log`、`w17/detach2` 和 `w17/host1` 至 `host3`。专机待验。
+
+- CD04，0b0b0d8 专机复验见 `radvm01/result` 和 `multi/rad-vm.log`。六份实际 CDXML 导出件经来宾 ChemDraw 打开、复制、另存后，均保留一个双重态碳和两个氢，无警告。双方 SMILES 归一化后完全一致，详见 `radcd02/final.log`。该结论仅覆盖已测的手性自由基、同位素与标记方式。
+
 - W11 / CD04，bf8de2d 专机用 ChemDraw 另存的首败原件复验，编辑、撤销、重做三次复制均保留开放价。见 `open01/result` 和 `multi/open-vm.log`。随后用同一手性分子做六组 ChemDraw 22.2 对照，`radcd01/verified.log` 记录各组 SMILES、警告、氢数和电子点关联。CH2 后缀点及 CH2 加关联电子点均能保留双重态，只有关联点而去掉标签时复制成了 [C]，前缀点会出现价态警告。
 
 - 对无独立电子点、无电荷及同位素的简单双重态碳标签，CDXML 导出补齐后缀点。显式关联和已有标签点不重复添加。Rust 725 项通过，WASM `5f20a097` 完成 8 条格式往返和 486 组标识符复验。见 `multi/rad-red.log`、`multi/rad-green2.log`（已有电子点首败）、`multi/rad-green3.log`、`multi/radfiles/check.log` 和 `multi/radids/check.log`。六组对照使用了受控输入，产品实际导出件另行验收。

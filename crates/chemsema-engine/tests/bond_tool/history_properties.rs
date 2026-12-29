@@ -1865,6 +1865,44 @@ fn attached_radical_ions_keep_charge_and_radical_in_cdxml_and_cdx() {
 }
 
 #[test]
+fn moving_electron_symbols_restores_host_chemistry_on_undo_and_redo() {
+    for kind in [BracketKind::Plus, BracketKind::Electron, BracketKind::LonePair] {
+        let mut engine = Engine::new();
+        engine.set_tool_state(bond_tool());
+        let atom = Point::new(100.0, 100.0);
+        drag(&mut engine, atom, Point::new(130.0, 100.0));
+        engine.set_tool_state(ToolState {
+            active_tool: Tool::Symbol,
+            symbol_kind: kind,
+            ..ToolState::default()
+        });
+        click(&mut engine, atom.x, atom.y);
+        engine.set_tool_state(select_tool());
+        let symbol = engine
+            .state()
+            .document
+            .scene_objects()
+            .into_iter()
+            .find(|o| o.object_type == "symbol")
+            .unwrap();
+        let [x, y] = symbol.transform.translate;
+        let start = Point::new(x + 1.0, y + 1.0);
+        let end = Point::new(180.0, 160.0);
+        let before = engine.document_json().unwrap();
+        assert!(engine.begin_selection_move_at_point(start, false, false));
+        assert!(engine.update_selection_move(end, false));
+        assert!(engine.finish_selection_move(end, false));
+        let after = engine.document_json().unwrap();
+        assert!(before.contains("attachedAtomId"));
+        assert!(!after.contains("attachedAtomId"));
+        assert!(engine.undo());
+        assert!(engine.document_json().unwrap() == before, "undo {kind:?}");
+        assert!(engine.redo());
+        assert!(engine.document_json().unwrap() == after, "redo {kind:?}");
+    }
+}
+
+#[test]
 fn moving_a_charged_atom_preserves_its_symbol_and_charge() {
     let mut engine = Engine::new();
     engine.set_tool_state(bond_tool());
