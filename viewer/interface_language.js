@@ -20,6 +20,8 @@ export function translate(text) {
   if (direct) return direct.replace(/…$/, "") + (label.endsWith("…") ? "…" : "");
   const match = label.match(/^(.+?)( \([^)]+\))$/);
   if (match && lookup(match[1])) return lookup(match[1]) + match[2];
+  const imageSize = label.match(/^Source: (\d+ × \d+ px)$/);
+  if (imageSize) return "原图尺寸 " + imageSize[1];
   if (label.includes(": ")) {
     const parts = label.split(": ").map(translate);
     return parts.join(": ") === label ? text : parts.join(" · ");
@@ -28,6 +30,8 @@ export function translate(text) {
   if (variant && lookup(variant[1]) && lookup(variant[2])) {
     return lookup(variant[1]) + " · " + lookup(variant[2]);
   }
+  const numbered = label.match(/^(Lane|Band|Spot) (\d+)$/);
+  if (numbered) return lookup(numbered[1]) + " " + numbered[2];
   const pages = label.match(/^(\d+) pages?$/);
   if (pages) return pages[1] + " 页";
   const resolved = label.match(/^Resolved: (.+) pages, (.+)$/);
