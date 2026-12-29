@@ -58,7 +58,14 @@ pub(crate) fn infer_display_scripts(source_runs: &[LabelRun]) -> Vec<&'static st
             && characters[start..=index]
                 .iter()
                 .all(|entry| entry.run_index == characters[start].run_index);
-        if charge_in_same_authored_run {
+        // A single chemical run can contain both the terminal H count
+        // and a unit charge (NH3+). Keep the sign separate from that count,
+        // while preserving charge magnitudes on single ions such as Fe3+.
+        let hydrogen_count = start >= 2
+            && characters[start - 1].value == 'H'
+            && (characters[start - 2].value.is_ascii_alphanumeric()
+                || matches!(characters[start - 2].value, ')' | ']' | '}'));
+        if charge_in_same_authored_run && !hydrogen_count {
             scripts[start..=index].fill("superscript");
             index += 1;
         } else if start > 0
@@ -127,6 +134,17 @@ mod tests {
             infer_display_scripts(&[run("NH3", "chemical"), run("+", "superscript"),]),
             vec!["normal", "normal", "subscript", "authored"],
         );
+    }
+
+    #[test]
+    fn chemical_hydrogen_count_precedes_a_unit_charge() {
+        for text in ["NH3+", "NH4+", "OH2+", "BH4-", "CH2+"] {
+            assert_eq!(
+                infer_display_scripts(&[run(text, "chemical")]),
+                ["normal", "normal", "subscript", "superscript"],
+                "{text}"
+            );
+        }
     }
 
     #[test]

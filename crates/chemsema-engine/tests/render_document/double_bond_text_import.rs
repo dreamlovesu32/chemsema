@@ -578,6 +578,31 @@ fn isotope_methyl_label_keeps_the_mass_with_the_attached_carbon() {
 }
 
 #[test]
+fn chemdraw_single_run_ammonium_keeps_the_hydrogen_count_below_the_charge() {
+    // ChemDraw 22.2 saved the entire attached label in one chemical face.
+    for (x, alignment) in [(20, "Right"), (80, "Left")] {
+        let xml = format!(
+            r#"<CDXML LabelFont="3" LabelSize="12" LabelFace="96">
+              <page id="1" BoundingBox="0 0 100 60"><fragment id="2">
+                <n id="11" p="{x} 30" Element="7" NumHydrogens="3" Charge="1">
+                  <t LabelAlignment="{alignment}" Justification="{alignment}">
+                    <s font="3" size="12" face="96">NH3+</s>
+                  </t>
+                </n>
+                <n id="12" p="50 30"/>
+                <b id="13" B="12" E="11"/>
+              </fragment></page>
+            </CDXML>"#
+        );
+        let document = parse_cdxml_document(&xml, None).unwrap();
+        let svg = document_to_svg(&document);
+        assert!(svg.contains(">3</text>"), "{alignment}: {svg}");
+        assert!(svg.contains(">+</text>"), "{alignment}: {svg}");
+        assert!(!svg.contains(">3+</text>"), "{alignment}: {svg}");
+    }
+}
+
+#[test]
 fn public_patent_ammonium_label_preserves_formula_count_below_explicit_charge() {
     // Reduced from the byte-identical public RDKit patent fixtures
     // US11707511-20230725-C00001.CDX and US20200222518A1-20200716-C00001.CDX.
