@@ -1,10 +1,19 @@
 # ChemSema GUI 完整测试总清单与进度
 
-最后更新 2026-12-28
+最后更新 2026-12-29
 
 登记场景：**94**。包含 88 个历史场景及第 4.1 节的 6 个新增场景。登记数量不代表同一构建已通过所有实机验收。
 
-整合基线采用 EJ 的代码，保留早期测试入口。EJ 曾通过删键保存及重做 36 项、取代基保留 72 项、替换与重画 108 项检查。替换与重画仍需 ChemDraw 复核。DX 的 PowerPoint 普通粘贴曾得到 CDXML 文本框，选择性粘贴 OLE 的结果只核到保存，尚待冷重开。历史结果不能代替整合后的实机复验。
+整合基线采用 EJ 的代码，保留早期测试入口。EJ 曾通过删键保存及重做 36 项、取代基保留 72 项、替换与重画 108 项检查。历史结果不能代替整合后的实机复验。
+
+### A5 功能验收续跑
+
+从 `aa3c81f` 开始，证据目录为 `D:/Projects/.chemsema-sol-qa/a5-aa3c81f/`。原旅程表 14 项通过、17 项部分通过，含存储项。优先处理功能、联动、对照差异。重复启动、长时间运行及耐久压力单列暂缓，不计通过。
+
+- W11 / CD04。WASM 和 desktop-hybrid 中将楔形键替换成单键，保留端点碳-13。删除后重画不继承已删端点的同位素。两种模式同操作导出的文件逐字节相同。来宾 ChemDraw 22.2.0.3300 分别打开并另存，独立解析均为三个原子、两根单键，分别得到 `CC[13CH3]` 和 `CCC`。见 `draw/result` 和 `verified.json`。另用重建后的 WASM 复跑 216 项，删键保存与重做 36 项、取代基保留 72 项、替换与重画 108 项全部通过。见 `chain`、`last-bond`、`retained` 和 `matrix`。ChemDraw 实机仅验证这两个文件的往返，未覆盖同手势操作及整个矩阵。
+- CD05。DX 遗留的 `powerpoint-after.pptx` 在专机重启后由 PowerPoint 16.0 只读重开，嵌入为类型 7、ChemSema.Document.1，静态 EMF 为类型 13，原件哈希不变。见 `cold/result`。这是 DX 选择性粘贴补证，DX 普通粘贴仍为类型 17 源码框。
+- W05 / W24 / CD05。A5 独立桌面版 `3bb14196` 和 Office 组件 `ee72d9a5` 使用与来宾 ChemDraw 相同的 `office-parity.cdxml`。普通 Ctrl+V 在 PowerPoint 得到单个类型 7 对象，冷重开仍为 ChemSema.Document.1。Word 得到单个类型 1 行内 OLE。PPTX、DOCX 中 ChemSemaDocument 与 ChemSemaPreviewSvg 各自逐字节相同，含 C=CO、Office parity 和 EMF 预览，无 CDXML 文本框。见 `ppt/interim`、`word/result/verified-native.json` 和 `word/result/cold.json`。首次联测卡在 Word 新建空白文档，保留失败回执和正常关机复核 `ppt/result/shutdown-observed.json`。改用已核实空白 DOCX 后通过。专机注册仍为 DX，新版双击回写及桌面到真实浏览器粘贴待测。
+- W12 / W20 / W23 / W25。文本编辑及剪贴板、质粒编辑及工具栏往返、页面布局 7 项、编辑命令 11 项、保存乱序与重试、双语 GUI 和结构优先于图片预览回归通过。见 `checks-local.log`、`plasmid-map-recheck.log`、`document-layout.log`、`command.log`、`save-revision.log`、`gui3.log`。这些是程序和浏览器检查，未将整条 Windows 旅程转绿。
 
 **首要目标为补齐功能**。优先解决科研绘图、保存重开、格式互通及 Office 回编中无法完成的操作。按[执行单](handoffs/SOL_VM_QA.zh-CN.md)核对实装 ChemDraw，保留全部验收要求。
 

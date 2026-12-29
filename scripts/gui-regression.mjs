@@ -920,8 +920,8 @@ async function verifyNestedMixedGroupRendering(page) {
     && (document.querySelector('[data-layer="editor-overlay"]')?.childElementCount || 0) === 0);
 }
 
-async function dispatchImageTransfer(page, eventType) {
-  await page.evaluate(async (type) => {
+async function dispatchImageTransfer(page, eventType, fragment = null) {
+  await page.evaluate(async ({ type, fragment }) => {
     const canvas = document.createElement("canvas");
     canvas.width = 2;
     canvas.height = 2;
@@ -932,6 +932,9 @@ async function dispatchImageTransfer(page, eventType) {
     const file = new File([blob], "regression.png", { type: "image/png" });
     const transfer = new DataTransfer();
     transfer.items.add(file);
+    if (fragment) {
+      transfer.setData("application/x-chemsema-clipboard+json", JSON.stringify({ chemsemaFragmentJson: fragment }));
+    }
     const target = type === "drop" ? document.querySelector("#viewer-container") : document;
     const event = type === "drop"
       ? new DragEvent("drop", {
@@ -947,7 +950,7 @@ async function dispatchImageTransfer(page, eventType) {
         clipboardData: transfer,
       });
     target.dispatchEvent(event);
-  }, eventType);
+  }, { type: eventType, fragment });
 }
 
 async function verifyImageDropAndPaste(page) {
@@ -1103,6 +1106,22 @@ async function verifyStructuredClipboardAcrossTabs(context, page, errors) {
   await nextPage.locator('button[data-command="paste"]').click();
   await nextPage.waitForFunction(() => document.querySelectorAll("[data-bond-id]").length > 0);
   await nextPage.close();
+
+  const fragment = await page.evaluate(() => window.__chemsemaDebug.state.editorEngine.clipboardSelectionJson());
+  assert.ok(fragment);
+  const previewPage = await openViewer(context, errors);
+  await dispatchImageTransfer(previewPage, "paste", fragment);
+  await previewPage.waitForFunction(() => document.querySelectorAll("[data-bond-id]").length === 1);
+  const pasted = await previewPage.evaluate(() => {
+    const doc = JSON.parse(window.__chemsemaDebug.state.editorEngine.documentJson());
+    return doc.entities.scene.map(object => ({
+      type: object.type,
+      bonds: doc.resources[object.payload.resourceRef]?.data?.bonds?.length || 0,
+    }));
+  });
+  assert.ok(pasted.every(object => object.type === "molecule"));
+  assert.deepEqual(pasted.filter(object => object.bonds > 0), [{ type: "molecule", bonds: 1 }]);
+  await previewPage.close();
 }
 
 async function verifyDesktopTabDetach(page) {

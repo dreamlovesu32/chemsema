@@ -14,7 +14,6 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use base64::Engine as _;
 use chemsema_engine::PT_PER_CM;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
@@ -724,7 +723,8 @@ mod tests {
             !format_names.contains(FORMAT_SVG),
             "Word's default Paste prefers SVG as a plain image instead of embedding the OLE object"
         );
-        assert!(format_names.contains("CF_UNICODETEXT"));
+        assert!(!format_names.contains("CF_UNICODETEXT"));
+        assert!(format_names.contains(FORMAT_CDXML_MIME));
     }
 
     #[test]
@@ -790,8 +790,8 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_unicode_text_carries_complete_portable_payload_and_remains_cdxml() {
-        let payload = OleObjectPayload::from_clipboard(ClipboardPayload {
+    fn browser_payload_keeps_structures_out_of_office_text() {
+        let mut payload = OleObjectPayload::from_clipboard(ClipboardPayload {
             chemsema_fragment_json: Some("{\"nodes\":[],\"bonds\":[]}".to_string()),
             chemsema_document_json: Some(
                 serde_json::to_string(&chemsema_engine::ChemSemaDocument::blank()).unwrap(),
@@ -801,20 +801,30 @@ mod tests {
             svg: None,
             text: Some("<CDXML></CDXML>".to_string()),
         });
-        let text = clipboard_unicode_text(&payload).expect("CDXML text");
-        let (cdxml, tail) = text
-            .split_once("\n<!--ChemSemaClipboardPayload:v1:")
-            .expect("payload marker");
-        assert_eq!(cdxml, "<CDXML></CDXML>");
-        let encoded = tail
-            .trim_end()
-            .strip_suffix("-->")
-            .expect("payload terminator");
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("payload base64");
-        let portable: ClipboardPayload =
-            serde_json::from_slice(&decoded).expect("portable payload json");
+        assert_eq!(clipboard_unicode_text(&payload), None);
+        let formats = ole_clipboard_formats(&payload, SIZE::default());
+        assert!(formats
+            .iter()
+            .any(|f| f.cfFormat == clipboard_format(CHROMIUM_CUSTOM)));
+        let bytes = chromium_payload(&payload).unwrap();
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(0), bytes.len() - 4);
+        assert_eq!(word(4), 1);
+        let mut offset = 8;
+        let mut field = || {
+            let end = offset + 4 + word(offset) * 2;
+            let utf16: Vec<_> = bytes[offset + 4..end]
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                .collect();
+            offset = end.next_multiple_of(4);
+            String::from_utf16(&utf16).unwrap()
+        };
+        assert_eq!(field(), "application/x-chemsema-clipboard+json");
+        let portable: ClipboardPayload = serde_json::from_str(&field()).unwrap();
+        assert_eq!(offset, bytes.len());
+        payload.text = Some("普通文字".into());
+        assert_eq!(clipboard_unicode_text(&payload), Some("普通文字"));
         assert!(portable.chemsema_fragment_json.is_some());
         assert!(portable.chemsema_document_json.is_some());
         assert_eq!(portable.cdxml.as_deref(), Some("<CDXML></CDXML>"));

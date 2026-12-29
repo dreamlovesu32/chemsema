@@ -407,7 +407,7 @@ function bindBrowserImagePaste(options) {
     const payload = options.isEditingRustDocument()
       ? structuredClipboardPayload(event.clipboardData)
       : null;
-    if (payload?.sdf) {
+    if (payload?.sdf || payload?.chemsemaFragmentJson || payload?.chemsemaDocumentJson) {
       event.preventDefault();
       await options.runEditorCommand("paste", { clipboardPayload: payload });
       return;
@@ -438,6 +438,18 @@ function bindBrowserImagePaste(options) {
 function structuredClipboardPayload(clipboardData) {
   if (!clipboardData) {
     return null;
+  }
+  const portable = clipboardData.getData("application/x-chemsema-clipboard+json");
+  if (portable) {
+    try {
+      const payload = JSON.parse(portable);
+      if (typeof payload?.chemsemaFragmentJson === "string"
+        || typeof payload?.chemsemaDocumentJson === "string") {
+        return payload;
+      }
+    } catch {
+      // Other applications may also supply a fragment or CDXML fallback.
+    }
   }
   const custom = clipboardData.getData("application/x-chemsema-fragment+json");
   if (custom) {

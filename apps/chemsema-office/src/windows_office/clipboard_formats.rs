@@ -105,7 +105,15 @@ pub(super) fn ole_clipboard_formats(payload: &OleObjectPayload, _extent: SIZE) -
         );
     }
 
-    if payload.text.is_some() || payload.chemsema_fragment_json.is_some() {
+    // PowerPoint prefers Unicode source text over the editable embedded object.
+    if payload.chemsema_fragment_json.is_some() || payload.document_was_supplied {
+        push_format(
+            &mut formats,
+            clipboard_format(CHROMIUM_CUSTOM),
+            TYMED_HGLOBAL as u32,
+        );
+    }
+    if clipboard_unicode_text(payload).is_some() {
         push_format(&mut formats, CF_UNICODETEXT_FORMAT, TYMED_HGLOBAL as u32);
     }
     push_format(&mut formats, CF_ENHMETAFILE, TYMED_ENHMF as u32);
@@ -224,32 +232,42 @@ pub(super) unsafe fn write_clipboard_format_to_medium(
     {
         return hglobal_text_medium(&payload.svg, false, medium);
     }
+    if format.cfFormat == clipboard_format(CHROMIUM_CUSTOM) {
+        return match chromium_payload(payload).and_then(|bytes| hglobal_for_bytes(&bytes)) {
+            Ok(handle) => hglobal_medium(handle, medium),
+            Err(hr) => hr,
+        };
+    }
     if format.cfFormat == CF_UNICODETEXT_FORMAT {
         return clipboard_unicode_text(payload)
-            .map(|value| hglobal_text_medium(&value, true, medium))
+            .map(|value| hglobal_text_medium(value, true, medium))
             .unwrap_or(DV_E_FORMATETC);
     }
     DV_E_FORMATETC
 }
 
-pub(super) fn clipboard_unicode_text(
-    payload: &OleObjectPayload,
-) -> Option<std::borrow::Cow<'_, str>> {
-    use std::borrow::Cow;
+pub(super) fn clipboard_unicode_text(payload: &OleObjectPayload) -> Option<&str> {
+    payload
+        .text
+        .as_deref()
+        .filter(|text| Some(*text) != payload.cdxml.as_deref())
+}
 
-    let text = payload.text.as_deref();
-    if payload.chemsema_fragment_json.is_none()
-        || text.is_some_and(|value| payload.cdxml.as_deref() != Some(value))
-    {
-        return text.map(Cow::Borrowed);
+pub(super) const CHROMIUM_CUSTOM: &str = "Chromium Web Custom MIME Data Format";
+
+// Chromium ui/base/clipboard/custom_data_helper.cc writes a Pickle containing
+// a map of UTF-16 strings. Keep the full browser payload out of Office text.
+pub(super) fn chromium_payload(payload: &OleObjectPayload) -> Result<Vec<u8>, i32> {
+    let json = serde_json::to_string(&payload.clipboard_payload()).map_err(|_| E_FAIL)?;
+    let mut bytes = vec![0u8; 4];
+    bytes.extend(1u32.to_le_bytes());
+    for field in ["application/x-chemsema-clipboard+json", &json] {
+        let count = i32::try_from(field.encode_utf16().count()).map_err(|_| E_OUTOFMEMORY)?;
+        bytes.extend(count.to_le_bytes());
+        bytes.extend(field.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
     }
-
-    // Word's ordinary Paste prefers HTML to OLE. Keep the complete portable
-    // payload within valid CDXML text so browsers can still paste it losslessly.
-    let portable_json = serde_json::to_vec(&payload.clipboard_payload()).ok()?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(portable_json);
-    let cdxml = text.unwrap_or("<CDXML></CDXML>");
-    Some(Cow::Owned(format!(
-        "{cdxml}\n<!--ChemSemaClipboardPayload:v1:{encoded}-->\n"
-    )))
+    let size = u32::try_from(bytes.len() - 4).map_err(|_| E_OUTOFMEMORY)?;
+    bytes[..4].copy_from_slice(&size.to_le_bytes());
+    Ok(bytes)
 }

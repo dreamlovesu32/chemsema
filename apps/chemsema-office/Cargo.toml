@@ -9,7 +9,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-base64 = "0.22"
 chemsema-engine = { path = "../../crates/chemsema-engine" }
 chemsema-container = { path = "../../crates/chemsema-container" }
 resvg = "0.45"
