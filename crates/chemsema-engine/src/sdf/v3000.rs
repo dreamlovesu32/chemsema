@@ -44,6 +44,7 @@ fn atom(fields: &[&str]) -> Result<MolAtom, String> {
             .map_err(|_| format!("Unsupported V3000 atom property: {attr}"))?;
         match (key, n) {
             ("CHG", -15..=15) => atom.charge = n.into(),
+            ("RBCNT", _) => atom.properties.ring_bond_count = ring_count(n)?,
             ("MASS", 1..=999) => atom.properties.isotope_mass = Some(n),
             ("VAL", -1 | 1..=15) => atom.valence = Some(n),
             ("RAD", 1) => atom.properties.radical = AtomRadical::Singlet,
@@ -122,11 +123,12 @@ pub(super) fn parse(lines: &[&str]) -> Result<Molfile, String> {
             let [id, kind, a, b, attrs @ ..] = fields.as_slice() else {
                 return Err("Invalid V3000 bond.".into());
             };
-            let order = kind
+            let kind = kind
                 .parse::<u8>()
                 .ok()
-                .filter(|o| (1..=3).contains(o))
+                .filter(|o| matches!(o, 1..=3 | 5..=7))
                 .ok_or("Unsupported V3000 bond order or query.")?;
+            let order = if kind >= 5 { 1 } else { kind };
             let begin = *ids.get(&positive(a)?).ok_or("Unknown V3000 begin atom.")?;
             let end = *ids.get(&positive(b)?).ok_or("Unknown V3000 end atom.")?;
             if begin == end
@@ -135,23 +137,26 @@ pub(super) fn parse(lines: &[&str]) -> Result<Molfile, String> {
             {
                 return Err("Duplicate or self-referencing V3000 bond.".into());
             }
-            let stereo = match attrs {
-                [] | ["CFG=0"] => 0,
-                ["CFG=1"] if order == 1 => 1,
-                ["CFG=2"] if order == 2 => 3,
-                ["CFG=3"] if order == 1 => 6,
-                _ => {
-                    return Err(format!(
-                        "Unsupported V3000 bond properties: {}",
-                        attrs.join(" ")
-                    ))
+            let mut topology = None;
+            let mut stereo = None;
+            for attr in attrs {
+                match *attr {
+                    "CFG=0" if stereo.is_none() => stereo = Some(0),
+                    "CFG=1" if stereo.is_none() && order == 1 => stereo = Some(1),
+                    "CFG=2" if stereo.is_none() && order == 2 => stereo = Some(3),
+                    "CFG=3" if stereo.is_none() && order == 1 => stereo = Some(6),
+                    value if value.starts_with("TOPO=") && topology.is_none() => {
+                        topology = Some(value[5..].parse().map_err(|_| "Invalid V3000 topology.")?);
+                    }
+                    _ => return Err(format!("Unsupported V3000 bond property: {attr}")),
                 }
-            };
+            }
             bonds.push(MolBond {
                 begin,
                 end,
                 order,
-                stereo,
+                stereo: stereo.unwrap_or(0),
+                properties: bond_properties(kind, topology.unwrap_or(0))?,
             });
         }
         if it.next() != Some("END BOND") {
@@ -240,6 +245,9 @@ pub(super) fn write(
         if node.charge != 0 {
             write!(line, " CHG={}", node.charge).unwrap()
         }
+        if let Some(code) = ring_count_code(node.atom_properties.ring_bond_count) {
+            write!(line, " RBCNT={code}").unwrap();
+        }
         if let Some(m) = node.atom_properties.isotope_mass {
             if !(1..=999).contains(&m) {
                 return Err("Invalid V3000 isotope.".into());
@@ -295,7 +303,12 @@ pub(super) fn write(
             if !(1..=3).contains(&bond.order) || (stereo != 0 && stereo != 3 && bond.order != 1) {
                 return Err("Unsupported V3000 bond order.".into());
             }
-            writeln!(out, "M  V30 {} {} {a} {b}{cfg}", i + 1, bond.order).unwrap();
+            let (kind, topology) = bond_codes(bond)?;
+            write!(out, "M  V30 {} {kind} {a} {b}{cfg}", i + 1).unwrap();
+            if topology != 0 {
+                write!(out, " TOPO={topology}").unwrap();
+            }
+            out.push('\n');
         }
         out.push_str("M  V30 END BOND\n");
     }

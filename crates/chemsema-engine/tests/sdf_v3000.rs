@@ -403,6 +403,64 @@ $$$$
 ";
 
 #[test]
+fn query_bonds_and_ring_counts_roundtrip_in_both_ctab_versions() {
+    use chemsema_engine::{BondQueryOrder::*, BondTopology, RingBondCount};
+    for (kind, orders) in [
+        (5, [Single, Double]),
+        (6, [Single, Aromatic]),
+        (7, [Double, Aromatic]),
+    ] {
+        for (rbc, count) in [
+            (-1, RingBondCount::NoRingBonds),
+            (-2, RingBondCount::AsDrawn),
+            (2, RingBondCount::SimpleRing),
+            (3, RingBondCount::Fusion),
+            (4, RingBondCount::SpiroOrHigher),
+        ] {
+            let v2 = format!(
+                "query\n  Test\n\n  2  1  0  0  0  0            999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+    1.5000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+  1  2  {kind}  0  0  2  0
+M  RBC  1   2{rbc:4}
+M  END\n$$$$\n"
+            );
+            let v3 = TWO_ATOM_RECORD
+                .replace("2 O 0.75 0 0 0", &format!("2 C 0.75 0 0 0 RBCNT={rbc}"))
+                .replace("1 1 1 2", &format!("1 {kind} 1 2 TOPO=2"));
+            for mut text in [v2, v3] {
+                for _ in 0..2 {
+                    let doc = parse_sdf_document(&text, None).unwrap();
+                    let f = doc.editable_fragments()[0].fragment;
+                    assert_eq!(f.bonds[0].properties.query_orders, orders);
+                    assert_eq!(f.bonds[0].properties.topology, BondTopology::Chain);
+                    assert_eq!(
+                        f.nodes[0].atom_properties.ring_bond_count,
+                        RingBondCount::Unspecified
+                    );
+                    assert_eq!(f.nodes[1].atom_properties.ring_bond_count, count);
+                    text = document_to_sdf(&doc).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn topology_and_stereo_coexist_and_invalid_queries_fail_closed() {
+    let source = MOL.replace("CFG=1", "TOPO=1 CFG=1");
+    let doc = parse_sdf_document(&source, None).unwrap();
+    let saved = document_to_sdf(&doc).unwrap();
+    assert!(saved.contains("CFG=1 TOPO=1"));
+    for invalid in ["TOPO=1 TOPO=2", "TOPO=3", "CFG=1 CFG=1"] {
+        assert!(parse_sdf_document(&MOL.replace("CFG=1", invalid), None).is_err());
+    }
+    for invalid in ["RBCNT=99", "RBCNT=-1 RBCNT=2"] {
+        assert!(parse_sdf_document(&MOL.replace("CHG=-1", invalid), None).is_err());
+    }
+}
+
+#[test]
 fn record_order_does_not_change_context_menus_or_label_edit_layout() {
     use chemsema_engine::{Engine, Point, TextEditLayoutRequest};
     let inspect = |offset: f64| {

@@ -8,7 +8,9 @@
 
 ### A5 功能验收续跑
 
-- W11 / W13 多选。旧键盘脚本适配左栏后通过 36 项。复现跨分子 Shift 加选后右键缺少原子和键批量入口。修复后，纯原子或纯键多选显示对应属性与查询，混合及含锁定目标的选择不展开批量命令。280 项键工具和 55 项命令测试通过。在 23 个独立分子中选 3 个端点或键，分别修改碳-13、环键计数、双键及单或双查询键。四组均通过一次撤销、重做和 CCJS 重开资源核对。CDXML 和 CDX 往返保留三处改动。SDF 仍会丢环键计数和查询键，单独跟进。见 `multi/batch` 首败和 `multi/{atoms,aquery,bonds,bquery}`、`multi/files.log`。暂未计为专机通过。
+- W11，SDF 查询条件。修复跨分子多选回归发现的丢失。V2000 和 V3000 均可读写 5、6、7 类查询键，环或链拓扑及环键计数。Rust 库、命令和 SDF 测试共 440 项通过。新版 WASM `9ff05c5b` 通过 30 个环状查询样例往返，RDKit 逐条检查了从浏览器另存及重开再导出的两批各 92 条记录。初次脚本把水平 SVG 线的零高度边界框判为不可见，复跑检查 23 个独立键 ID，并留存重开截图。原 484 组 InChI 和 InChIKey 结果无变化。见 `multi/sdf-red.log`、`multi/sdf-final.log`、`multi/sdf/re-*`、`multi/sdf/{batch,reexport}.sdf.log`、`multi/identifiers/check.log`。专机与来宾 ChemDraw 对照待做。
+
+- W11 / W13 多选。旧键盘脚本适配左栏后通过 36 项。复现跨分子 Shift 加选后右键缺少原子和键批量入口。修复后，纯原子或纯键多选显示对应属性与查询，混合及含锁定目标的选择不展开批量命令。280 项键工具和 55 项命令测试通过。在 23 个独立分子中选 3 个端点或键，分别修改碳-13、环键计数、双键及单或双查询键。四组均通过一次撤销、重做和 CCJS 重开资源核对。CDXML 和 CDX 往返保留三处改动。此构建的 SDF 丢失环键计数和查询键，修复见上条。见 `multi/batch` 首败和 `multi/{atoms,aquery,bonds,bquery}`、`multi/files.log`。暂未计为专机通过。
 
 - W11 / CD04，构建 `0849eea`。来宾 ChemDraw 22.2.0.3300 逐个打开上述立体回归中的六个失败结构，另存 CDXML 并复制 SMILES。输入、另存文件、剪贴板与原始预期经 RDKit 核对一致，ChemSema 回读也全部一致。见 `stereocd/result` 和 `w11/drawcheck.log`。专机随后覆盖升级到 `pkg0849`（安装后二进制 `d9656446`），实测邻接双键的虚楔改为单键、撤销、重做、再撤销。五次 Ctrl+Alt+C 结果和两次原生剪贴板连接表均通过，双键构型不变，原始文件哈希不变。见 `wedge01/result` 和 `w11/verify-all.log`。
 - W11 标识符。原生引擎将禁止隐式补氢的原子传给 InChI 时沿用了自动补氢的 V2000 价态，导致 12 个结构的 InChI 和 InChIKey 在四种格式下出现 96 个错误，涉及自由基、孤立原子及邻近手性中心。修复后库测试 397 项通过。121 个结构分别重开 CCJS、CDXML、CDX、SDF，与 RDKit 比对原生 SMILES、InChI、InChIKey 1452/1452，浏览器 InChI 和 InChIKey 968/968，另有 6 次浏览器右键菜单复制写入检查。见 `w11/native2`（首败）、`w11/native3`、`w11/webinchi`、`w11/verify-all.log`。新 WASM 为 `8d27b487`。专机安装的 `0849eea` 尚不含此补氢修复，未计为桌面通过。

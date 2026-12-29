@@ -1,6 +1,7 @@
 mod v3000;
 use crate::{
-    Bond, BondStereo, ChemSemaDocument, DocumentInfo, DocumentLayout, DocumentStyleInfo,
+    Bond, BondProperties, BondQueryOrder, BondStereo, BondTopology, ChemSemaDocument, DocumentInfo,
+    DocumentLayout, DocumentStyleInfo, RingBondCount,
     DoubleBond, DoubleBondPlacement, FormatInfo, MoleculeFragment, Node, ObjectPayload, Page,
     Resource, ResourceData, SceneObject, Transform,
 };
@@ -33,6 +34,66 @@ struct MolBond {
     end: usize,
     order: u8,
     stereo: u8,
+    properties: BondProperties,
+}
+
+fn ring_count(code: i16) -> Result<RingBondCount, String> {
+    Ok(match code {
+        0 => RingBondCount::Unspecified,
+        -1 => RingBondCount::NoRingBonds,
+        -2 => RingBondCount::AsDrawn,
+        2 => RingBondCount::SimpleRing,
+        3 => RingBondCount::Fusion,
+        4 => RingBondCount::SpiroOrHigher,
+        _ => return Err(format!("Unsupported ring bond count: {code}")),
+    })
+}
+
+fn ring_count_code(count: RingBondCount) -> Option<i16> {
+    Some(match count {
+        RingBondCount::Unspecified => return None,
+        RingBondCount::NoRingBonds => -1,
+        RingBondCount::AsDrawn => -2,
+        RingBondCount::SimpleRing => 2,
+        RingBondCount::Fusion => 3,
+        RingBondCount::SpiroOrHigher => 4,
+    })
+}
+
+fn bond_properties(kind: u8, topology: u8) -> Result<BondProperties, String> {
+    use BondQueryOrder::*;
+    Ok(BondProperties {
+        query_orders: match kind {
+            5 => vec![Single, Double],
+            6 => vec![Single, Aromatic],
+            7 => vec![Double, Aromatic],
+            _ => Vec::new(),
+        },
+        topology: match topology {
+            0 => BondTopology::Unspecified,
+            1 => BondTopology::Ring,
+            2 => BondTopology::Chain,
+            _ => return Err(format!("Unsupported bond topology: {topology}")),
+        },
+        ..Default::default()
+    })
+}
+
+fn bond_codes(bond: &Bond) -> Result<(u8, u8), String> {
+    use BondQueryOrder::*;
+    let kind = match bond.properties.query_orders.as_slice() {
+        [] => bond.order.clamp(1, 3),
+        [Single, Double] | [Double, Single] => 5,
+        [Single, Aromatic] | [Aromatic, Single] => 6,
+        [Double, Aromatic] | [Aromatic, Double] => 7,
+        _ => return Err("Unsupported SDF bond query combination.".into()),
+    };
+    let topology = match bond.properties.topology {
+        BondTopology::Ring => 1,
+        BondTopology::Chain => 2,
+        BondTopology::Unspecified | BondTopology::RingOrChain => 0,
+    };
+    Ok((kind, topology))
 }
 
 #[derive(Debug, Clone)]
@@ -384,17 +445,19 @@ fn parse_molfile(molblock: &str) -> Result<Molfile, String> {
         if begin >= atom_count || end >= atom_count || begin == end {
             continue;
         }
+        let kind = parse_u8(slice_ascii(line, 6, 9)).unwrap_or(1).max(1);
         bonds.push(MolBond {
             begin,
             end,
-            order: parse_u8(slice_ascii(line, 6, 9)).unwrap_or(1).max(1),
+            order: if (5..=7).contains(&kind) { 1 } else { kind },
+            properties: bond_properties(kind, parse_u8(slice_ascii(line, 15, 18)).unwrap_or(0))?,
             stereo: parse_u8(slice_ascii(line, 9, 12)).unwrap_or(0),
         });
     }
 
     for line in properties {
         let parts = line.split_whitespace().collect::<Vec<_>>();
-        let ["M", key @ ("CHG" | "ISO" | "RAD"), count, pairs @ ..] = parts.as_slice() else {
+        let ["M", key @ ("CHG" | "ISO" | "RAD" | "RBC"), count, pairs @ ..] = parts.as_slice() else {
             continue;
         };
         let count = parse_usize(count).filter(|n| (1..=8).contains(n))
@@ -409,6 +472,7 @@ fn parse_molfile(molblock: &str) -> Result<Molfile, String> {
             let value = pair[1].parse::<i16>().map_err(|_| format!("Invalid V2000 {key} value."))?;
             match (*key, value) {
                 ("CHG", -15..=15) => atom.charge = value.into(),
+                ("RBC", _) => atom.properties.ring_bond_count = ring_count(value)?,
                 ("ISO", 1..=999) => atom.properties.isotope_mass = Some(value),
                 ("ISO", 0) => atom.properties.isotope_mass = None,
                 ("RAD", 0) => atom.properties.radical = crate::AtomRadical::None,
@@ -518,7 +582,7 @@ fn molfile_to_fragment(
                 end: format!("n{}", node_offset + bond.end + 1),
                 order,
                 highlight_color: None,
-                properties: Default::default(),
+                properties: bond.properties.clone(),
                 double: (order == 2).then_some(DoubleBond {
                     placement: DoubleBondPlacement::Center,
                     center_exit_side: None,
@@ -677,29 +741,36 @@ fn write_v2000(out: &mut String, fragment: &MoleculeFragment, object: &SceneObje
             .get(bond.end.as_str())
             .ok_or_else(|| format!("Bond {} references missing end node.", bond.id))?;
         let (begin, end, stereo) = export_bond_direction(bond, begin, end);
+        let (kind, topology) = bond_codes(bond)?;
         writeln!(
             out,
-            "{:>3}{:>3}{:>3}{:>3}  0  0  0",
-            begin,
-            end,
-            bond.order.clamp(1, 3),
-            stereo
+            "{begin:>3}{end:>3}{kind:>3}{stereo:>3}  0{topology:>3}  0"
         )
         .unwrap();
     }
 
+    let ring_counts = fragment
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| {
+            ring_count_code(node.atom_properties.ring_bond_count).map(|code| (i + 1, i32::from(code)))
+        })
+        .collect::<Vec<_>>();
     let charges = fragment
         .nodes
         .iter()
         .enumerate()
         .filter_map(|(index, node)| (node.charge != 0).then_some((index + 1, node.charge)))
         .collect::<Vec<_>>();
-    for chunk in charges.chunks(8) {
-        write!(out, "M  CHG{:>3}", chunk.len()).unwrap();
-        for (atom_index, charge) in chunk {
-            write!(out, "{:>4}{:>4}", atom_index, charge).unwrap();
+    for (key, pairs) in [("CHG", charges), ("RBC", ring_counts)] {
+        for chunk in pairs.chunks(8) {
+            write!(out, "M  {key}{:>3}", chunk.len()).unwrap();
+            for (atom_index, value) in chunk {
+                write!(out, "{atom_index:>4}{value:>4}").unwrap();
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
     Ok(())
 }
