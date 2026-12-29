@@ -7,6 +7,42 @@ const start = { x: 0, y: 0 };
 const preview = { x: 11.25, y: -13.5 };
 const release = { x: 15, y: -18 };
 
+test("selection handles outside the ink bounds still start transforms, while empty canvas starts selection", async () => {
+  const bounds = { minX: 20, minY: 30, maxX: 160, maxY: 180 };
+  for (const kind of ["resize", "rotate", "select"]) {
+    const point = kind === "rotate" ? { x: 90, y: 12 } : { x: kind === "resize" ? 160 : 400, y: 180 };
+    let gesture;
+    let moves = 0;
+    const editorEngine = {
+      pointerMove() { moves++; },
+      beginSelectionResize: name => name === "se",
+      beginSelectionRotate: () => true,
+    };
+    const controller = createEditorPointerController({
+      routeEditorPointerEvents: () => true,
+      editorState: () => ({ activeTool: "select" }),
+      state: () => ({ editorEngine }),
+      svgPointFromEvent: () => point,
+      viewerSvg: () => ({ querySelector: () => null }),
+      documentBoundsContainsPoint: () => false,
+      currentRenderBounds: () => bounds,
+      selectionResizeHandleHit: () => kind === "resize" ? { name: "se" } : null,
+      selectionRotateHandleHit: () => kind === "rotate" ? { bounds } : null,
+      setActiveSelectionGesture: next => { gesture = next; },
+      activeSelectionGesture: () => gesture,
+      parseEngineJson: () => null,
+      angleBetweenPoints: () => -Math.PI / 2,
+      setLastEditFocusPoint() {},
+      syncSelectCursorForPoint() {},
+      currentEditorOverlayRenderList: () => [],
+      renderEditorOverlay() {},
+    });
+    await controller.handleEditorPointerDown({ button: 0, pointerId: 1, preventDefault() {} });
+    assert.equal(gesture.kind, kind);
+    assert.equal(moves, kind === "select" ? 0 : 1);
+  }
+});
+
 async function commit({ dragged, localPreview, end }) {
   let gesture = {
     kind: "move",

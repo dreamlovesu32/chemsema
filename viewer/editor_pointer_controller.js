@@ -949,7 +949,13 @@ export function createEditorPointerController(options) {
     if (editorState.activeTool === "select") {
       event.preventDefault();
       options.viewerSvg().setPointerCapture?.(event.pointerId);
-      if (!options.documentBoundsContainsPoint?.(point, DOCUMENT_BOUNDS_HIT_PAD_SCREEN_PX)) {
+      // Group bounds can extend beyond painted glyphs, and the rotation grip
+      // sits above the selection. Both grips still own their visible hit area.
+      if (
+        !options.documentBoundsContainsPoint?.(point, DOCUMENT_BOUNDS_HIT_PAD_SCREEN_PX)
+        && !options.selectionResizeHandleHit?.(point)
+        && !options.selectionRotateHandleHit?.(point)
+      ) {
         options.setActiveSelectionGesture({
           kind: "select",
           start: point,
