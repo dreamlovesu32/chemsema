@@ -476,6 +476,12 @@ impl Engine {
     }
 
     pub(super) fn restore_document(&mut self, document: ChemSemaDocument) {
+        // Changing the preset also changes the defaults used by the next stroke.
+        // Leave transient tool options alone for ordinary geometry-only undo.
+        if document.style != self.state.document.style {
+            self.options = editor_options_from_document(&document);
+            self.document_style_preset = document_style_preset_from_document(&document).to_owned();
+        }
         self.state.document = document;
         self.state.selection = SelectionState::default();
         self.clear_interaction();

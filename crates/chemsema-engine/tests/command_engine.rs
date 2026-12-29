@@ -3120,6 +3120,25 @@ fn apply_document_style_command_is_available_to_agents() {
 }
 
 #[test]
+fn style_undo_and_redo_restore_the_next_stroke() {
+    let mut engine = Engine::new();
+    engine.set_document_style_preset("default");
+    let standard = engine.object_settings();
+    assert!(engine.set_document_style_preset("acs-document-1996"));
+    let acs = engine.object_settings();
+    assert_ne!(standard, acs);
+    assert!(engine.undo());
+    assert_eq!(engine.document_style_preset(), "default");
+    assert_eq!(engine.object_settings(), standard);
+    assert!(engine.redo());
+    assert_eq!(engine.document_style_preset(), "acs-document-1996");
+    assert_eq!(engine.object_settings(), acs);
+    assert!(engine.set_document_style_preset("default"));
+    assert!(engine.undo());
+    assert_eq!(engine.object_settings(), acs);
+}
+
+#[test]
 fn document_json_persists_document_style_defaults_for_later_edits() {
     let mut engine = Engine::new();
     engine.set_document_style_preset("acs-document-1996");
