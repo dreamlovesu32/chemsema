@@ -160,6 +160,48 @@ test("an unrelated system clipboard does not paste a stale selection", async (co
   assert.deepEqual(calls, [fragment]);
 });
 
+test("browser toolbar paste prefers the current HTML fragment and respects plain text replacements", async (t) => {
+  const calls = [];
+  const fragment = '{"condition":"加热回流 2 h"}';
+  const text = "<CDXML><page/></CDXML>";
+  const encoded = Buffer.from(JSON.stringify({ chemsemaFragmentJson: fragment })).toString("base64");
+  const html = `<div data-chemsema-payload-base64="${encoded}"></div>`;
+  let data = { "text/html": html, "text/plain": text };
+  const clipboard = {
+    read: async () => [{
+      types: Object.keys(data),
+      getType: async (type) => new Blob([data[type]], { type }),
+    }],
+    readText: async () => data["text/plain"],
+  };
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard } });
+  t.after(() => {
+    if (prior) Object.defineProperty(globalThis, "navigator", prior);
+    else delete globalThis.navigator;
+  });
+  const engine = {
+    pasteClipboardJson: (value) => { calls.push(value); return true; },
+    pasteCdxml: (value) => { calls.push(value); return true; },
+  };
+  const controller = createEditorCommandController({
+    state: () => ({ editorEngine: engine }),
+    isEditingRustDocument: () => true,
+    syncDocumentFromEngine() {},
+    renderDocumentChange: () => true,
+    renderEditorOverlay() {},
+    refreshCommandAvailability() {},
+  });
+  await controller.runEditorCommand("paste");
+  data = { "text/plain": "unrelated" };
+  await controller.runEditorCommand("paste");
+  data = { "text/plain": text, "text/html": "<p>other</p>" };
+  await controller.runEditorCommand("paste");
+  clipboard.read = async () => { throw new Error("text only"); };
+  await controller.runEditorCommand("paste");
+  assert.deepEqual(calls, [fragment, text, text]);
+});
+
 test("native CDXML text pastes the complete portable clipboard fragment first", async () => {
   const calls = [];
   const controller = createEditorCommandController({

@@ -1,3 +1,4 @@
+import { structuredClipboardPayload } from "./editor_command_controller.js";
 import { bindWorkspace, currentStyle } from "./workspace.js";
 import {
   SHAPE_TOOL_ICON_STYLES,
@@ -433,64 +434,6 @@ function bindBrowserImagePaste(options) {
       });
     }
   });
-}
-
-function structuredClipboardPayload(clipboardData) {
-  if (!clipboardData) {
-    return null;
-  }
-  const portable = clipboardData.getData("application/x-chemsema-clipboard+json");
-  if (portable) {
-    try {
-      const payload = JSON.parse(portable);
-      if (typeof payload?.chemsemaFragmentJson === "string"
-        || typeof payload?.chemsemaDocumentJson === "string") {
-        return payload;
-      }
-    } catch {
-      // Other applications may also supply a fragment or CDXML fallback.
-    }
-  }
-  const custom = clipboardData.getData("application/x-chemsema-fragment+json");
-  if (custom) {
-    return { chemsemaFragmentJson: custom };
-  }
-  const html = clipboardData.getData("text/html");
-  const payloadBase64Match = html.match(/data-chemsema-payload-base64=(?:"([^"]+)"|'([^']+)')/i);
-  if (payloadBase64Match) {
-    try {
-      const bytes = Uint8Array.from(atob(payloadBase64Match[1] || payloadBase64Match[2]), (value) => value.charCodeAt(0));
-      return JSON.parse(new TextDecoder().decode(bytes));
-    } catch (error) {
-      console.warn("Failed to decode ChemSema clipboard payload", error);
-    }
-  }
-  const base64Match = html.match(/data-chemsema-clipboard-base64=(?:"([^"]+)"|'([^']+)')/i);
-  if (base64Match) {
-    try {
-      const bytes = Uint8Array.from(atob(base64Match[1] || base64Match[2]), (value) => value.charCodeAt(0));
-      return { chemsemaFragmentJson: new TextDecoder().decode(bytes) };
-    } catch (error) {
-      console.warn("Failed to decode ChemSema clipboard fragment", error);
-    }
-  }
-  const match = html.match(/data-chemsema-clipboard-v1=(?:"([^"]+)"|'([^']+)')/i);
-  if (match) {
-    try {
-      const encoded = (match[1] || match[2])
-        .replace(/&quot;/g, "\"")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&amp;/g, "&");
-      return JSON.parse(decodeURIComponent(encoded));
-    } catch (error) {
-      console.warn("Failed to decode ChemSema clipboard HTML", error);
-    }
-  }
-  const text = clipboardData.getData("text/plain");
-  const sdf = clipboardData.getData("chemical/x-mdl-molfile")
-    || clipboardData.getData("chemical/x-mdl-sdfile");
-  return sdf ? { text, sdf } : { text };
 }
 
 function bindZoomInput(options) {
