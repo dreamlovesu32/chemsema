@@ -256,16 +256,17 @@ export function createEditorCommandController(options) {
     }
     if (imagePaths?.length && options.insertClipboardImagePaths) {
       await options.insertClipboardImagePaths(imagePaths);
-      return true;
+      return { changed: true, rendered: true };
     }
     if (payload.imageDataBase64 && payload.imageMimeType && options.insertClipboardImage) {
-      return options.insertClipboardImage({
+      const result = await options.insertClipboardImage({
         fileName: "Clipboard image",
         mimeType: payload.imageMimeType,
         dataBase64: payload.imageDataBase64,
         pixelWidth: payload.imagePixelWidth,
         pixelHeight: payload.imagePixelHeight,
       });
+      return result?.changed ? { ...result, rendered: true } : result;
     }
     return false;
   }
@@ -426,6 +427,9 @@ export function createEditorCommandController(options) {
     } else {
       return false;
     }
+    // Image import already applied the engine patch. A full render here
+    // would replace it with the pre-import document during deferred sync.
+    if (command === "paste" && changed?.rendered) return true;
     if (commandChanged(changed)) {
       options.renderDocumentChange?.(changed) || options.renderDocument();
     } else {

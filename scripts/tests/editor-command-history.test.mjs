@@ -8,13 +8,15 @@ test("only native file drops can paste image paths and never duplicate their pre
   let payload = { imageFilePaths: ["C:\\QA\\示例.png"], imageMimeType: "image/png", imageDataBase64: "preview" };
   const controller = createEditorCommandController({
     state: () => ({ editorEngine: { pasteClipboardJson: () => true } }),
+    isEditingRustDocument: () => true,
+    renderDocumentChange: () => { throw new Error("re-rendered an applied image patch"); },
     desktopFileHost: { available: true, readClipboard: () => payload },
     insertClipboardImagePaths: (paths) => { calls.push(paths); },
     insertClipboardImage: () => { throw new Error("duplicate preview"); },
   });
   await controller.pasteFromSystemClipboard({ imageFilePaths: payload.imageFilePaths });
   assert.deepEqual(calls, []);
-  await controller.pasteFromSystemClipboard();
+  assert.equal(await controller.runEditorCommand("paste", { requireChange: true }), true);
   assert.deepEqual(calls, [payload.imageFilePaths]);
   await controller.pasteFromSystemClipboard({ ...payload, chemsemaFragmentJson: "{}" });
   const comment = btoa(JSON.stringify({ chemsemaDocumentJson: "{}", imageFilePaths: ["C:\\QA\\other.jpg"] }));
