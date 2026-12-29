@@ -148,6 +148,9 @@ struct NativeClipboardReadPayload {
     image_data_base64: Option<String>,
     image_pixel_width: Option<u32>,
     image_pixel_height: Option<u32>,
+    // Never accept paths from HTML, custom JSON or OLE clipboard payloads.
+    #[serde(skip_deserializing)]
+    image_file_paths: Vec<String>,
 }
 
 mod commands;

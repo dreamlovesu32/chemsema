@@ -279,6 +279,7 @@ fn native_clipboard_read(app: &tauri::AppHandle) -> Result<NativeClipboardReadPa
         image_data_base64,
         image_pixel_width,
         image_pixel_height,
+        image_file_paths: clipboard_image_paths(),
     };
     if let Some(html) = html_payload {
         payload.chemsema_fragment_json = payload
@@ -303,6 +304,59 @@ fn native_clipboard_read(app: &tauri::AppHandle) -> Result<NativeClipboardReadPa
         payload.text = payload.text.or(ole.text);
     }
     Ok(payload)
+}
+
+#[cfg(target_os = "windows")]
+fn local_image_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":\\"
+        && !path[3..].contains([':', '/'])
+        && !path.split('\\').any(|part| matches!(part, "." | ".." | ""))
+        && std::path::Path::new(path)
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "bmp"
+                )
+            })
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_image_paths() -> Vec<String> {
+    use windows_sys::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+
+    // The clipboard owns this HDROP. Copy names while it is open, and let
+    // the existing file importer read the actual files only on Paste.
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return Vec::new();
+        }
+        let drop = GetClipboardData(CF_HDROP);
+        if drop.is_null() {
+            return Vec::new();
+        }
+        let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+        (0..count)
+            .filter_map(|index| {
+                let len = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);
+                if !(1..=32767).contains(&len) {
+                    return None;
+                }
+                let mut buf = vec![0; len as usize + 1];
+                if DragQueryFileW(drop, index, buf.as_mut_ptr(), len + 1) != len {
+                    return None;
+                }
+                String::from_utf16(&buf[..len as usize]).ok()
+            })
+            .filter(|path| local_image_path(path))
+            .collect()
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -507,6 +561,22 @@ impl Drop for ClipboardCloseGuard {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+    #[test]
+    fn clipboard_file_paths_only_accept_drive_qualified_images_from_hdrop() {
+        assert!(local_image_path(r"D:\测试 图\a.PNG"));
+        for path in [
+            r"C:\notes.txt",
+            r"\\server\share\img.png",
+            r"..\a.jpg",
+            r"C:\a:b.jpg",
+            r"D:\..\x.bmp",
+        ] {
+            assert!(!local_image_path(path));
+        }
+        let payload: NativeClipboardReadPayload =
+            serde_json::from_str(r#"{"imageFilePaths":["C:\\secret.jpg"]}"#).unwrap();
+        assert!(payload.image_file_paths.is_empty());
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

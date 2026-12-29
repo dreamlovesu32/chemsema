@@ -105,7 +105,8 @@ export function createCanvasContextMenuHost(options) {
           || payload?.chemsemaDocumentJson
           || payload?.cdxml
           || String(payload?.text || "").includes("<CDXML")
-          || payload?.imageDataBase64,
+          || payload?.imageDataBase64
+          || payload?.imageFilePaths?.length,
         );
       } catch (error) {
         console.warn("Failed to inspect native clipboard", error);

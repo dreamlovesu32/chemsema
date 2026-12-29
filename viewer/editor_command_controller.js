@@ -192,6 +192,9 @@ export function createEditorCommandController(options) {
     if (!state.editorEngine?.pasteClipboardJson || !payload) {
       return false;
     }
+    // Only the native file list can authorize a file read. Decoded clipboard
+    // comments and browser payloads may carry arbitrary JSON fields.
+    const imagePaths = source === "native" ? payload.imageFilePaths : null;
     if (!payload.chemsemaFragmentJson && !payload.chemsemaDocumentJson) {
       payload = clipboardPayloadFromUnicodeText(payload.text) || payload;
     }
@@ -250,6 +253,10 @@ export function createEditorCommandController(options) {
         );
         return false;
       }
+    }
+    if (imagePaths?.length && options.insertClipboardImagePaths) {
+      await options.insertClipboardImagePaths(imagePaths);
+      return true;
     }
     if (payload.imageDataBase64 && payload.imageMimeType && options.insertClipboardImage) {
       return options.insertClipboardImage({

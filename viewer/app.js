@@ -1392,6 +1392,7 @@ const editorCommandController = createEditorCommandController({
   commandEngine,
   transientNotificationHost,
   insertClipboardImage: (image) => imageImportHost.insertImagePayload(image, null, 0, "clipboard"),
+  insertClipboardImagePaths: (paths) => imageImportHost.insertDroppedImagePaths(paths, null, "clipboard"),
 });
 const writeNativeClipboardFromSelection = (...args) => editorCommandController.writeNativeClipboardFromSelection(...args);
 const pasteFromNativeClipboard = (...args) => editorCommandController.pasteFromNativeClipboard(...args);

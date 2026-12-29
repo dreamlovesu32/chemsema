@@ -3,6 +3,26 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createEditorCommandController } from "../../viewer/editor_command_controller.js";
 
+test("only native file drops can paste image paths and never duplicate their preview", async () => {
+  const calls = [];
+  let payload = { imageFilePaths: ["C:\\QA\\示例.png"], imageMimeType: "image/png", imageDataBase64: "preview" };
+  const controller = createEditorCommandController({
+    state: () => ({ editorEngine: { pasteClipboardJson: () => true } }),
+    desktopFileHost: { available: true, readClipboard: () => payload },
+    insertClipboardImagePaths: (paths) => { calls.push(paths); },
+    insertClipboardImage: () => { throw new Error("duplicate preview"); },
+  });
+  await controller.pasteFromSystemClipboard({ imageFilePaths: payload.imageFilePaths });
+  assert.deepEqual(calls, []);
+  await controller.pasteFromSystemClipboard();
+  assert.deepEqual(calls, [payload.imageFilePaths]);
+  await controller.pasteFromSystemClipboard({ ...payload, chemsemaFragmentJson: "{}" });
+  const comment = btoa(JSON.stringify({ chemsemaDocumentJson: "{}", imageFilePaths: ["C:\\QA\\other.jpg"] }));
+  payload = { text: `plain\n<!--ChemSemaClipboardPayload:v1:${comment}-->` };
+  await controller.pasteFromSystemClipboard();
+  assert.equal(calls.length, 1);
+});
+
 for (const command of ["undo", "redo"]) {
   test(`${command} uses the versioned command pipeline instead of a stale direct mutation result`, async () => {
     const calls = [];
