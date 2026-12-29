@@ -5,6 +5,28 @@ import {
 
 const DOCUMENT_PREVIEW_BATCH_ELEMENT_THRESHOLD = 96;
 
+// Command targets can arrive in ID order. Keep each replacement in the
+// engine's paint order, including when a background and its contents change
+// together. Only unchanged siblings are stable insertion points.
+export function orderedPrimitivePatches(layer, targets, paintOrder) {
+  const pending = new Set(targets);
+  const anchors = new Map();
+  for (const child of layer.children) {
+    const id = child.dataset?.objectId || child.querySelector?.("[data-object-id]")?.dataset?.objectId;
+    if (id && !pending.has(id) && !anchors.has(id)) anchors.set(id, child);
+  }
+  const patches = [];
+  let anchor = null;
+  for (let i = paintOrder.length - 1; i >= 0; i--) {
+    const id = paintOrder[i];
+    if (pending.delete(id)) patches.push({ objectId: id, anchor });
+    else if (anchors.has(id)) anchor = anchors.get(id);
+  }
+  patches.reverse();
+  for (const objectId of pending) patches.push({ objectId, anchor: null });
+  return patches;
+}
+
 export function selectedUnlockedDocumentPreviewObjectIds(document, selection) {
   if (!selection) {
     return [];
@@ -605,7 +627,10 @@ export function createEditorDocumentRenderer(options) {
         patched = true;
       }
     }
-    for (const objectId of topmostObjectIds(objectIds)) {
+    const patches = orderedPrimitivePatches(
+      documentLayer, topmostObjectIds(objectIds), currentDocumentObjectIdsInPaintOrder(),
+    );
+    for (const { objectId, anchor } of patches) {
       if (deletedObjectIds.has(objectId)) {
         continue;
       }
@@ -627,7 +652,7 @@ export function createEditorDocumentRenderer(options) {
       for (const primitive of primitives) {
         renderCorePrimitive(group, primitive, corePrimitiveRenderOptions());
       }
-      documentLayer.appendChild(group);
+      documentLayer.insertBefore(group, anchor);
       indexDocumentPrimitiveTree(group);
       entry.appended = true;
       entry.childCount = group.childNodes.length;
