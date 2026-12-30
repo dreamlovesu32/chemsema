@@ -1,7 +1,6 @@
 use crate::{
-    document_json, ensure_output_parent_path, infer_format_from_path, load_engine_from_file,
-    verify_file_written, verify_file_written_exact, write_engine_output, write_json_value,
-    write_text_output,
+    ensure_output_parent_path, infer_format_from_path, load_engine_from_file, verify_file_written,
+    verify_file_written_exact, write_engine_output, write_json_value, write_text_output,
 };
 use chemsema_engine::{
     document_to_cdxml, document_to_svg, primitives_to_svg_viewbox, render_document,

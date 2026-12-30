@@ -255,7 +255,15 @@ let { bond, normal } = bondAndNormal(fragment, focusNode.id);
 let center = labelCenter(focusNode);
 let projection = normalProjection(focusNode, center, normal);
 assert.equal(bond.double?.placement, "right");
-assert(Math.abs(projection) < SIDE_LABEL_MAX_DRIFT_PT, `terminal side double label moved off the structural node/main-bond axis: ${projection}`);
+// Compare the same glyph in both placements so that its ink bearings cancel.
+// ChemDraw shifts a terminal side label by half the signed rail spacing.
+const sideProjection = projection;
+const sideAxis = bondAndNormal(fragment, focusNode.id);
+const railSpacing = Math.hypot(
+  sideAxis.end.position[0] - sideAxis.begin.position[0],
+  sideAxis.end.position[1] - sideAxis.begin.position[1],
+) * bond.bondSpacing / 100;
+assert(railSpacing > 0);
 await saveWorldCrop("terminal-side-double.png", sceneBounds(fragment, focusNode.id));
 
 logStep("center-double");
@@ -283,6 +291,8 @@ focusNode = fragment.nodes.find((candidate) => candidate.id === focusNode.id);
 center = labelCenter(focusNode);
 projection = normalProjection(focusNode, center, normal);
 assert.equal(bond.double?.placement, "center");
+assert(Math.abs(sideProjection - projection + railSpacing / 2) < SIDE_LABEL_MAX_DRIFT_PT,
+  `terminal right-side label must follow the rail midline: ${sideProjection - projection}`);
 assert(Math.abs(projection) < CENTER_LABEL_MAX_DRIFT_PT, `center double label should stay on main bond anchor: ${projection}`);
 await saveWorldCrop("center-double.png", sceneBounds(fragment, focusNode.id));
 

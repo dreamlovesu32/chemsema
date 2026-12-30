@@ -27,6 +27,24 @@ fn assert_close(actual: f64, expected: f64) {
 }
 
 #[test]
+fn clipboard_preserves_runtime_label_clipping() {
+    use super::clipboard::{clipboard_document_for_target, clipboard_payload_for_document};
+    let path = repo_root().join("figure2.cdxml");
+    let engine = load_engine_from_file(path.to_str().unwrap()).unwrap();
+    let snapshot = engine_document(&engine).unwrap();
+    for target in [TargetSelector::All, TargetSelector::Molecule(1)] {
+        let original = clipboard_document_for_target(&engine.state().document, &target).unwrap();
+        let copied = clipboard_document_for_target(&snapshot, &target).unwrap();
+        let payload = clipboard_payload_for_document(&copied).unwrap();
+        let expected = serde_json::to_string(&render_document(&original)).unwrap();
+        assert!(
+            payload["renderListJson"].as_str() == Some(expected.as_str()),
+            "copy must preserve the same clipped primitives as the live document"
+        );
+    }
+}
+
+#[test]
 fn bundle_for_object_writes_verified_artifacts_and_identity_map() {
     let mut engine = Engine::new();
     let added: Value = serde_json::from_str(

@@ -34,18 +34,7 @@ pub(super) unsafe fn draw_preview_text(
         preview_attached_label_replay_font_scale(node_id, runs, fill, text_anchor, label_context);
     let effective_font_size = font_size * effective_font_scale;
     let x = x + x_nudge_px / (transform.scale * transform.record_scale.max(1.0));
-    let y_nudge_px = preview_attached_label_replay_y_nudge_px(
-        node_id,
-        runs,
-        fill,
-        text_anchor,
-        label_context,
-        x,
-        y,
-        baseline_offset,
-        effective_font_size,
-        transform,
-    );
+    // TA_BASELINE already positions the run at the engine baseline.
     let old_align = SetTextAlign(dc, TA_LEFT | TA_BASELINE);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, fill.and_then(colorref_from_css).unwrap_or(0x000000));
@@ -57,11 +46,7 @@ pub(super) unsafe fn draw_preview_text(
         if line_runs.is_empty() {
             continue;
         }
-        let origin = transform.xy(
-            x,
-            y + y_nudge_px / (transform.scale * transform.record_scale.max(1.0))
-                + index as f64 * line_step_world,
-        );
+        let origin = transform.xy(x, y + index as f64 * line_step_world);
         let width = preview_line_width_measured(
             dc,
             line_runs,
@@ -154,177 +139,6 @@ pub(super) fn preview_attached_label_replay_nudge_px(
     _transform: &PreviewTransform,
 ) -> f64 {
     0.0
-}
-
-pub(super) fn preview_attached_label_replay_phase_policy_name() -> Option<String> {
-    let raw = std::env::var_os(ENV_ATTACHED_LABEL_REPLAY_PHASE_POLICY_EXPERIMENT);
-    let value = raw.as_ref().map(|token| token.to_string_lossy());
-    let value = value.as_deref().map(str::trim);
-    match value {
-        Some(value) => {
-            let lowered = value.to_ascii_lowercase();
-            if value.is_empty()
-                || matches!(
-                    lowered.as_str(),
-                    "0" | "false" | "off" | "none" | "disabled"
-                )
-            {
-                None
-            } else {
-                Some(value.to_string())
-            }
-        }
-        None => Some("phase3band".to_string()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preview_attached_label_replay_y_nudge_px(
-    node_id: Option<&str>,
-    runs: &[chemsema_engine::LabelRun],
-    default_fill: Option<&str>,
-    text_anchor: Option<&str>,
-    label_context: Option<&PreviewLabelContext>,
-    x: f64,
-    y: f64,
-    baseline_offset: Option<f64>,
-    default_font_size: f64,
-    transform: &PreviewTransform,
-) -> f64 {
-    let mut total = 0.0;
-    if let Some(nudge_px) = preview_attached_label_replay_default_family_y_nudge_px(
-        node_id,
-        runs,
-        default_fill,
-        text_anchor,
-        label_context,
-    ) {
-        total += nudge_px;
-    }
-    if let Some(nudge_px) = preview_attached_label_replay_phase_policy_y_nudge_px(
-        node_id,
-        runs,
-        default_fill,
-        text_anchor,
-        label_context,
-        x,
-        y,
-        baseline_offset,
-        default_font_size,
-        transform,
-    ) {
-        total += nudge_px;
-    }
-    total
-}
-
-pub(super) fn preview_attached_label_replay_default_family_y_nudge_px(
-    node_id: Option<&str>,
-    runs: &[chemsema_engine::LabelRun],
-    default_fill: Option<&str>,
-    text_anchor: Option<&str>,
-    label_context: Option<&PreviewLabelContext>,
-) -> Option<f64> {
-    if !matches!(text_anchor, Some("start")) {
-        return None;
-    }
-    let node_id = node_id?;
-    let info = label_context.and_then(|context| context.infos.get(node_id))?;
-    let fill = runs
-        .iter()
-        .find_map(|run| run.fill.as_deref())
-        .or(default_fill)
-        .unwrap_or("#000000");
-    if !fill.eq_ignore_ascii_case("#000000") {
-        return None;
-    }
-    match info.layout.as_deref() {
-        Some("attached-group-above" | "attached-group") if info.line_count > 1 => {
-            Some(preview_env_f64_or(
-                ENV_DEFAULT_MULTILINE_BLACK_LABEL_Y_NUDGE_PX,
-                CHEMDRAW_DEFAULT_MULTILINE_BLACK_LABEL_Y_NUDGE_PX,
-            ))
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn preview_attached_label_replay_phase_policy_y_nudge_px(
-    node_id: Option<&str>,
-    runs: &[chemsema_engine::LabelRun],
-    default_fill: Option<&str>,
-    text_anchor: Option<&str>,
-    label_context: Option<&PreviewLabelContext>,
-    x: f64,
-    y: f64,
-    baseline_offset: Option<f64>,
-    default_font_size: f64,
-    transform: &PreviewTransform,
-) -> Option<f64> {
-    let policy = preview_attached_label_replay_phase_policy_name()?;
-    if !transform.emf_recording || !matches!(text_anchor, Some("start")) {
-        return None;
-    }
-    let node_id = node_id?;
-    let info = label_context.and_then(|context| context.infos.get(node_id))?;
-    if info.layout.as_deref() != Some("attached-group") {
-        return None;
-    }
-    let fill = runs
-        .iter()
-        .find_map(|run| run.fill.as_deref())
-        .or(default_fill)
-        .unwrap_or("#000000");
-    let font_px = (default_font_size * gdiplus_text_scale(transform)).max(1.0) as f32;
-    let baseline_top = baseline_offset
-        .map(|value| (value * gdiplus_text_scale(transform)) as f32)
-        .unwrap_or(font_px * 0.905_273_44);
-    let origin = transform.gdip_point(CorePoint { x, y });
-    let top_page_phase = (origin.Y - baseline_top).rem_euclid(1.0);
-    match policy.as_str() {
-        "fillonly" => {
-            if fill.eq_ignore_ascii_case("#000000") {
-                Some(-1.0)
-            } else {
-                Some(-2.0)
-            }
-        }
-        "phaseonly" => {
-            if top_page_phase < 0.239_101 {
-                Some(-2.0)
-            } else {
-                Some(-1.0)
-            }
-        }
-        "phase3band" => {
-            if top_page_phase < 0.239_101 {
-                Some(-2.0)
-            } else if top_page_phase < 0.564_073 {
-                Some(-1.0)
-            } else if top_page_phase < 0.631_379 {
-                Some(-2.0)
-            } else {
-                Some(-1.0)
-            }
-        }
-        "threeband" => {
-            if fill.eq_ignore_ascii_case("#000000") && top_page_phase < 0.564_073 {
-                Some(-1.0)
-            } else if top_page_phase < 0.631_379 {
-                Some(-2.0)
-            } else {
-                Some(-1.0)
-            }
-        }
-        _ => {
-            if fill.eq_ignore_ascii_case("#000000") && top_page_phase < 0.516_096 {
-                Some(-1.0)
-            } else {
-                Some(-2.0)
-            }
-        }
-    }
 }
 
 pub(super) fn preview_attached_label_replay_font_scale(
@@ -719,7 +533,7 @@ pub(super) unsafe fn preview_structure_label_dx_array(
         return Some(Vec::new());
     }
     let wide: Vec<u16> = run.text.encode_utf16().collect();
-    let font = create_gdiplus_font(run, default_font_size, default_family, transform)?;
+    let (font, _) = create_gdiplus_font(run, default_font_size, default_family, transform)?;
     let Some(format) = create_gdiplus_string_format() else {
         GdipDeleteFont(font);
         return None;

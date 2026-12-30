@@ -507,9 +507,10 @@ Later rules must not overturn geometry topology already determined by earlier ru
   its structural node coordinate. That coordinate defines the main-bond axis;
   label clipping may retreat the visible line from it but must not move the
   axis to a nearby glyph.
-- For a terminal label on a side double bond, the default attachment glyph is
-  laid out on that structural-node/main-bond axis. The parallel secondary-line
-  spacing must never shift the label by half the double-bond separation.
+- For a terminal label on a side double bond, the default attachment glyph
+  follows the midline between both rails. Switching sides moves its baseline
+  by one rail separation. A centered double or a branched endpoint keeps the
+  structural node as the anchor. Clipping does not move the structural node.
 - An explicit fixed `LabelDisplay="Left"` or `"Right"` anchors the authored
   edge, not the nearest ordinary-baseline glyph. A leading/trailing subscript
   participates in that edge anchor. A superscript does not: search inward to
@@ -565,8 +566,11 @@ Later rules must not overturn geometry topology already determined by earlier ru
   the glyph clip polygon. Ordinary, dashed, bold, and multi-line bonds should
   evaluate the center line plus both body boundary lines for the current visual
   half-width and use the largest retreat required by those glyph intersections.
-- Parallel sub-lines of a double or triple bond share the retreat required by
-  the complete label outline. The single-line vertical glyph-column branch
+- Parallel sub-lines of a double or triple bond share one cut plane. In the
+  horizontal sector, evaluate the full strip between the outer rails against
+  the run's horizontal contact envelope. Its central sector can fall between
+  the rails. At other angles, use the maximum retreat over individual rails
+  against the complete label outline. The single-line vertical glyph-column branch
   must not be applied independently to those sub-lines; a shifted formula
   script can therefore determine their common endpoint. For triple bonds,
   the shared cut plane is the farthest intersection of the three lane

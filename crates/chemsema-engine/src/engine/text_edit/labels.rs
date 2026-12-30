@@ -351,7 +351,16 @@ pub(super) fn make_centered_node_label_from_runs(
     // participate in that chemical layout rather than ordinary text advance.
     // Keeping the two metric domains explicit prevents labels such as F3C from
     // widening their active box when its 3 is displayed as a subscript.
-    let use_face_text_advance = uses_face_text_advance(use_face_text_advance, &line_runs);
+    // A bare element attaches by the advance cell of its anchor character.
+    // Side bearings belong to placement, while clipping still uses the ink.
+    // Keep formulae, scripts and multiline chemical groups on their own layout.
+    let bare_element = element_symbol_info(&rendered_text).is_some()
+        && line_runs.len() == 1
+        && line_runs[0]
+            .iter()
+            .all(|run| matches!(run.script.as_deref(), None | Some("normal" | "baseline")));
+    let use_face_text_advance =
+        bare_element || uses_face_text_advance(use_face_text_advance, &line_runs);
     let line_height = session
         .line_height
         .filter(|value| value.is_finite() && *value > 0.0)

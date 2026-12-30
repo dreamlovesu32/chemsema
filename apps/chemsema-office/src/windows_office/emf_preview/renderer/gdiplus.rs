@@ -766,18 +766,6 @@ pub(super) unsafe fn draw_gdiplus_text(
     }
     let effective_font_size = font_size * effective_font_scale;
     let x = x + x_nudge_px / (transform.scale * transform.record_scale.max(1.0));
-    let y_nudge_px = preview_attached_label_replay_y_nudge_px(
-        node_id,
-        runs,
-        fill,
-        text_anchor,
-        label_context,
-        x,
-        y,
-        baseline_offset,
-        effective_font_size,
-        transform,
-    );
     let top_nudge_px = preview_attached_label_replay_top_nudge_px(
         node_id,
         runs,
@@ -808,8 +796,7 @@ pub(super) unsafe fn draw_gdiplus_text(
         }
         let origin = transform.gdip_point(CorePoint {
             x,
-            y: y + y_nudge_px / (transform.scale * transform.record_scale.max(1.0))
-                + index as f64 * line_step_world,
+            y: y + index as f64 * line_step_world,
         });
         let Some(line_layout) = layouts.get(index) else {
             continue;
@@ -1046,7 +1033,7 @@ pub(super) unsafe fn gdiplus_text_run_advance(
     if run.text.is_empty() {
         return Some(0.0);
     }
-    let font = create_gdiplus_font(run, default_font_size, default_family, transform)?;
+    let (font, _) = create_gdiplus_font(run, default_font_size, default_family, transform)?;
     let Some(format) = create_gdiplus_string_format() else {
         GdipDeleteFont(font);
         return None;
@@ -1129,7 +1116,9 @@ pub(super) unsafe fn draw_gdiplus_text_run(
     if run.text.is_empty() {
         return true;
     }
-    let Some(font) = create_gdiplus_font(run, default_font_size, default_family, transform) else {
+    let Some((font, ascent)) =
+        create_gdiplus_font(run, default_font_size, default_family, transform)
+    else {
         return false;
     };
     let fill = run.fill.as_deref().or(default_fill).unwrap_or("#000000");
@@ -1146,15 +1135,21 @@ pub(super) unsafe fn draw_gdiplus_text_run(
     let font_px =
         (run.font_size.unwrap_or(default_font_size) * script_scale * gdiplus_text_scale(transform))
             .max(1.0) as f32;
-    let top = preview_gdiplus_text_top(
-        baseline_y,
-        baseline_offset,
-        text_anchor,
-        top_nudge_px,
-        Some(run),
-        default_font_size,
-        transform,
-    );
+    // Attached text is anchored at the same baseline as the engine's clipping
+    // outlines. DrawString takes the top of the selected font's em cell.
+    let top = if let (Some(_), Some(ascent)) = (node_id, ascent) {
+        baseline_y - ascent + preview_script_baseline_shift_f32(run, default_font_size, transform)
+    } else {
+        preview_gdiplus_text_top(
+            baseline_y,
+            baseline_offset,
+            text_anchor,
+            top_nudge_px,
+            Some(run),
+            default_font_size,
+            transform,
+        )
+    };
     let attached_start_layout = preview_packaged_attached_start_layout_mode(
         node_id,
         fill,
@@ -1335,7 +1330,8 @@ pub(super) unsafe fn create_gdiplus_font(
     default_font_size: f64,
     default_family: Option<&str>,
     transform: &PreviewTransform,
-) -> Option<*mut GpFont> {
+) -> Option<(*mut GpFont, Option<f32>)> {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipGetCellAscent, GdipGetEmHeight};
     let family_name = run
         .font_family
         .as_deref()
@@ -1356,8 +1352,16 @@ pub(super) unsafe fn create_gdiplus_font(
     let mut font: *mut GpFont = null_mut();
     let ok = GdipCreateFont(family, em_size, style, UnitPixel, &mut font) == GDI_PLUS_OK
         && !font.is_null();
+    let mut units = 0;
+    let mut above = 0;
+    let face = style & (FontStyleBold | FontStyleItalic);
+    let ascent = (GdipGetEmHeight(family, face, &mut units) == GDI_PLUS_OK
+        && GdipGetCellAscent(family, face, &mut above) == GDI_PLUS_OK
+        && units > 0
+        && above > 0)
+        .then(|| em_size * f32::from(above) / f32::from(units));
     GdipDeleteFontFamily(family);
-    ok.then_some(font)
+    ok.then_some((font, ascent))
 }
 
 pub(super) fn gdiplus_font_style(run: &PreviewTextRun) -> i32 {

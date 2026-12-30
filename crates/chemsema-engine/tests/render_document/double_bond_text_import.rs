@@ -480,7 +480,8 @@ fn render_cdxml_single_character_atom_label_uses_text_primitive() {
         })
         .expect("N label should render as text");
 
-    assert!((text.0 - 6.42).abs() < 0.001, "{text:?}");
+    // Arial 10 pt: ChemDraw centers the 7.22 pt advance, not the N ink box.
+    assert!((text.0 - 6.39).abs() < 0.001, "{text:?}");
     assert!((text.1 - 15.90).abs() < 0.001, "{text:?}");
     assert_eq!(
         text.2

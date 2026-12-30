@@ -70,7 +70,6 @@ const CHEMDRAW_BOLD_SUBSCRIPT_SHIFT_DOWN_EM: f64 = 0.215;
 const CHEMDRAW_SUPERSCRIPT_SHIFT_UP_EM: f64 = 0.392;
 const CHEMDRAW_PACKAGED_CENTERED_TEXT_TOP_BIAS_EM: f32 = 0.012;
 const CHEMDRAW_PACKAGED_CENTERED_SCRIPT_EXTRA_TOP_BIAS_EM: f32 = 0.02;
-const CHEMDRAW_DEFAULT_MULTILINE_BLACK_LABEL_Y_NUDGE_PX: f64 = -3.0;
 const OUT_TT_ONLY_PRECIS_VALUE: u32 = 7;
 const CHEMDRAW_GDI_TEXT_ADVANCE_TIGHTEN: f64 = 0.965;
 
@@ -1477,32 +1476,33 @@ mod tests {
     }
 
     #[test]
-    fn preview_default_multiline_black_attached_labels_nudge_up() {
-        let mut infos = BTreeMap::new();
-        infos.insert(
-            "n1".to_string(),
-            PreviewLabelInfo {
-                layout: Some("attached-group-above".to_string()),
-                world_box: None,
-                simple_single_run: false,
-                line_count: 2,
-            },
-        );
-        let context = PreviewLabelContext { infos };
-        let runs = vec![chemsema_engine::LabelRun {
-            text: "O2".to_string(),
-            fill: Some("#000000".to_string()),
-            ..Default::default()
-        }];
-        assert_eq!(
-            preview_attached_label_replay_default_family_y_nudge_px(
-                Some("n1"),
-                &runs,
-                Some("#000000"),
-                Some("start"),
-                Some(&context),
-            ),
-            Some(-3.0)
-        );
+    fn attached_baselines_use_selected_face_metrics_at_each_scale() {
+        assert!(ensure_gdiplus_started());
+        let run = &preview_text_lines("ABC", &[])[0][0];
+        for family in ["Arial", "Times New Roman"] {
+            let mut ratios = Vec::new();
+            for scale in [1.5, 2.75] {
+                let transform = PreviewTransform {
+                    min_x: 0.0,
+                    min_y: 0.0,
+                    scale,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    record_scale: 1.0,
+                    emf_recording: true,
+                    office_presentation: true,
+                };
+                let (font, ascent) =
+                    unsafe { create_gdiplus_font(run, 10.0, Some(family), &transform).unwrap() };
+                unsafe {
+                    GdipDeleteFont(font);
+                }
+                let em = (10.0 * gdiplus_text_scale(&transform)) as f32;
+                let ratio = ascent.expect("font ascent") / em;
+                assert!((0.5..1.5).contains(&ratio));
+                ratios.push(ratio);
+            }
+            assert!((ratios[0] - ratios[1]).abs() < 1e-6);
+        }
     }
 }

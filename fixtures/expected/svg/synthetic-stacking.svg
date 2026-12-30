@@ -34,10 +34,10 @@
   <path d="M 18.357828921473274,39.187474268548144 C 18.357828921473274,40.19795949133646 19.17698904575982,41.01711961562302 20.187474268548144,41.01711961562302 C 21.197959491336466,41.01711961562302 22.017119615623013,40.19795949133646 22.017119615623013,39.187474268548144 C 22.017119615623013,38.176989045759825 21.197959491336466,37.35782892147327 20.187474268548144,37.35782892147327 C 19.17698904575982,37.35782892147327 18.357828921473274,38.176989045759825 18.357828921473274,39.187474268548144" fill="#fefefe" stroke="none" />
   <path d="M 14,45 C 14,51.62741699796952 19.372583002030478,57 26,57 C 32.62741699796952,57 38,51.62741699796952 38,45 C 38,38.37258300203048 32.62741699796952,33 26,33 C 19.372583002030478,33 14,38.37258300203048 14,45" fill="none" stroke="#000000" stroke-width="0.6" stroke-linecap="round" stroke-linejoin="round" />
   <polygon points="33.802082,45.3 58,46.5 58,43.5 33.802082,44.7" fill="#000000" stroke="none" stroke-width="0" />
-  <text x="0" y="0" font-size="200" dominant-baseline="alphabetic" text-anchor="start" fill="#000000" font-family="Arial" transform="matrix(0.05 0 0 0.05 82.42 48.9)"><tspan font-size="200" font-family="Arial" fill="#000000" font-weight="400" font-style="normal">N</tspan></text>
-  <polygon points="58,45.3 61.312512,45.3 61.312512,44.7 58,44.7" fill="#000000" stroke="none" stroke-width="0" />
-  <polygon points="64.625025,45.3 67.937537,45.3 67.937537,44.7 64.625025,44.7" fill="#000000" stroke="none" stroke-width="0" />
-  <polygon points="71.25005,45.3 74.562562,45.3 74.562562,44.7 71.25005,44.7" fill="#000000" stroke="none" stroke-width="0" />
-  <polygon points="77.875075,45.3 81.187587,45.3 81.187587,44.7 77.875075,44.7" fill="#000000" stroke="none" stroke-width="0" />
+  <text x="0" y="0" font-size="200" dominant-baseline="alphabetic" text-anchor="start" fill="#000000" font-family="Arial" transform="matrix(0.05 0 0 0.05 82.39 48.9)"><tspan font-size="200" font-family="Arial" fill="#000000" font-weight="400" font-style="normal">N</tspan></text>
+  <polygon points="58,45.3 61.308232,45.3 61.308232,44.7 58,44.7" fill="#000000" stroke="none" stroke-width="0" />
+  <polygon points="64.616464,45.3 67.924696,45.3 67.924696,44.7 64.616464,44.7" fill="#000000" stroke="none" stroke-width="0" />
+  <polygon points="71.232928,45.3 74.54116,45.3 74.54116,44.7 71.232928,44.7" fill="#000000" stroke="none" stroke-width="0" />
+  <polygon points="77.849392,45.3 81.157624,45.3 81.157624,44.7 77.849392,44.7" fill="#000000" stroke="none" stroke-width="0" />
   <path d="M 108.67,38.005 A 1.335,1.335 0 1 0 111.33999999999999,38.005 A 1.335,1.335 0 1 0 108.67,38.005 Z" fill="#ffffff" stroke="none" />
 </svg>

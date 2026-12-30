@@ -314,8 +314,9 @@ pub(super) fn parse_bounds_arg(value: &str) -> Result<[f64; 4], String> {
 }
 
 pub(super) fn engine_document(engine: &Engine) -> Result<ChemSemaDocument, String> {
-    serde_json::from_str(&document_json(engine)?)
-        .map_err(|error| format!("Failed to parse engine document JSON: {error}"))
+    // The native JSON deliberately omits derived glyph clipping contours.
+    // Keep them when taking a snapshot for capture, selection and Office.
+    Ok(engine.state().document.clone())
 }
 
 pub(super) fn world_node_position(object: &SceneObject, node: &Node) -> [f64; 2] {

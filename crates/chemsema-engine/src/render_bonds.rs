@@ -696,13 +696,42 @@ fn shared_parallel_label_retreats(
     lines: &[(f64, f64)],
 ) -> (f64, f64) {
     let (normal_x, normal_y) = unit_normal(actual_start, actual_end);
+    // Horizontal glyph contacts describe the entire run, including the gap
+    // between rails. Testing only the two offset lines misses this sector on
+    // a centered double. Other angles still need each rail's own ink contact.
+    let horizontal = normal_x.abs()
+        <= crate::glyph_kernel::GLYPH_AXIS_HALF_SECTOR_DEG
+            .to_radians()
+            .sin();
+    let strip;
+    let lines = if horizontal && !lines.is_empty() {
+        let lo = lines
+            .iter()
+            .map(|(offset, half)| offset - half)
+            .fold(f64::INFINITY, f64::min);
+        let hi = lines
+            .iter()
+            .map(|(offset, half)| offset + half)
+            .fold(f64::NEG_INFINITY, f64::max);
+        strip = [((lo + hi) / 2.0, (hi - lo) / 2.0)];
+        &strip[..]
+    } else {
+        lines
+    };
+    let contacts = |node: &&Node| {
+        if horizontal {
+            label_clip_polygons_world_for_segment(node, object, actual_start, actual_end, 0.0)
+        } else {
+            label_clip_polygons_world(node, object)
+        }
+    };
     let begin_polygons = node_map
         .get(bond.begin.as_str())
-        .map(|node| label_clip_polygons_world(node, object))
+        .map(contacts)
         .unwrap_or_default();
     let end_polygons = node_map
         .get(bond.end.as_str())
-        .map(|node| label_clip_polygons_world(node, object))
+        .map(contacts)
         .unwrap_or_default();
     let begin_box = node_map
         .get(bond.begin.as_str())
@@ -759,49 +788,24 @@ fn render_center_double_bond_lines(
     double_offset: f64,
 ) {
     let (normal_x, normal_y) = unit_normal(actual_start, actual_end);
-    let begin_polygons = label_clip_polygons_world(
-        node_map
-            .get(bond.begin.as_str())
-            .copied()
-            .expect("center double begin node must exist"),
+    let (shared_start_retreat, shared_end_retreat) = shared_parallel_label_retreats(
         object,
+        node_map,
+        bond,
+        actual_start,
+        actual_end,
+        &[
+            (
+                -double_offset / 2.0,
+                line_weight_stroke_width_for_bond(bond, stroke_width, bond.line_weights.left) * 0.5,
+            ),
+            (
+                double_offset / 2.0,
+                line_weight_stroke_width_for_bond(bond, stroke_width, bond.line_weights.right)
+                    * 0.5,
+            ),
+        ],
     );
-    let end_polygons = label_clip_polygons_world(
-        node_map
-            .get(bond.end.as_str())
-            .copied()
-            .expect("center double end node must exist"),
-        object,
-    );
-    let mut shared_start_retreat: f64 = 0.0;
-    let mut shared_end_retreat: f64 = 0.0;
-    for (offset, weight) in [
-        (-double_offset / 2.0, bond.line_weights.left),
-        (double_offset / 2.0, bond.line_weights.right),
-    ] {
-        let line_start = Point::new(
-            actual_start.x + normal_x * offset,
-            actual_start.y + normal_y * offset,
-        );
-        let line_end = Point::new(
-            actual_end.x + normal_x * offset,
-            actual_end.y + normal_y * offset,
-        );
-        let half_width = line_weight_stroke_width_for_bond(bond, stroke_width, weight) * 0.5;
-        if let Some((start_retreat, end_retreat)) = body_segment_label_retreats(
-            line_start,
-            line_end,
-            begin_box,
-            &begin_polygons,
-            half_width,
-            end_box,
-            &end_polygons,
-            half_width,
-        ) {
-            shared_start_retreat = shared_start_retreat.max(start_retreat);
-            shared_end_retreat = shared_end_retreat.max(end_retreat);
-        }
-    }
     for (line_side, offset, pattern, weight) in [
         (
             -1.0,

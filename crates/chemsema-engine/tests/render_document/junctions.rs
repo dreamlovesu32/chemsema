@@ -1,6 +1,61 @@
 use super::*;
 
 #[test]
+fn bare_element_baselines_match_chemdraw_across_double_bond_placements() {
+    // ChemDraw 22.2 SVG, Arial 10 pt, 24 pt bonds at 18% spacing. The
+    // source deliberately omits cached text coordinates and bounding boxes.
+    for (symbol, number, x, retreat) in [
+        ("O", 8, 36.11, 4.979),
+        ("N", 7, 36.39, 4.401),
+        ("F", 9, 36.95, 3.794),
+        ("S", 16, 36.67, 4.425),
+        ("Br", 35, 36.67, 4.175),
+        ("Cl", 17, 36.39, 4.651),
+    ] {
+        for (side, y) in [("Right", 36.74), ("Left", 41.06), ("Center", 38.90)] {
+            let source = format!(
+                r#"<CDXML LabelFont="3" LabelSize="10" BondLength="24"
+                LineWidth="0.6" MarginWidth="1.59" BondSpacing="18">
+              <fonttable><font id="3" name="Arial"/></fonttable>
+              <page id="1" BoundingBox="0 0 80 80"><fragment id="2">
+                <n id="3" p="16 35"/><n id="4" p="40 35" Element="{number}" NumHydrogens="0">
+                  <t LabelJustification="Left"><s font="3" size="10">{symbol}</s></t>
+                </n><b id="5" B="3" E="4" Order="2" DoublePosition="{side}"/>
+              </fragment></page></CDXML>"#
+            );
+            let doc = parse_cdxml_document(&source, None).unwrap();
+            let node = &doc.editable_fragments()[0].fragment.nodes[1];
+            let local = node.label.as_ref().unwrap().position.unwrap();
+            let pos = [
+                40.0 + local[0] - node.position[0],
+                35.0 + local[1] - node.position[1],
+            ];
+            assert!(
+                (pos[0] - x).abs() < 0.01 && (pos[1] - y).abs() < 0.01,
+                "{symbol} {side}: {pos:?} expected {x}, {y}"
+            );
+            let mut rails = 0;
+            for primitive in render_document(&doc) {
+                if let RenderPrimitive::Polygon {
+                    role: RenderRole::DocumentBond,
+                    points,
+                    ..
+                } = primitive
+                {
+                    let end = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+                    assert!(
+                        (40.0 - end - retreat).abs() < 0.05,
+                        "{symbol} {side}: {end}"
+                    );
+                    rails += 1;
+                }
+            }
+            assert_eq!(rails, 2);
+        }
+    }
+}
+
+#[test]
 fn render_document_keeps_side_double_outer_line_full_length_when_only_opposite_side_single_is_attached(
 ) {
     let document = fragment_document(

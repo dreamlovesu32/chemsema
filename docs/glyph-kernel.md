@@ -17,7 +17,9 @@ Bond bodies, including their finite width, are clipped against `clip`. This is a
 ## Attachment anchoring
 
 Text anchoring and bond retreat use different metric domains. Bond retreat
-always uses the real outline kernel above. Whole-text nickname/query labels use
+uses the real outline kernel above. A single unshifted element symbol uses
+the selected face's advance cell of the attachment character, including both
+side bearings. Whole-text nickname/query labels use
 the selected face's GDI advance cells for horizontal anchoring. Scripted text
 keeps its script-scaled advance cell only for an explicit left/right free
 endpoint (`NodeType=Unspecified`, one connection, and invalid chemical
@@ -26,10 +28,20 @@ group anchoring. ChemDraw also treats an explicitly zero-hydrogen divalent
 boron label as one GDI advance cell. These are field- and topology-derived
 branches, not label-string exceptions.
 
-Multiple bonds likewise keep the algebraically retreated bond axis when two
-endpoint labels overlap. Each parallel rail is then clipped independently at
-its own lateral offset. A single bond still disappears when both label retreats
+Multiple bonds keep the algebraically retreated bond axis when two
+endpoint labels overlap. Parallel rails share the cut plane defined in
+[bond rendering rules](bond-rendering-rules.md). A single bond still disappears when both label retreats
 consume its visible centerline.
+
+## Native replay
+
+Attached text primitives specify a baseline in document points. GDI consumes
+that baseline directly with `TA_BASELINE`. GDI+ `DrawString` needs the top
+of a layout rectangle, so subtract the selected face's cell ascent scaled by
+its em height and the rendered run size. Apply script displacement once.
+Changing the recording origin, zoom or ink color must not shift the baseline
+relative to the bond. Keep derived clip contours alive when cloning a document
+for selection or clipboard rendering. Native JSON omits those runtime contours.
 
 ## Data ownership
 
