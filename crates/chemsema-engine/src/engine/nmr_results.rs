@@ -487,6 +487,7 @@ fn assignment_label(
         glyph_polygons: Vec::new(),
         glyph_clip_polygons: Default::default(),
         glyph_clip_polygon_owners: Vec::new(),
+        glyph_axis_contact_count: 0,
         box_value: None,
         meta: json!({"interpretChemically": false}),
     }

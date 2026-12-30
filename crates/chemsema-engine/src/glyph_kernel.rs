@@ -297,6 +297,7 @@ pub struct LabelGlyphGeometry {
     pub glyph_polygons: Vec<Vec<[f64; 2]>>,
     pub clip_polygons: Vec<Vec<[f64; 2]>>,
     pub clip_polygon_owners: Vec<Option<usize>>,
+    pub axis_contact_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -449,6 +450,7 @@ pub(crate) fn build_label_glyph_geometry_for_layout(
             retreat_origin,
             profile.natural_outset_pt,
         );
+        geometry.axis_contact_count = contacts.len();
         for (polygon, owner) in contacts {
             geometry.clip_polygons.push(polygon);
             geometry.clip_polygon_owners.push(owner);
@@ -1069,6 +1071,7 @@ fn glyph_geometry_for_layout(
                     vertex[1] + dy / length * inset,
                 ]
             };
+            let anchor = ink_anchor(anchor, &contours);
             clip_polygons.push(circle_polygon(anchor, feature_margin * 1.5));
         }
     }
@@ -1077,6 +1080,41 @@ fn glyph_geometry_for_layout(
         glyph_polygon,
         clip_polygons,
     })
+}
+
+// A hull vertex can lie on a stroke end facing an open bay. Moving toward
+// the bounding-box center may leave the ink and incorrectly fill that bay.
+// Keep interior centers and project exterior ones onto the closest contour.
+fn ink_anchor(point: [f64; 2], contours: &[Vec<[f64; 2]>]) -> [f64; 2] {
+    let [x, y] = point;
+    let mut inside = false;
+    let mut nearest = point;
+    let mut distance = f64::INFINITY;
+    for contour in contours {
+        for (a, b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * dx / dy {
+                inside = !inside;
+            }
+            let norm = dx * dx + dy * dy;
+            if norm <= f64::EPSILON {
+                continue;
+            }
+            let t = (((x - a[0]) * dx + (y - a[1]) * dy) / norm).clamp(0.0, 1.0);
+            let q = [a[0] + dx * t, a[1] + dy * t];
+            let d = (q[0] - x).powi(2) + (q[1] - y).powi(2);
+            if d < distance {
+                distance = d;
+                nearest = q;
+            }
+        }
+    }
+    if inside {
+        point
+    } else {
+        nearest
+    }
 }
 
 fn shared_glyph_outlines() -> &'static SharedGlyphOutlinesJson {

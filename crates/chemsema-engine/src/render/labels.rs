@@ -221,7 +221,14 @@ pub(super) fn label_clip_polygons_world_for_segment(
     // Diagonal contacts use the complete label outline. The remaining
     // top/bottom cardinal sectors are owned by the glyph column under the bond.
     if direction.x.abs() > cardinal_sector {
-        return label_clip_polygons_world(node, object);
+        // A broad oblique end may cross the vertical sector with one
+        // edge. The sector belongs to the bond direction, not that edge.
+        let indices = (0..label.glyph_polygons.len()).collect::<Vec<_>>();
+        return label_clip_polygons_for_glyph_indices(label, &indices, AxisContacts::None)
+            .into_iter()
+            .map(|polygon| polygon_to_world(polygon, object))
+            .filter(|polygon| polygon.len() >= 3)
+            .collect();
     }
     let local_endpoint = Point::new(
         endpoint.x - object.transform.translate[0],
@@ -316,7 +323,7 @@ struct GlyphClipInfo {
 
 fn label_clip_polygons(label: &NodeLabel) -> Vec<Vec<Point>> {
     let glyph_indices = (0..label.glyph_polygons.len()).collect::<Vec<_>>();
-    label_clip_polygons_for_glyph_indices(label, &glyph_indices, true)
+    label_clip_polygons_for_glyph_indices(label, &glyph_indices, AxisContacts::All)
 }
 
 fn label_clip_polygons_for_segment(
@@ -418,7 +425,7 @@ fn label_clip_polygons_for_segment(
     }
     glyph_indices.sort_unstable();
     glyph_indices.dedup();
-    label_clip_polygons_for_glyph_indices(label, &glyph_indices, false)
+    label_clip_polygons_for_glyph_indices(label, &glyph_indices, AxisContacts::Vertical)
 }
 
 fn label_clip_polygons_for_strip(
@@ -439,13 +446,20 @@ fn label_clip_polygons_for_strip(
                 .then_some(index)
         })
         .collect::<Vec<_>>();
-    label_clip_polygons_for_glyph_indices(label, &glyph_indices, false)
+    label_clip_polygons_for_glyph_indices(label, &glyph_indices, AxisContacts::Vertical)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AxisContacts {
+    None,
+    Vertical,
+    All,
 }
 
 fn label_clip_polygons_for_glyph_indices(
     label: &NodeLabel,
     glyph_indices: &[usize],
-    include_shared_axis_contacts: bool,
+    axis: AxisContacts,
 ) -> Vec<Vec<Point>> {
     let glyph_polygons = label.glyph_polygons();
     let authored_clip_polygons = label.glyph_clip_polygons();
@@ -460,12 +474,20 @@ fn label_clip_polygons_for_glyph_indices(
             .filter_map(|index| glyph_polygons.get(*index).cloned())
             .collect::<Vec<_>>()
     } else if label.glyph_clip_polygon_owners.len() == authored_clip_polygons.len() {
+        let count = if axis == AxisContacts::None {
+            authored_clip_polygons
+                .len()
+                .saturating_sub(label.glyph_axis_contact_count)
+        } else {
+            authored_clip_polygons.len()
+        };
         authored_clip_polygons
             .into_iter()
+            .take(count)
             .zip(label.glyph_clip_polygon_owners.iter())
             .filter_map(|(polygon, owner)| match owner {
                 Some(index) if selected.contains(index) => Some(polygon),
-                None if include_shared_axis_contacts => Some(polygon),
+                None if axis == AxisContacts::All => Some(polygon),
                 _ => None,
             })
             .collect::<Vec<_>>()

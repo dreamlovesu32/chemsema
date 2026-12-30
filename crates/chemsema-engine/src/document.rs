@@ -3355,6 +3355,7 @@ pub(crate) fn rebuild_node_label_glyph_polygons(
     label.glyph_polygons = geometry.glyph_polygons;
     label.glyph_clip_polygons = geometry.clip_polygons.into();
     label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
+    label.glyph_axis_contact_count = geometry.axis_contact_count;
 }
 
 fn default_node_label_box(position: [f64; 2], text: &str, font_size: f64) -> [f64; 4] {
@@ -5073,6 +5074,9 @@ pub struct NodeLabel {
     /// contact envelope. Like the polygons, this is rebuilt rather than saved.
     #[serde(skip)]
     pub glyph_clip_polygon_owners: Vec<Option<usize>>,
+    /// Number of trailing directional contacts, excluded for oblique bonds.
+    #[serde(skip)]
+    pub glyph_axis_contact_count: usize,
     #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
     pub box_value: Option<[f64; 4]>,
     #[serde(default)]
@@ -5721,6 +5725,7 @@ mod tests {
                             ]],
                             glyph_clip_polygons: Default::default(),
                             glyph_clip_polygon_owners: Vec::new(),
+                            glyph_axis_contact_count: 0,
                             box_value: Some([10.0, 2.0, 17.2, 10.0]),
                             meta: json!({
                                 "import": {
@@ -6214,6 +6219,7 @@ mod tests {
                             glyph_polygons: Vec::new(),
                             glyph_clip_polygons: Default::default(),
                             glyph_clip_polygon_owners: Vec::new(),
+                            glyph_axis_contact_count: 0,
                             box_value: None,
                             meta: json!({
                                 "import": {

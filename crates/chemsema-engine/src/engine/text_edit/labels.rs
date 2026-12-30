@@ -290,6 +290,7 @@ pub(super) fn make_centered_node_label(
         glyph_polygons: geometry.glyph_polygons,
         glyph_clip_polygons: geometry.clip_polygons.into(),
         glyph_clip_polygon_owners: geometry.clip_polygon_owners,
+        glyph_axis_contact_count: geometry.axis_contact_count,
         box_value: Some(label_box),
         meta: serde_json::Value::Null,
     }
@@ -603,6 +604,7 @@ pub(super) fn make_centered_node_label_from_runs(
         glyph_polygons: glyph_geometry.glyph_polygons,
         glyph_clip_polygons: glyph_geometry.clip_polygons.into(),
         glyph_clip_polygon_owners: glyph_geometry.clip_polygon_owners,
+        glyph_axis_contact_count: glyph_geometry.axis_contact_count,
         box_value: Some([x1, y1, x2, y2]),
         meta: Value::Object(meta),
     }
@@ -2418,6 +2420,7 @@ pub(super) fn refreshed_attached_node_label(
         next_label.glyph_polygons = geometry.glyph_polygons;
         next_label.glyph_clip_polygons = geometry.clip_polygons.into();
         next_label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
+        next_label.glyph_axis_contact_count = geometry.axis_contact_count;
         return Some(next_label);
     }
     let text = if implicit_hydrogen_label_is_user_edited(label) {
@@ -2710,6 +2713,7 @@ pub(super) fn refreshed_attached_node_label(
         next_label.glyph_polygons = geometry.glyph_polygons;
         next_label.glyph_clip_polygons = geometry.clip_polygons.into();
         next_label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
+        next_label.glyph_axis_contact_count = geometry.axis_contact_count;
     }
     Some(next_label)
 }

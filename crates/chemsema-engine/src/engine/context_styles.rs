@@ -1894,6 +1894,7 @@ fn expansion_atom_to_node(atom: &JsonValue, id: String, position: Point) -> Node
                 glyph_polygons: Vec::new(),
                 glyph_clip_polygons: Default::default(),
                 glyph_clip_polygon_owners: Vec::new(),
+                glyph_axis_contact_count: 0,
                 box_value: None,
                 meta: JsonValue::Null,
             }),

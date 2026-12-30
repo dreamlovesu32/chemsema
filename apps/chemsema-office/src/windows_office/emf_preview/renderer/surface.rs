@@ -115,6 +115,11 @@ pub(super) unsafe fn begin_high_resolution_vector_scope(dc: HDC, record_scale: f
 
 pub(super) fn preview_primitive_record_scale(primitive: &RenderPrimitive) -> f64 {
     match primitive {
+        // Keep attached baselines and glyph advances on the same grid as bonds
+        // when the recording device only supports classic GDI.
+        RenderPrimitive::Text {
+            node_id: Some(_), ..
+        } => EMF_VECTOR_RECORD_SCALE,
         RenderPrimitive::Text { .. } | RenderPrimitive::Image { .. } => 1.0,
         RenderPrimitive::Line {
             role, object_id, ..

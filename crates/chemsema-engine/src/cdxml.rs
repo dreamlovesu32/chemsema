@@ -967,6 +967,7 @@ fn restore_authored_multiline_character_attachment_geometry(document: &mut ChemS
             label.glyph_polygons = geometry.glyph_polygons;
             label.glyph_clip_polygons = geometry.clip_polygons.into();
             label.glyph_clip_polygon_owners = geometry.clip_polygon_owners;
+            label.glyph_axis_contact_count = geometry.axis_contact_count;
         }
     }
 }

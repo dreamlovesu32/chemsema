@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn oblique_bond_ends_follow_the_ink_without_catching_vertical_contacts() {
+    // End-face projections from ChemDraw 22.2 SVG, 14.4 pt authored length.
+    for (display, angle, expected) in [
+        ("WedgeBegin", 60.0_f64, 3.69),
+        ("WedgeBegin", 66.0, 3.95),
+        ("WedgeBegin", 75.0, 4.30),
+        ("WedgeEnd", 66.0, 3.10),
+        ("Solid", 66.0, 3.10),
+    ] {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (x, y) = (40.0 + 14.4 * cos, 36.0 - 14.4 * sin);
+        let xml = format!(
+            r#"<CDXML LabelFont="3" LabelSize="10" LineWidth="0.6" MarginWidth="1.59">
+        <fonttable><font id="3" name="Arial"/></fonttable><page id="1" BoundingBox="0 0 80 80">
+        <fragment id="2"><n id="3" p="{x} {y}"/><n id="4" p="40 36" NodeType="Nickname">
+        <t LabelJustification="Right" Justification="Right" LabelAlignment="Right" InterpretChemically="yes">
+        <s font="3" size="10" face="96">Ph</s></t></n>
+        <b id="5" B="3" E="4" Order="1" Display="{display}"/></fragment></page></CDXML>"#
+        );
+        let doc = parse_cdxml_document(&xml, None).unwrap();
+        let mut actual = f64::INFINITY;
+        for primitive in render_document(&doc) {
+            if let RenderPrimitive::Polygon {
+                role: RenderRole::DocumentBond,
+                points,
+                ..
+            } = primitive
+            {
+                for p in points {
+                    actual = actual.min((p.x - 40.0) * cos - (p.y - 36.0) * sin);
+                }
+            }
+        }
+        assert!(
+            (actual - expected).abs() < 0.18,
+            "{display} {angle}: {actual} vs {expected}"
+        );
+    }
+}
+
+#[test]
 fn bare_element_baselines_match_chemdraw_across_double_bond_placements() {
     // ChemDraw 22.2 SVG, Arial 10 pt, 24 pt bonds at 18% spacing. The
     // source deliberately omits cached text coordinates and bounding boxes.

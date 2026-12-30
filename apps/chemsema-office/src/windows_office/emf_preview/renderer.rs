@@ -37,6 +37,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 };
 
 mod bonds;
+mod classic_text;
 mod color;
 mod gdiplus;
 mod paths;
@@ -87,6 +88,7 @@ struct PreviewTransform {
 
 #[derive(Debug, Clone)]
 struct PreviewLabelContext {
+    classic: std::cell::RefCell<classic_text::Layouts>,
     infos: BTreeMap<String, PreviewLabelInfo>,
 }
 
@@ -361,6 +363,12 @@ pub(super) unsafe fn enhanced_metafile_gdiplus_dual_preview(
         return None;
     }
     GdipDisposeImage(metafile as *mut GpImage);
+    if let Some(context) = label_context {
+        if let Some(precise) = classic_text::encode(hemf, context.classic.into_inner()) {
+            DeleteEnhMetaFile(hemf);
+            return Some(precise);
+        }
+    }
     Some(hemf)
 }
 

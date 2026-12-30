@@ -67,7 +67,10 @@ pub(super) fn preview_label_context_from_document(
             }
         }
     }
-    PreviewLabelContext { infos }
+    PreviewLabelContext {
+        infos,
+        classic: Default::default(),
+    }
 }
 
 pub(super) fn preview_bond_context_from_document(

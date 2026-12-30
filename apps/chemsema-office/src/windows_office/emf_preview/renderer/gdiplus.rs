@@ -1197,6 +1197,14 @@ pub(super) unsafe fn draw_gdiplus_text_run(
         format,
         brush,
     ) == GDI_PLUS_OK;
+    if ok && transform.emf_recording && node_id.is_some() {
+        if let (Some(context), Some(ascent)) = (label_context, ascent) {
+            context
+                .classic
+                .borrow_mut()
+                .record(&wide, rect.X, rect.Y, ascent, font_px);
+        }
+    }
     GdipDeleteStringFormat(format);
     GdipDeleteBrush(brush);
     GdipDeleteFont(font);

@@ -7,12 +7,25 @@ For a label margin `m` and glyph font size `s`, the retreat kernel uses:
 ```text
 q = min(m, 0.25 * s)
 natural = real outline dilated by a Euclidean disk of radius m
-feature = circles of radius 1.5q at hull vertices moved 0.5q toward the glyph center
+center = hull vertex moved 0.5q toward the glyph center
+feature = disk of radius 1.5q at the closest point in the closed ink region to center
 axial = contact sectors within 10 degrees of the four cardinal directions
-clip = natural union feature union axial
+oblique clip = natural union feature
+cardinal clip = horizontal run envelope or vertical glyph-column contact
 ```
 
 Bond bodies, including their finite width, are clipped against `clip`. This is a direct rule, not a character lookup table or a 360-degree fit.
+
+The feature center must stay in the ink. On a concave letter the line to
+the glyph center may leave a stroke. Projecting that center to the nearest
+contour avoids adding extra clearance inside an open bay. This restriction
+does not reduce the natural margin on any visible edge.
+
+For single and wedge bonds, the centerline direction selects the contact
+sector before testing the width. A wide oblique end may cross a vertical
+sector with a corner, even though the bond itself is outside the sector.
+The derived contact count keeps those directional polygons separate from
+the outline during clipping and is rebuilt with the rest of the profile.
 
 ## Attachment anchoring
 
